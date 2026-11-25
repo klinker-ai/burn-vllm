@@ -417,6 +417,7 @@ impl ConvPath {
     }
 }
 
+#[derive(Clone)]
 pub struct State {
     kv: Vec<KvSlot>,
     conv: Vec<[ConvPath; CONV_PATHS]>,
