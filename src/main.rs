@@ -3,6 +3,8 @@ mod embed;
 mod fused;
 mod generate;
 mod gpu;
+mod hy4;
+mod hy4_tensors;
 mod imageproc;
 mod inkling2;
 mod inkling2_lora;
@@ -279,6 +281,15 @@ fn main() -> Result<()> {
             secs,
             args.n as f64 / secs.max(1e-6)
         );
+        return Ok(());
+    }
+    let gguf = lm_loader::Gguf::open(&model_path)?;
+    // Hy4-flash is P1 only: parse config and validate the shard-1 tensor inventory.
+    if gguf.architecture()? == "hy_v4_flash" {
+        let cfg = hy4::Config::from_gguf(&gguf)?;
+        eprintln!("{}", cfg.summary());
+        hy4::validate(&gguf)?;
+        eprintln!("hy4: shard-1 tensor inventory OK");
         return Ok(());
     }
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
