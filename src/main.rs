@@ -14,6 +14,7 @@ mod kernels;
 mod kolibri;
 mod model;
 mod olmicro;
+mod q8k;
 mod quant;
 mod radix;
 mod sampler;
