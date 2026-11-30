@@ -1,8 +1,8 @@
 //! Byte-level BPE tokenizer built from GGUF `tokenizer.ggml.*` metadata (gpt2 model,
 //! qwen35 pre-tokenizer).
 
-use crate::gguf::Gguf;
 use anyhow::{Context, Result, bail};
+use burn_vllm_loader::Gguf;
 use fancy_regex::Regex;
 use std::collections::HashMap;
 
