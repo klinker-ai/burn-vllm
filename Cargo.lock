@@ -669,17 +669,25 @@ dependencies = [
  "burn-backend",
  "burn-cubecl",
  "burn-std",
+ "burn-vllm-loader",
  "bytemuck",
  "env_logger",
  "fancy-regex",
  "futures-lite",
  "half",
- "memmap2",
  "rayon",
  "serde",
  "serde_json",
  "tokio",
  "winnow-args",
+]
+
+[[package]]
+name = "burn-vllm-loader"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "memmap2",
 ]
 
 [[package]]
