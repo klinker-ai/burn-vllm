@@ -57,7 +57,7 @@ use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, fmt};
 use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
 use anyhow::{Context, Result, bail, ensure};
-use burn_vllm_loader::{Gguf, TensorInfo, TensorSession, ValidationError, Value};
+use model_loader::{Gguf, TensorInfo, TensorSession, ValidationError, Value};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;

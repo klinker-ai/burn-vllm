@@ -871,7 +871,7 @@ mod avx2 {
     /// IQ3_S: 8 grid pairs per 32-block expanded to signed i8, then an int8 dot.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_iq3s_q8(src: &[u8], qx: &QuantX) -> f32 {
-        use burn_vllm_loader::iq_grids::IQ3S_GRID;
+        use model_loader::iq_grids::IQ3S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 110);
@@ -912,7 +912,7 @@ mod avx2 {
     /// IQ3_XXS: like IQ3_S but signs come from 7-bit indices into ksigns.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_iq3xxs_q8(src: &[u8], qx: &QuantX) -> f32 {
-        use burn_vllm_loader::iq_grids::IQ3XXS_GRID;
+        use model_loader::iq_grids::IQ3XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 98);

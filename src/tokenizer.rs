@@ -2,7 +2,7 @@
 //! qwen35 pre-tokenizer).
 
 use anyhow::{Context, Result, bail};
-use burn_vllm_loader::Gguf;
+use model_loader::Gguf;
 use fancy_regex::Regex;
 use std::collections::HashMap;
 

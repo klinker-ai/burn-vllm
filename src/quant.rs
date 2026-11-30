@@ -14,8 +14,8 @@
 //! - `IQ2_S`: w0 = raw 82-byte superblocks padded to 84 bytes (21 words), w1 = codebook.
 //! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`: host-dequantized into F32 words like `Q5_1`.
 
-use burn_vllm_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
-pub use burn_vllm_loader::{GgmlType, dequant, ksign, q3k_scale};
+use model_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
+pub use model_loader::{GgmlType, dequant, ksign, q3k_scale};
 use half::f16;
 use rayon::prelude::*;
 

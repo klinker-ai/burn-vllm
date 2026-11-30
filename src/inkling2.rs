@@ -6,7 +6,7 @@
 
 use crate::cpu_moe::{QuantX, dot_q8};
 use anyhow::{Result, ensure};
-use burn_vllm_loader::{GgmlType, Gguf, TensorInfo};
+use model_loader::{GgmlType, Gguf, TensorInfo};
 
 /// Validate the global and per-layer tensor inventory of an Inkling-2 checkpoint.
 pub fn validate(g: &Gguf) -> Result<()> {

@@ -7,7 +7,7 @@ use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, GgmlType};
 use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
 use anyhow::{Result, ensure};
-use burn_vllm_loader::Gguf;
+use model_loader::Gguf;
 use std::sync::Arc;
 use std::time::Instant;
 
