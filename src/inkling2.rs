@@ -120,7 +120,6 @@ fn finish_logits(logits: &[f32], cfg: &Config) -> Vec<f32> {
         .collect()
 }
 
-
 /// Validate the global and per-layer tensor inventory of an Inkling-2 checkpoint.
 pub fn validate(g: &Gguf) -> Result<()> {
     lm_loader::validate_inkling2(g)?;
@@ -372,6 +371,7 @@ fn matvec_gguf_multi(
 /// Independent short-conv histories kept per KV slot: k, v, post-attention, post-FFN.
 const CONV_PATHS: usize = 4;
 
+#[derive(Clone)]
 struct KvSlot {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
@@ -379,6 +379,7 @@ struct KvSlot {
 
 /// One short-conv history: a FIFO of the most recent inputs plus an undo log of the rows
 /// evicted since a mark was taken, so a partial rollback can restore an earlier window.
+#[derive(Clone)]
 struct ConvPath {
     rows: Vec<Vec<f32>>,
     undo: Vec<Vec<f32>>,
