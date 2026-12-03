@@ -286,7 +286,8 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let gguf = lm_loader::Gguf::open(&model_path)?;
+    let gguf = lm_loader::Gguf::open(&model_path)
+        .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Hy4-flash CPU forward (P2): greedy decode with explicit prompt IDs.
     if gguf.architecture()? == "hy_v4_flash" {
         let cfg = hy4::Config::from_gguf(&gguf)?;
