@@ -1518,6 +1518,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     /// IQ1_S superblocks (50 bytes): 2048-entry i8 grids + a ±1/8 offset.
     pub fn dot_iq1s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
         if !dotprod_available() {
