@@ -109,9 +109,16 @@ pub fn generate_with_drafter(
     let stats_before = model.stats.clone();
 
     let t0 = Instant::now();
+    let cond_dim = drafter.and_then(|d| d.cond_dim());
+    let mut ext_tail_hidden: Vec<f32> = Vec::new();
     let (mut logits, mut h_prev, radix_hit) = if matches!(mode, DecodeMode::SpeculativeMtp(_)) {
         let (l, h, hit) = model.prefill_spec(prompt, p.chunk, st)?;
         (l, Some(h), hit)
+    } else if matches!(mode, DecodeMode::SpeculativeExternal(_)) && cond_dim.is_some() {
+        let win = drafter.unwrap().window();
+        let (l, h_tail) = model.prefill_with_hidden(prompt, p.chunk, st, win)?;
+        ext_tail_hidden = h_tail;
+        (l, None, 0)
     } else {
         let (l, hit) = model.prefill_radix(prompt, p.chunk, st)?;
         (l, None, hit)
@@ -166,6 +173,29 @@ pub fn generate_with_drafter(
         DecodeMode::SpeculativeExternal(k) => {
             let drafter = drafter.expect("external drafter present");
             let mut context = prompt.to_vec();
+            let hdim = cond_dim.unwrap_or(0);
+            let win = drafter.window();
+            let mut h_history: Vec<Vec<f32>> = Vec::new();
+            let mut pending_h: Vec<f32> = Vec::new();
+            if hdim > 0 {
+                // ext_tail_hidden holds [h[n - m], ..., h[n - 1]] for the last m prompt tokens.
+                // Token i's conditioning state is h[i - 1], and pending_token's is h[n - 1].
+                let m = ext_tail_hidden.len() / hdim;
+                let prompt_tail = prompt.len().min(win);
+                h_history.reserve(prompt_tail + 1);
+                let zeros_prefix = prompt_tail.saturating_sub(m.saturating_sub(1));
+                for _ in 0..zeros_prefix {
+                    h_history.push(vec![0.0f32; hdim]);
+                }
+                if m > 1 {
+                    let take = (m - 1).min(prompt_tail);
+                    let start = (m - 1) - take;
+                    for r in start..(m - 1) {
+                        h_history.push(ext_tail_hidden[r * hdim..(r + 1) * hdim].to_vec());
+                    }
+                }
+                pending_h = ext_tail_hidden[(m - 1) * hdim..m * hdim].to_vec();
+            }
             let mut pending_token = sampler.sample(&logits);
             let mut emitted = 0usize;
             while emitted < p.max_new {
@@ -173,28 +203,56 @@ pub fn generate_with_drafter(
                     break;
                 }
                 context.push(pending_token);
+                if hdim > 0 {
+                    h_history.push(std::mem::take(&mut pending_h));
+                    if h_history.len() > win {
+                        let drop_n = h_history.len() - win;
+                        h_history.drain(..drop_n);
+                    }
+                }
                 emitted += 1;
                 if emitted >= p.max_new || !has_room_for_verify(st, k) {
                     break;
                 }
-                let drafts = drafter.draft(&context, k)?;
-                let out = model.verify_drafts(st, pending_token, &drafts, &mut sampler)?;
+                let drafts = if hdim > 0 {
+                    let mut flat_h = Vec::with_capacity(h_history.len() * hdim);
+                    for row in &h_history {
+                        flat_h.extend_from_slice(row);
+                    }
+                    drafter.draft_conditioned(&context, Some(&flat_h), k)?
+                } else {
+                    drafter.draft(&context, k)?
+                };
+                let out =
+                    model.verify_drafts(st, pending_token, &drafts, &mut sampler, hdim > 0)?;
                 spec.steps += 1;
                 spec.drafted += out.drafted;
                 spec.accepted += out.accepted.len();
+                let verified_h = if hdim > 0 {
+                    model.read_hidden_rows(&out.hidden, out.accepted.len() + 1)
+                } else {
+                    Vec::new()
+                };
                 let mut stopped_while_drafting = false;
-                for d in out.accepted {
+                for (j, d) in out.accepted.into_iter().enumerate() {
                     if emitted >= p.max_new || emit(d)? {
                         stopped_while_drafting = true;
                         break;
                     }
                     context.push(d);
+                    if hdim > 0 {
+                        h_history.push(verified_h[j * hdim..(j + 1) * hdim].to_vec());
+                    }
                     emitted += 1;
                 }
                 if stopped_while_drafting {
                     break;
                 }
                 pending_token = out.next;
+                if hdim > 0 {
+                    let last_row = verified_h.len() / hdim - 1;
+                    pending_h = verified_h[last_row * hdim..(last_row + 1) * hdim].to_vec();
+                }
             }
         }
         DecodeMode::Greedy => {

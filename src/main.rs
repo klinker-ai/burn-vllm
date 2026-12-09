@@ -109,6 +109,9 @@ struct Cli {
     /// Number of top-K teacher candidates per token for `--dump-klogits`.
     #[arg(long, default = "32")]
     klogits_top_k: usize,
+    /// Also export BF16 base-model hidden states (`KLOGITS2`) for hidden-conditioned PHOTON drafters.
+    #[arg(long)]
+    klogits_hidden: bool,
     /// Text file to tokenize for `--dump-klogits` (defaults to `--prompt` values).
     #[arg(long)]
     corpus: Option<PathBuf>,
@@ -369,6 +372,7 @@ fn main() -> Result<()> {
             args.klogits_top_k,
             args.chunk,
             args.ctx,
+            args.klogits_hidden,
         );
     }
     let photon_drafter = match &args.photon_draft {
@@ -386,10 +390,19 @@ fn main() -> Result<()> {
                     model.cfg.vocab
                 );
             }
+            if let Some(cd) = d.cond_dim() {
+                if cd != model.cfg.hidden {
+                    bail!(
+                        "PHOTON drafter cond_dim {cd} does not match base model hidden {}",
+                        model.cfg.hidden
+                    );
+                }
+            }
             eprintln!(
-                "photon-draft: loaded {} (k={})",
+                "photon-draft: loaded {} (k={}, cond_dim={:?})",
                 path.display(),
-                args.photon_draft_k
+                args.photon_draft_k,
+                d.cond_dim()
             );
             Some(d)
         }
@@ -550,6 +563,7 @@ mod tests {
             photon_dtype: "f32".into(),
             dump_klogits: None,
             klogits_top_k: 32,
+            klogits_hidden: false,
             corpus: None,
             photon_draft: None,
             photon_draft_k: 4,

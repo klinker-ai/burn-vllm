@@ -268,6 +268,56 @@ impl Model {
         Ok(out)
     }
 
+    /// Read the first `rows` hidden-state vectors (`[rows, hidden]`) from a GPU buffer
+    /// returned by `forward_ext` with `keep_hidden: true`.
+    pub fn read_hidden_rows(&self, buf: &Buf, rows: usize) -> Vec<f32> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        let slice = Self::row(buf, 0, rows, self.cfg.hidden);
+        self.gpu.read_f32(&slice)
+    }
+
+    /// Prefill `prompt` in chunks and return `(last_logits, tail_hidden)` where
+    /// `tail_hidden` contains the normed hidden states `[prompt.len().min(tail_len), hidden]`
+    /// for the final `tail_len` tokens of `prompt`.
+    pub fn prefill_with_hidden(
+        &mut self,
+        prompt: &[u32],
+        chunk: usize,
+        st: &mut State,
+        tail_len: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        let hidden = self.cfg.hidden;
+        let want_start = prompt.len().saturating_sub(tail_len.max(1));
+        let mut tail_hidden = Vec::with_capacity((prompt.len() - want_start) * hidden);
+        let mut last_logits = Vec::new();
+        let mut pos = 0usize;
+        for ch in prompt.chunks(chunk.max(1)) {
+            let ch_end = pos + ch.len();
+            let need_h = ch_end > want_start;
+            let out = self.forward_ext(
+                ch,
+                st,
+                FwdOpts {
+                    keep_hidden: need_h,
+                    ..Default::default()
+                },
+            )?;
+            if need_h {
+                let h_buf = out.hidden.expect("hidden requested");
+                let skip = want_start.saturating_sub(pos);
+                let take = ch.len() - skip;
+                let sub = Self::row(&h_buf, skip, take, hidden);
+                tail_hidden.extend_from_slice(&self.gpu.read_f32(&sub));
+            }
+            last_logits = out.logits;
+            pos = ch_end;
+        }
+        Ok((last_logits, tail_hidden))
+    }
+
     /// Verify `drafts` proposed by an external drafter (e.g. a PHOTON drafter adapter) in
     /// one batched forward pass over `[pending, drafts...]`, rolling back GDN and KV state
     /// after the last accepted draft.
@@ -277,10 +327,11 @@ impl Model {
         pending: u32,
         drafts: &[u32],
         sampler: &mut Sampler,
+        keep_hidden: bool,
     ) -> Result<SpecOut> {
         let pos0 = st.pos;
         self.ensure_pages(st, pos0 + drafts.len() + 1)?;
-        let out = self.verify_drafts_inner(st, pending, drafts, sampler, false)?;
+        let out = self.verify_drafts_inner(st, pending, drafts, sampler, keep_hidden)?;
         self.prof.tick(&self.gpu, 9);
         Ok(out)
     }

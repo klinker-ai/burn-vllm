@@ -12,7 +12,7 @@ use lm_loader::Gguf;
 use photon_lm::{
     Photon,
     bundle::{BUNDLE_MAGIC, PhotonBundle},
-    burn_tensor::{DType, Device, FloatDType, Int, Tensor},
+    burn_tensor::{DType, Device, FloatDType, Int, Tensor, TensorData},
     encoder::EncoderCache,
     generate::GenerationMode,
 };
@@ -337,6 +337,19 @@ pub fn generate(
     model: &Photon,
     prompt: &[u32],
     params: &GenerateParams,
+    on_token: impl FnMut(u32) -> Result<bool>,
+) -> Result<Outcome> {
+    generate_with_cond(model, prompt, None, params, on_token)
+}
+
+/// Same as [`generate`], with optional per-token conditioning states
+/// (`[prompt.len(), cond_dim]` flattened row-major) for hidden-state-conditioned
+/// PHOTON drafters.
+pub fn generate_with_cond(
+    model: &Photon,
+    prompt: &[u32],
+    cond: Option<&[f32]>,
+    params: &GenerateParams,
     mut on_token: impl FnMut(u32) -> Result<bool>,
 ) -> Result<Outcome> {
     ensure!(!prompt.is_empty(), "prompt cannot be empty");
@@ -356,11 +369,29 @@ pub fn generate(
     all_tokens.extend(prompt.iter().map(|&id| id as i32));
     all_tokens.resize(padded_len, 0);
 
+    let cond_tensor = match (cond, model.config.cond_dim) {
+        (Some(slice), Some(cond_dim)) => {
+            ensure!(
+                slice.len() == prompt_len * cond_dim,
+                "conditioning slice length {} != prompt_len ({prompt_len}) * cond_dim ({cond_dim})",
+                slice.len()
+            );
+            let mut padded = Vec::with_capacity(padded_len * cond_dim);
+            padded.extend_from_slice(slice);
+            padded.resize(padded_len * cond_dim, 0.0);
+            Some(Tensor::<2>::from_data(
+                TensorData::new(padded, [padded_len, cond_dim]),
+                &model.device,
+            ))
+        }
+        _ => None,
+    };
+
     let t0 = Instant::now();
-    let encoder_states = model.encode(Tensor::<1, Int>::from_ints(
-        all_tokens.as_slice(),
-        &model.device,
-    ));
+    let encoder_states = model.encode_with_cond(
+        Tensor::<1, Int>::from_ints(all_tokens.as_slice(), &model.device),
+        cond_tensor,
+    );
     let top_cfg = &model.config.levels[levels - 1];
     let mut top_inputs = model.encoder[levels - 1].chunker.forward(
         encoder_states[levels - 1].clone(),
@@ -570,9 +601,12 @@ impl PhotonDrafter {
         // Warm up once at load time with the fixed window shape so CUDA/CubeCL
         // kernel compilation and autotuning never stall decode steps.
         let t0 = Instant::now();
-        let _ = drafter.draft(&vec![0u32; window], compression)?;
+        let warm_cond = drafter.cond_dim().map(|cd| vec![0.0f32; window * cd]);
+        let _ =
+            drafter.draft_conditioned(&vec![0u32; window], warm_cond.as_deref(), compression)?;
         eprintln!(
-            "photon-draft: warmed up (window={window}, k={compression}) in {:.2}s",
+            "photon-draft: warmed up (window={window}, k={compression}, cond_dim={:?}) in {:.2}s",
+            drafter.cond_dim(),
             t0.elapsed().as_secs_f64()
         );
         Ok(drafter)
@@ -583,11 +617,33 @@ impl PhotonDrafter {
         self.model.config.vocab
     }
 
+    /// Base-model hidden dimension expected by this drafter (`None` for token-only drafters).
+    pub fn cond_dim(&self) -> Option<usize> {
+        self.model.config.cond_dim
+    }
+
+    /// Fixed context window length (in tokens) fed to the drafter per step.
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
     /// Draft `k` greedy candidate tokens given the accepted `context` token history.
+    pub fn draft(&self, context: &[u32], k: usize) -> Result<Vec<u32>> {
+        self.draft_conditioned(context, None, k)
+    }
+
+    /// Draft `k` greedy candidate tokens given the accepted `context` token history
+    /// and optional aligned base-model hidden states `h_prev` (`[rows, cond_dim]`
+    /// covering the tail of `context`).
     ///
     /// Always feeds a fixed `self.window`-token slice (left-padded with 0 when shorter)
     /// so every draft step reuses the exact same compiled/autotuned GPU kernel shapes.
-    pub fn draft(&self, context: &[u32], k: usize) -> Result<Vec<u32>> {
+    pub fn draft_conditioned(
+        &self,
+        context: &[u32],
+        h_prev: Option<&[f32]>,
+        k: usize,
+    ) -> Result<Vec<u32>> {
         if k == 0 || context.is_empty() {
             return Ok(Vec::new());
         }
@@ -600,6 +656,22 @@ impl PhotonDrafter {
             buf[pad..].copy_from_slice(context);
             buf.as_slice()
         };
+        let cond_buf = match (self.model.config.cond_dim, h_prev) {
+            (Some(cd), Some(h)) => {
+                let rows = h.len() / cd;
+                let mut padded = vec![0.0f32; self.window * cd];
+                if rows >= self.window {
+                    let start = (rows - self.window) * cd;
+                    padded.copy_from_slice(&h[start..start + self.window * cd]);
+                } else if rows > 0 {
+                    let pad = (self.window - rows) * cd;
+                    padded[pad..].copy_from_slice(&h[..rows * cd]);
+                }
+                Some(padded)
+            }
+            (Some(cd), None) => Some(vec![0.0f32; self.window * cd]),
+            (None, _) => None,
+        };
         let mut drafts = Vec::with_capacity(k);
         let params = GenerateParams {
             max_new: k,
@@ -610,7 +682,7 @@ impl PhotonDrafter {
             },
             stop: Vec::new(),
         };
-        generate(&self.model, slice, &params, |tok| {
+        generate_with_cond(&self.model, slice, cond_buf.as_deref(), &params, |tok| {
             drafts.push(tok);
             Ok(false)
         })?;
@@ -620,6 +692,16 @@ impl PhotonDrafter {
 
 /// Magic bytes for a sparse top-K teacher logit shard (`photon-distill` `KLOGITS1` format).
 pub const KLOGITS_MAGIC: &[u8; 8] = b"KLOGITS1";
+/// Magic bytes for a sparse top-K teacher logit + BF16 hidden-state shard (`KLOGITS2` format).
+pub const KLOGITS2_MAGIC: &[u8; 8] = b"KLOGITS2";
+
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
 
 /// Extract the top-`k` `(token_id, logit)` pairs from one logits row, descending by logit.
 fn top_k_row(row: &[f32], k: usize) -> (Vec<u32>, Vec<f32>) {
@@ -647,6 +729,7 @@ pub fn dump_klogits(
     top_k: usize,
     chunk: usize,
     ctx: usize,
+    include_hidden: bool,
 ) -> Result<()> {
     ensure!(
         !tokens.is_empty(),
@@ -654,11 +737,17 @@ pub fn dump_klogits(
     );
     ensure!(top_k > 0, "--klogits-top-k must be > 0");
     let vocab = model.cfg.vocab;
+    let hidden_dim = if include_hidden { model.cfg.hidden } else { 0 };
     let k = top_k.min(vocab);
     let seq_len = tokens.len();
 
     let mut all_ids: Vec<u32> = Vec::with_capacity(seq_len * k);
     let mut all_logits: Vec<f32> = Vec::with_capacity(seq_len * k);
+    let mut all_hidden_bf16: Vec<u16> = if include_hidden {
+        Vec::with_capacity(seq_len * hidden_dim)
+    } else {
+        Vec::new()
+    };
     let started = Instant::now();
 
     let mut pos = 0usize;
@@ -668,7 +757,7 @@ pub fn dump_klogits(
         let mut st = model.new_state(ctx, 0);
 
         // Position 0 of the window has no preceding token in the teacher; emit a
-        // peaked target on window[0] so every row in KLOGITS1 is well-defined.
+        // peaked target on window[0] and a zero hidden state so every row is well-defined.
         all_ids.push(window[0]);
         all_logits.push(10.0);
         for j in 1..k {
@@ -676,9 +765,12 @@ pub fn dump_klogits(
             all_ids.push(filler);
             all_logits.push(0.0);
         }
+        if include_hidden {
+            all_hidden_bf16.resize(all_hidden_bf16.len() + hidden_dim, 0);
+        }
 
         // Run the teacher over window[0..window.len() - 1] in chunks of `chunk` tokens.
-        // Teacher row `i` predicts `window[i + 1]`.
+        // Teacher row `i` predicts `window[i + 1]` and its hidden state is `h_prev[i + 1]`.
         let feed_len = window.len().saturating_sub(1);
         let mut off = 0usize;
         while off < feed_len {
@@ -688,6 +780,7 @@ pub fn dump_klogits(
                 &mut st,
                 crate::model::FwdOpts {
                     all_rows: true,
+                    keep_hidden: include_hidden,
                     ..Default::default()
                 },
             )?;
@@ -697,6 +790,11 @@ pub fn dump_klogits(
                 let (ids, vals) = top_k_row(row, k);
                 all_ids.extend_from_slice(&ids);
                 all_logits.extend_from_slice(&vals);
+            }
+            if include_hidden {
+                let h_buf = out.hidden.expect("hidden requested");
+                let h_f32 = model.read_hidden_rows(&h_buf, rows);
+                all_hidden_bf16.extend(h_f32.into_iter().map(f32_to_bf16_bits));
             }
             off = end;
         }
@@ -710,9 +808,16 @@ pub fn dump_klogits(
 
     let mut file =
         File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
-    file.write_all(KLOGITS_MAGIC)?;
-    file.write_all(&(seq_len as u64).to_le_bytes())?;
-    file.write_all(&(k as u32).to_le_bytes())?;
+    if include_hidden {
+        file.write_all(KLOGITS2_MAGIC)?;
+        file.write_all(&(seq_len as u64).to_le_bytes())?;
+        file.write_all(&(k as u32).to_le_bytes())?;
+        file.write_all(&(hidden_dim as u32).to_le_bytes())?;
+    } else {
+        file.write_all(KLOGITS_MAGIC)?;
+        file.write_all(&(seq_len as u64).to_le_bytes())?;
+        file.write_all(&(k as u32).to_le_bytes())?;
+    }
     for &t in tokens {
         file.write_all(&t.to_le_bytes())?;
     }
@@ -722,10 +827,15 @@ pub fn dump_klogits(
     for &v in &all_logits {
         file.write_all(&v.to_le_bytes())?;
     }
+    for &h in &all_hidden_bf16 {
+        file.write_all(&h.to_le_bytes())?;
+    }
+    let header_bytes = if include_hidden { 24 } else { 20 };
+    let total_bytes = header_bytes + seq_len * 4 + seq_len * k * 8 + seq_len * hidden_dim * 2;
     eprintln!(
-        "klogits: wrote {} ({seq_len} tokens, top-{k}, {:.2} MiB)",
+        "klogits: wrote {} ({seq_len} tokens, top-{k}, hidden={hidden_dim}, {:.2} MiB)",
         out_path.display(),
-        (20 + seq_len * 4 + seq_len * k * 8) as f64 / (1024.0 * 1024.0)
+        total_bytes as f64 / (1024.0 * 1024.0)
     );
     Ok(())
 }
