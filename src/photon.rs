@@ -331,24 +331,24 @@ pub fn generate(
     all_tokens.resize(padded_len, 0);
 
     let t0 = Instant::now();
-    let prefill = model.forward(Tensor::<1, Int>::from_ints(
+    let encoder_states = model.encode(Tensor::<1, Int>::from_ints(
         all_tokens.as_slice(),
         &model.device,
     ));
     let top_cfg = &model.config.levels[levels - 1];
     let mut top_inputs = model.encoder[levels - 1].chunker.forward(
-        prefill.encoder_states[levels - 1].clone(),
+        encoder_states[levels - 1].clone(),
         top_cfg.chunk_len,
         top_cfg.hidden,
     );
-    let top_states = prefill.encoder_states[levels].clone();
+    let top_states = encoder_states[levels].clone();
     let last_top = top_states.dims()[0] - 1;
     let mut top_state = top_states.narrow(0, last_top, 1);
 
     let mut prev_latents: Vec<Tensor<1>> = (1..=levels)
         .map(|l| {
-            let units = prefill.encoder_states[l].dims()[0];
-            prefill.encoder_states[l]
+            let units = encoder_states[l].dims()[0];
+            encoder_states[l]
                 .clone()
                 .narrow(0, units - 1, 1)
                 .squeeze_dim::<1>(0)
@@ -475,17 +475,17 @@ fn reencode_top_inputs(
     prev_latents: &mut [Tensor<1>],
 ) -> Tensor<2> {
     let levels = model.config.levels();
-    let out = model.forward(Tensor::<1, Int>::from_ints(all_tokens, &model.device));
+    let encoder_states = model.encode(Tensor::<1, Int>::from_ints(all_tokens, &model.device));
     for l in 1..=levels {
-        let units = out.encoder_states[l].dims()[0];
-        prev_latents[l - 1] = out.encoder_states[l]
+        let units = encoder_states[l].dims()[0];
+        prev_latents[l - 1] = encoder_states[l]
             .clone()
             .narrow(0, units - 1, 1)
             .squeeze_dim::<1>(0);
     }
     let top = &model.config.levels[levels - 1];
     model.encoder[levels - 1].chunker.forward(
-        out.encoder_states[levels - 1].clone(),
+        encoder_states[levels - 1].clone(),
         top.chunk_len,
         top.hidden,
     )
