@@ -1,0 +1,656 @@
+//! PHOTON hierarchical autoregressive language model runtime built on `photon-lm`.
+//!
+//! Loads either a `.photon` (`PHOTONB1` binary) / `.json` weight bundle or a GGUF with
+//! `general.architecture == "photon"`, places encoder/decoder levels on the selected GPU
+//! backend while keeping large token embeddings and `lm_head` on CPU (`flex`), and runs
+//! streaming generation with `burn-vllm`'s sampler across all three PHOTON schedules
+//! (`hierarchical`, `hierarchical-append`, `recursive`).
+
+use crate::{generate as chat, sampler, tokenizer::Tokenizer};
+use anyhow::{Context, Result, bail, ensure};
+use lm_loader::Gguf;
+use photon_lm::{
+    Photon,
+    bundle::{BUNDLE_MAGIC, PhotonBundle},
+    burn_tensor::{Device, Int, Tensor},
+    encoder::EncoderCache,
+    generate::GenerationMode,
+};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    time::Instant,
+};
+
+/// Options passed from the CLI to run a PHOTON model.
+pub struct RunOptions<'a> {
+    pub backend: Option<&'a str>,
+    pub prompts: &'a [String],
+    pub raw: bool,
+    pub no_think: bool,
+    pub tokenizer: Option<&'a Path>,
+    pub mode: GenerationMode,
+    pub max_new: usize,
+    pub sampling: sampler::Params,
+}
+
+/// Generation knobs for one PHOTON turn.
+pub struct GenerateParams {
+    pub max_new: usize,
+    pub mode: GenerationMode,
+    pub sampling: sampler::Params,
+    pub stop: Vec<u32>,
+}
+
+/// Timing and length summary for one PHOTON generation turn.
+pub struct Outcome {
+    pub prompt_len: usize,
+    pub padded_len: usize,
+    pub generated: usize,
+    pub prefill_secs: f64,
+    pub decode_secs: f64,
+}
+
+/// Returns `true` when `path` is a PHOTON bundle (`.photon`, `.json`, or starts with `PHOTONB1`).
+pub fn is_bundle_path(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("photon") || ext.eq_ignore_ascii_case("json") {
+            return true;
+        }
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && &magic == BUNDLE_MAGIC
+}
+
+/// Parse a CLI schedule name into a [`GenerationMode`].
+pub fn parse_mode(name: &str) -> Result<GenerationMode> {
+    match name {
+        "hierarchical" | "hier" => Ok(GenerationMode::Hierarchical),
+        "hierarchical-append" | "hier-append" => Ok(GenerationMode::HierarchicalAppend),
+        "recursive" | "rec" => Ok(GenerationMode::Recursive),
+        other => bail!(
+            "unknown --photon-mode {other:?} (expected hierarchical, hierarchical-append, or recursive)"
+        ),
+    }
+}
+
+fn mode_name(mode: GenerationMode) -> &'static str {
+    match mode {
+        GenerationMode::Hierarchical => "hierarchical",
+        GenerationMode::HierarchicalAppend => "hierarchical-append",
+        GenerationMode::Recursive => "recursive",
+    }
+}
+
+/// Resolve `--backend` to a `photon-lm` compute [`Device`] and whether to split
+/// embeddings / `lm_head` onto CPU (`flex`) while placing `level.*` on GPU.
+pub fn resolve_device(backend: Option<&str>) -> Result<(Device, bool)> {
+    match backend {
+        Some("flex") => Ok((Device::flex(), false)),
+        #[cfg(feature = "cuda")]
+        Some("cuda") | None => Ok((Device::cuda(0), true)),
+        #[cfg(feature = "wgpu")]
+        Some("wgpu") => Ok((Device::wgpu(Default::default()), true)),
+        #[cfg(all(feature = "wgpu", not(feature = "cuda")))]
+        None => Ok((Device::wgpu(Default::default()), true)),
+        #[cfg(feature = "cpu")]
+        Some("cpu") => Ok((Device::cpu(), false)),
+        #[cfg(all(feature = "cpu", not(any(feature = "cuda", feature = "wgpu"))))]
+        None => Ok((Device::cpu(), false)),
+        #[cfg(not(feature = "cpu"))]
+        Some("cpu") => Ok((Device::flex(), false)),
+        #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "cpu")))]
+        None => Ok((Device::flex(), false)),
+        Some(other) => bail!("backend {other} not available in this build"),
+    }
+}
+
+/// Read a `.photon` binary bundle or `.json` bundle using `mmap` so the raw file
+/// does not stay resident as an anonymous heap allocation during deserialization.
+pub fn load_bundle(path: &Path) -> Result<PhotonBundle> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: the bundle file is read-only for the duration of this mapping and
+    // dropped before returning.
+    let bytes = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("mapping {}", path.display()))?;
+    let bundle = if bytes.starts_with(BUNDLE_MAGIC) {
+        PhotonBundle::from_bytes(&bytes)
+            .with_context(|| format!("parsing binary PHOTON bundle {}", path.display()))?
+    } else {
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing JSON PHOTON bundle {}", path.display()))?
+    };
+    drop(bytes);
+    drop(file);
+    Ok(bundle)
+}
+
+/// Build a [`Photon`] model from a bundle, splitting embeddings / `lm_head` onto
+/// CPU (`flex`) when `split_embed_to_cpu` is enabled for a GPU compute device.
+pub fn load_placed(
+    bundle: PhotonBundle,
+    compute_device: &Device,
+    split_embed_to_cpu: bool,
+) -> Result<Photon> {
+    let model = if split_embed_to_cpu {
+        Photon::from_bundle_placed(bundle, &|name| {
+            if name.starts_with("level.") {
+                compute_device.clone()
+            } else {
+                Device::flex()
+            }
+        })
+    } else {
+        Photon::from_bundle_placed(bundle, &|_| compute_device.clone())
+    };
+    model.context("loading PHOTON weights")
+}
+
+/// Load a [`Photon`] model from a `.photon` or `.json` bundle file.
+pub fn load_from_bundle(path: &Path, backend: Option<&str>) -> Result<Photon> {
+    let (compute, split) = resolve_device(backend)?;
+    let bundle = load_bundle(path)?;
+    load_placed(bundle, &compute, split)
+}
+
+/// Load a [`Photon`] model from a `general.architecture == "photon"` GGUF.
+pub fn load_from_gguf(gguf: &Gguf, backend: Option<&str>) -> Result<Photon> {
+    let (compute, split) = resolve_device(backend)?;
+    let converted = photon_convert::convert_gguf(gguf).context("converting PHOTON GGUF")?;
+    load_placed(converted.bundle, &compute, split)
+}
+
+/// Run a PHOTON model from a `.photon` or `.json` bundle file.
+pub fn run_bundle(path: &Path, opts: &RunOptions<'_>) -> Result<()> {
+    let model = load_from_bundle(path, opts.backend)?;
+    let tok = opts
+        .tokenizer
+        .map(Tokenizer::from_hf_json)
+        .transpose()
+        .context("loading --tokenizer")?;
+    run_loaded(&model, tok.as_ref(), opts)
+}
+
+/// Run a PHOTON model from an already-opened `photon` GGUF file.
+pub fn run_gguf(gguf: &Gguf, opts: &RunOptions<'_>) -> Result<()> {
+    let tok = match opts.tokenizer {
+        Some(path) => Some(Tokenizer::from_hf_json(path).context("loading --tokenizer")?),
+        None => Tokenizer::from_gguf(gguf).ok(),
+    };
+    let model = load_from_gguf(gguf, opts.backend)?;
+    run_loaded(&model, tok.as_ref(), opts)
+}
+
+fn run_loaded(model: &Photon, tok: Option<&Tokenizer>, opts: &RunOptions<'_>) -> Result<()> {
+    let levels = model.config.levels();
+    let compression = model.config.cumulative_chunk(levels);
+    eprintln!(
+        "photon: vocab={}, d_model={}, levels={}, compression={}, mode={}",
+        model.config.vocab,
+        model.config.d_model,
+        levels,
+        compression,
+        mode_name(opts.mode),
+    );
+
+    let stop: Vec<u32> = match tok {
+        Some(tok) => ["<|im_end|>", "<|endoftext|>"]
+            .iter()
+            .filter_map(|s| tok.token_id(s))
+            .chain([tok.eos])
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let params = GenerateParams {
+        max_new: opts.max_new,
+        mode: opts.mode,
+        sampling: opts.sampling.clone(),
+        stop,
+    };
+
+    for (pi, raw_prompt) in opts.prompts.iter().enumerate() {
+        let (prompt, header_text) = match tok {
+            Some(tok) => {
+                let text = if opts.raw {
+                    raw_prompt.clone()
+                } else {
+                    chat::chat_prompt([("user", raw_prompt.as_str())], !opts.no_think)
+                };
+                let ids = tok.encode(&text)?;
+                (ids, Some(text))
+            }
+            None => {
+                let ids = parse_token_ids(raw_prompt).with_context(|| {
+                    "no tokenizer loaded; pass --tokenizer tokenizer.json or pass comma-separated token IDs via --prompt"
+                })?;
+                (ids, None)
+            }
+        };
+
+        if opts.prompts.len() > 1 {
+            eprintln!("--- prompt {}: {} tokens ---", pi + 1, prompt.len());
+        } else {
+            eprintln!("prompt: {} tokens", prompt.len());
+        }
+
+        if let Some(text) = &header_text {
+            print!("{text}");
+            std::io::stdout().flush()?;
+        }
+
+        let mut out_bytes = Vec::new();
+        let mut printed = 0usize;
+        let mut first_id = true;
+        let out = generate(model, &prompt, &params, |next| {
+            match tok {
+                Some(tok) => {
+                    out_bytes.extend(tok.token_bytes(next));
+                    let valid = match std::str::from_utf8(&out_bytes[printed..]) {
+                        Ok(s) => s.len(),
+                        Err(e) => e.valid_up_to(),
+                    };
+                    print!(
+                        "{}",
+                        std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
+                    );
+                    printed += valid;
+                }
+                None => {
+                    if !first_id {
+                        print!(" ");
+                    }
+                    print!("{next}");
+                    first_id = false;
+                }
+            }
+            std::io::stdout().flush()?;
+            Ok(false)
+        })?;
+        println!();
+        eprintln!(
+            "prefill: {} tok ({} padded) in {:.2}s ({:.1} tok/s) | decode: {} tok in {:.2}s ({:.2} tok/s)",
+            out.prompt_len,
+            out.padded_len,
+            out.prefill_secs,
+            out.padded_len as f64 / out.prefill_secs.max(1e-9),
+            out.generated,
+            out.decode_secs,
+            out.generated as f64 / out.decode_secs.max(1e-9),
+        );
+    }
+
+    Ok(())
+}
+
+fn parse_token_ids(text: &str) -> Result<Vec<u32>> {
+    let ids: Vec<u32> = text
+        .split(',')
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| {
+            part.trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid token id {part:?}"))
+        })
+        .collect::<Result<_>>()?;
+    ensure!(!ids.is_empty(), "empty token id list");
+    Ok(ids)
+}
+
+/// Prefill `prompt` (right-padded with token 0 to the meta-context boundary) and
+/// decode up to `params.max_new` tokens, streaming each emitted token to `on_token`.
+///
+/// Mirrors `photon_lm::generate::run_schedule` so greedy decoding (`temperature <= 0`
+/// or `top_k == 1`) matches `Photon::generate_greedy` token-for-token while adding
+/// streaming, stop tokens, and temperature/top-k/top-p sampling.
+pub fn generate(
+    model: &Photon,
+    prompt: &[u32],
+    params: &GenerateParams,
+    mut on_token: impl FnMut(u32) -> Result<bool>,
+) -> Result<Outcome> {
+    ensure!(!prompt.is_empty(), "prompt cannot be empty");
+    let vocab = model.config.vocab;
+    for &id in prompt {
+        ensure!(
+            (id as usize) < vocab,
+            "token id {id} is outside vocabulary (0..{vocab})"
+        );
+    }
+
+    let levels = model.config.levels();
+    let batch = model.config.cumulative_chunk(levels);
+    let prompt_len = prompt.len();
+    let padded_len = prompt_len.div_ceil(batch) * batch;
+    let mut all_tokens: Vec<i32> = Vec::with_capacity(padded_len + params.max_new);
+    all_tokens.extend(prompt.iter().map(|&id| id as i32));
+    all_tokens.resize(padded_len, 0);
+
+    let t0 = Instant::now();
+    let prefill = model.forward(Tensor::<1, Int>::from_ints(
+        all_tokens.as_slice(),
+        &model.device,
+    ));
+    let top_cfg = &model.config.levels[levels - 1];
+    let mut top_inputs = model.encoder[levels - 1].chunker.forward(
+        prefill.encoder_states[levels - 1].clone(),
+        top_cfg.chunk_len,
+        top_cfg.hidden,
+    );
+    let top_states = prefill.encoder_states[levels].clone();
+    let last_top = top_states.dims()[0] - 1;
+    let mut top_state = top_states.narrow(0, last_top, 1);
+
+    let mut prev_latents: Vec<Tensor<1>> = (1..=levels)
+        .map(|l| {
+            let units = prefill.encoder_states[l].dims()[0];
+            prefill.encoder_states[l]
+                .clone()
+                .narrow(0, units - 1, 1)
+                .squeeze_dim::<1>(0)
+        })
+        .collect();
+    let mut top_cache: EncoderCache = model.encoder[levels - 1].new_cache();
+    let _ = model.encoder[levels - 1].encode_summaries_cached(top_inputs.clone(), &mut top_cache);
+    let prefill_secs = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let mut sampler = sampler::Sampler::new(params.sampling.clone());
+    let mut generated = 0usize;
+    let steps = params.max_new.div_ceil(batch);
+
+    'outer: for _ in 0..steps {
+        let mut latents = top_state.clone();
+        let mut bottleneck = None;
+        let mut stopped = false;
+
+        for l in (1..=levels).rev() {
+            let cfg = &model.config.levels[l - 1];
+            let units = latents.dims()[0];
+            let mut produced: Vec<Tensor<1>> = Vec::with_capacity(units * cfg.chunk_len);
+
+            for g in 0..units {
+                let prev = if g == 0 {
+                    prev_latents[l - 1].clone()
+                } else {
+                    latents.clone().narrow(0, g - 1, 1).squeeze_dim::<1>(0)
+                };
+                let prefix = model.decoder[l - 1]
+                    .converter
+                    .forward(prev.unsqueeze_dim::<2>(0))
+                    .squeeze_dim::<2>(0);
+                let local = &model.decoder[l - 1].local;
+                let mut cache = local.start(&prefix);
+                let mut state = cache.last.clone();
+
+                for j in 0..cfg.chunk_len {
+                    if j > 0 {
+                        state = local.step_cached(&mut cache, state);
+                    }
+                    if l == 1 {
+                        let logits_t = model.lm_head.forward(state.clone().unsqueeze_dim::<2>(0));
+                        let logits: Vec<f32> = logits_t
+                            .into_data()
+                            .try_to_vec()
+                            .map_err(|err| anyhow::anyhow!("cannot read PHOTON logits: {err}"))?;
+                        let next = sampler.sample(&logits);
+                        if params.stop.contains(&next) {
+                            stopped = true;
+                            break;
+                        }
+                        all_tokens.push(next as i32);
+                        generated += 1;
+                        if on_token(next)? || generated >= params.max_new {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    produced.push(state.clone());
+                }
+                if stopped {
+                    break;
+                }
+            }
+
+            if stopped {
+                break 'outer;
+            }
+            prev_latents[l - 1] = latents.narrow(0, units - 1, 1).squeeze_dim::<1>(0);
+            latents = Tensor::stack(produced, 0);
+            if l == levels {
+                bottleneck = Some(latents.clone());
+            }
+        }
+
+        if generated >= params.max_new {
+            break;
+        }
+
+        match params.mode {
+            GenerationMode::Hierarchical => {
+                top_inputs = reencode_top_inputs(model, &all_tokens, &mut prev_latents);
+                top_cache = model.encoder[levels - 1].new_cache();
+                let states = model.encoder[levels - 1]
+                    .encode_summaries_cached(top_inputs.clone(), &mut top_cache);
+                let last = states.dims()[0] - 1;
+                top_state = states.narrow(0, last, 1);
+            }
+            GenerationMode::HierarchicalAppend => {
+                let all = reencode_top_inputs(model, &all_tokens, &mut prev_latents);
+                let rows = all.dims()[0];
+                let last = all.narrow(0, rows - 1, 1);
+                top_inputs = Tensor::cat(vec![top_inputs, last.clone()], 0);
+                top_state = model.encoder[levels - 1].encode_summaries_cached(last, &mut top_cache);
+            }
+            GenerationMode::Recursive => {
+                let bottleneck = bottleneck.expect("at least one PHOTON level");
+                let summary = model.encoder[levels - 1].chunker.forward(
+                    bottleneck,
+                    top_cfg.chunk_len,
+                    top_cfg.hidden,
+                );
+                top_inputs = Tensor::cat(vec![top_inputs, summary.clone()], 0);
+                top_state =
+                    model.encoder[levels - 1].encode_summaries_cached(summary, &mut top_cache);
+            }
+        }
+    }
+
+    Ok(Outcome {
+        prompt_len,
+        padded_len,
+        generated,
+        prefill_secs,
+        decode_secs: t1.elapsed().as_secs_f64(),
+    })
+}
+
+fn reencode_top_inputs(
+    model: &Photon,
+    all_tokens: &[i32],
+    prev_latents: &mut [Tensor<1>],
+) -> Tensor<2> {
+    let levels = model.config.levels();
+    let out = model.forward(Tensor::<1, Int>::from_ints(all_tokens, &model.device));
+    for l in 1..=levels {
+        let units = out.encoder_states[l].dims()[0];
+        prev_latents[l - 1] = out.encoder_states[l]
+            .clone()
+            .narrow(0, units - 1, 1)
+            .squeeze_dim::<1>(0);
+    }
+    let top = &model.config.levels[levels - 1];
+    model.encoder[levels - 1].chunker.forward(
+        out.encoder_states[levels - 1].clone(),
+        top.chunk_len,
+        top.hidden,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use photon_lm::{PhotonConfig, generate::GenerateConfig};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn greedy_params(mode: GenerationMode, max_new: usize, stop: Vec<u32>) -> GenerateParams {
+        GenerateParams {
+            max_new,
+            mode,
+            sampling: sampler::Params {
+                temperature: 0.0,
+                ..sampler::Params::default()
+            },
+            stop,
+        }
+    }
+
+    #[test]
+    fn parse_mode_accepts_known_names_and_rejects_unknown() {
+        assert_eq!(
+            parse_mode("hierarchical").unwrap(),
+            GenerationMode::Hierarchical
+        );
+        assert_eq!(parse_mode("hier").unwrap(), GenerationMode::Hierarchical);
+        assert_eq!(
+            parse_mode("hierarchical-append").unwrap(),
+            GenerationMode::HierarchicalAppend
+        );
+        assert_eq!(
+            parse_mode("hier-append").unwrap(),
+            GenerationMode::HierarchicalAppend
+        );
+        assert_eq!(parse_mode("recursive").unwrap(), GenerationMode::Recursive);
+        assert_eq!(parse_mode("rec").unwrap(), GenerationMode::Recursive);
+        assert!(parse_mode("unknown").is_err());
+    }
+
+    #[test]
+    fn bundle_round_trip_binary_and_json() {
+        let device = Device::flex();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let bundle = model.to_bundle();
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("burn-vllm-photon-test-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bin_path = dir.join("tiny.photon");
+        let json_path = dir.join("tiny.json");
+        std::fs::write(&bin_path, bundle.to_bytes()).unwrap();
+        std::fs::write(&json_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        assert!(is_bundle_path(&bin_path));
+        assert!(is_bundle_path(&json_path));
+
+        for path in [&bin_path, &json_path] {
+            let loaded = load_from_bundle(path, Some("flex")).unwrap();
+            assert_eq!(loaded.to_bundle(), bundle);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn generate_greedy_matches_photon_lm_all_schedules() {
+        let device = Device::flex();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let prompt = [1u32, 2, 3, 4];
+
+        for mode in [
+            GenerationMode::Hierarchical,
+            GenerationMode::HierarchicalAppend,
+            GenerationMode::Recursive,
+        ] {
+            let expected: Vec<i32> = model
+                .generate_greedy(
+                    Tensor::<1, Int>::from_ints([1i32, 2, 3, 4], &device),
+                    GenerateConfig {
+                        max_new_tokens: 8,
+                        mode,
+                    },
+                )
+                .into_data()
+                .try_to_vec()
+                .unwrap();
+
+            let mut got = Vec::new();
+            let outcome = generate(&model, &prompt, &greedy_params(mode, 8, vec![]), |tok| {
+                got.push(tok as i32);
+                Ok(false)
+            })
+            .unwrap();
+
+            assert_eq!(outcome.prompt_len, 4);
+            assert_eq!(outcome.padded_len, 4);
+            assert_eq!(outcome.generated, 8);
+            assert_eq!(got, expected[4..], "mismatch for {mode:?}");
+        }
+    }
+
+    #[test]
+    fn generate_respects_max_new_and_stop_tokens() {
+        let device = Device::flex();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let prompt = [1u32, 2, 3, 4];
+
+        let mut full = Vec::new();
+        generate(
+            &model,
+            &prompt,
+            &greedy_params(GenerationMode::Recursive, 6, vec![]),
+            |tok| {
+                full.push(tok);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(full.len(), 6);
+
+        let stop_tok = full[2];
+        let mut stopped = Vec::new();
+        let outcome = generate(
+            &model,
+            &prompt,
+            &greedy_params(GenerationMode::Recursive, 6, vec![stop_tok]),
+            |tok| {
+                stopped.push(tok);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.generated, stopped.len());
+        assert!(stopped.len() <= 2);
+        assert!(!stopped.contains(&stop_tok));
+    }
+
+    #[test]
+    fn generate_pads_unaligned_prompts() {
+        let device = Device::flex();
+        let model = Photon::new(PhotonConfig::tiny(), &device);
+        let prompt = [1u32, 2, 3]; // tiny has compression = 4
+
+        let mut got = Vec::new();
+        let outcome = generate(
+            &model,
+            &prompt,
+            &greedy_params(GenerationMode::Hierarchical, 3, vec![]),
+            |tok| {
+                got.push(tok);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.prompt_len, 3);
+        assert_eq!(outcome.padded_len, 4);
+        assert_eq!(outcome.generated, 3);
+        assert_eq!(got.len(), 3);
+    }
+}

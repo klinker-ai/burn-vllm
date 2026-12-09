@@ -7,6 +7,7 @@ mod inkling2;
 mod kernels;
 mod kolibri;
 mod model;
+mod photon;
 mod quant;
 mod radix;
 mod sampler;
@@ -29,7 +30,7 @@ struct Cli {
     /// GGUF file (qwen35moe). Default: the Qwen3.5-35B-A3B MXFP4 snapshot in the HF cache.
     #[arg(long)]
     model: Option<PathBuf>,
-    /// Runtime: cuda, wgpu or cpu (default: cuda if built, else wgpu, else cpu).
+    /// Runtime: cuda, wgpu, cpu or flex (default: cuda if built, else wgpu, else cpu).
     #[arg(long)]
     backend: Option<String>,
     /// User message; repeat to test RadixAttention prefix reuse.
@@ -96,6 +97,9 @@ struct Cli {
     /// Hugging Face `tokenizer.json` for GGUFs that do not embed their tokenizer.
     #[arg(long)]
     tokenizer: Option<PathBuf>,
+    /// PHOTON decoding schedule: hierarchical, hierarchical-append, or recursive.
+    #[arg(long, default = "hierarchical")]
+    photon_mode: String,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -176,7 +180,33 @@ fn main() -> Result<()> {
     env_logger::init();
     enable_kernel_cache();
     let model_path = args.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
+    if photon::is_bundle_path(&model_path) {
+        let opts = photon::RunOptions {
+            backend: args.backend.as_deref(),
+            prompts: &args.prompts,
+            raw: args.raw,
+            no_think: args.no_think,
+            tokenizer: args.tokenizer.as_deref(),
+            mode: photon::parse_mode(&args.photon_mode)?,
+            max_new: args.n,
+            sampling: args.sampling(),
+        };
+        return photon::run_bundle(&model_path, &opts);
+    }
     let gguf = lm_loader::Gguf::open(&model_path)?;
+    if gguf.architecture()? == "photon" {
+        let opts = photon::RunOptions {
+            backend: args.backend.as_deref(),
+            prompts: &args.prompts,
+            raw: args.raw,
+            no_think: args.no_think,
+            tokenizer: args.tokenizer.as_deref(),
+            mode: photon::parse_mode(&args.photon_mode)?,
+            max_new: args.n,
+            sampling: args.sampling(),
+        };
+        return photon::run_gguf(&gguf, &opts);
+    }
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {
@@ -436,6 +466,7 @@ mod tests {
             embed_image: Vec::new(),
             embed_video: Vec::new(),
             tokenizer: None,
+            photon_mode: "hierarchical".into(),
         }
     }
 
