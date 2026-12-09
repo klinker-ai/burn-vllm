@@ -380,14 +380,20 @@ pub fn generate(
                 .squeeze_dim::<1>(0)
         })
         .collect();
-    let mut top_cache: EncoderCache = model.encoder[levels - 1].new_cache();
-    let _ = model.encoder[levels - 1].encode_summaries_cached(top_inputs.clone(), &mut top_cache);
+    let steps = params.max_new.div_ceil(batch);
+    let mut top_cache: Option<EncoderCache> = if steps > 1 {
+        let mut cache = model.encoder[levels - 1].new_cache();
+        let _ = model.encoder[levels - 1].encode_summaries_cached(top_inputs.clone(), &mut cache);
+        Some(cache)
+    } else {
+        None
+    };
     let prefill_secs = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
     let mut sampler = sampler::Sampler::new(params.sampling.clone());
+    let greedy = sampler.is_greedy();
     let mut generated = 0usize;
-    let steps = params.max_new.div_ceil(batch);
 
     'outer: for _ in 0..steps {
         let mut latents = top_state.clone();
@@ -419,16 +425,22 @@ pub fn generate(
                     }
                     if l == 1 {
                         let logits_t = model.lm_head.forward(state.clone().unsqueeze_dim::<2>(0));
-                        let logits_t = if logits_t.dtype() == DType::F32 {
-                            logits_t
+                        let next = if greedy {
+                            // Keep argmax on device (4-byte scalar read instead of copying the
+                            // entire vocab logits row to host on every drafted token).
+                            logits_t.argmax(1).squeeze_dim::<1>(1).into_scalar::<i32>() as u32
                         } else {
-                            logits_t.cast(FloatDType::F32)
+                            let logits_t = if logits_t.dtype() == DType::F32 {
+                                logits_t
+                            } else {
+                                logits_t.cast(FloatDType::F32)
+                            };
+                            let logits: Vec<f32> =
+                                logits_t.into_data().try_to_vec().map_err(|err| {
+                                    anyhow::anyhow!("cannot read PHOTON logits: {err}")
+                                })?;
+                            sampler.sample(&logits)
                         };
-                        let logits: Vec<f32> = logits_t
-                            .into_data()
-                            .try_to_vec()
-                            .map_err(|err| anyhow::anyhow!("cannot read PHOTON logits: {err}"))?;
-                        let next = sampler.sample(&logits);
                         if params.stop.contains(&next) {
                             stopped = true;
                             break;
@@ -461,12 +473,15 @@ pub fn generate(
             break;
         }
 
+        let cache = top_cache
+            .as_mut()
+            .expect("top_cache initialized when steps > 1");
         match params.mode {
             GenerationMode::Hierarchical => {
                 top_inputs = reencode_top_inputs(model, &all_tokens, &mut prev_latents);
-                top_cache = model.encoder[levels - 1].new_cache();
-                let states = model.encoder[levels - 1]
-                    .encode_summaries_cached(top_inputs.clone(), &mut top_cache);
+                *cache = model.encoder[levels - 1].new_cache();
+                let states =
+                    model.encoder[levels - 1].encode_summaries_cached(top_inputs.clone(), cache);
                 let last = states.dims()[0] - 1;
                 top_state = states.narrow(0, last, 1);
             }
@@ -475,7 +490,7 @@ pub fn generate(
                 let rows = all.dims()[0];
                 let last = all.narrow(0, rows - 1, 1);
                 top_inputs = Tensor::cat(vec![top_inputs, last.clone()], 0);
-                top_state = model.encoder[levels - 1].encode_summaries_cached(last, &mut top_cache);
+                top_state = model.encoder[levels - 1].encode_summaries_cached(last, cache);
             }
             GenerationMode::Recursive => {
                 let bottleneck = bottleneck.expect("at least one PHOTON level");
@@ -485,8 +500,7 @@ pub fn generate(
                     top_cfg.hidden,
                 );
                 top_inputs = Tensor::cat(vec![top_inputs, summary.clone()], 0);
-                top_state =
-                    model.encoder[levels - 1].encode_summaries_cached(summary, &mut top_cache);
+                top_state = model.encoder[levels - 1].encode_summaries_cached(summary, cache);
             }
         }
     }
@@ -548,11 +562,20 @@ impl PhotonDrafter {
         let model = load_placed(bundle, &compute, false, dtype)?;
         let compression = model.config.cumulative_chunk(model.config.levels());
         let window = (compression * 4).min(model.config.max_seq_len);
-        Ok(Self {
+        let drafter = Self {
             model,
             mode,
             window,
-        })
+        };
+        // Warm up once at load time with the fixed window shape so CUDA/CubeCL
+        // kernel compilation and autotuning never stall decode steps.
+        let t0 = Instant::now();
+        let _ = drafter.draft(&vec![0u32; window], compression)?;
+        eprintln!(
+            "photon-draft: warmed up (window={window}, k={compression}) in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(drafter)
     }
 
     /// Vocabulary size of the drafter (must match the base model).
@@ -561,12 +584,22 @@ impl PhotonDrafter {
     }
 
     /// Draft `k` greedy candidate tokens given the accepted `context` token history.
+    ///
+    /// Always feeds a fixed `self.window`-token slice (left-padded with 0 when shorter)
+    /// so every draft step reuses the exact same compiled/autotuned GPU kernel shapes.
     pub fn draft(&self, context: &[u32], k: usize) -> Result<Vec<u32>> {
         if k == 0 || context.is_empty() {
             return Ok(Vec::new());
         }
-        let start = context.len().saturating_sub(self.window);
-        let slice = &context[start..];
+        let mut buf;
+        let slice = if context.len() >= self.window {
+            &context[context.len() - self.window..]
+        } else {
+            buf = vec![0u32; self.window];
+            let pad = self.window - context.len();
+            buf[pad..].copy_from_slice(context);
+            buf.as_slice()
+        };
         let mut drafts = Vec::with_capacity(k);
         let params = GenerateParams {
             max_new: k,
