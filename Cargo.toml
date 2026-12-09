@@ -9,15 +9,18 @@ edition = "2024"
 
 [features]
 default = ["cuda", "wgpu"]
-cpu = ["burn-cubecl/cpu"]
-cuda = ["burn-cubecl/cuda"]
-wgpu = ["burn-cubecl/wgpu", "burn-cubecl/vulkan"]
+cpu = ["burn-cubecl/cpu", "photon-lm/cpu"]
+cuda = ["burn-cubecl/cuda", "photon-lm/cuda"]
+wgpu = ["burn-cubecl/wgpu", "burn-cubecl/vulkan", "photon-lm/wgpu"]
 
 [dependencies]
 lm-loader = { path = "crates/model-loader" }
+photon-lm = { path = "../photon/crates/photon-lm" }
+photon-convert = { path = "../photon/crates/photon-convert" }
 burn-cubecl = { version = "0.23.0-pre.3", default-features = false, features = ["std", "autotune", "persistence"] }
 burn-backend = { version = "0.23.0-pre.3", default-features = false }
-burn-std = { version = "0.23.0-pre.2", default-features = false }
+burn-std = { version = "0.23.0-pre.3", default-features = false }
+memmap2 = "0.9"
 futures-lite = "2"
 half = "2"
 bytemuck = "1"

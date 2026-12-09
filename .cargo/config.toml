@@ -3,3 +3,8 @@
 # in-process and the driver is loaded dynamically), so pin the bindings instead.
 [env]
 CUDARC_CUDA_VERSION = "13040"
+
+# Burn's `flex` backend (used by `photon-lm`) pulls `gemm-f16`, whose aarch64 NEON
+# assembly assumes the `fp16` target feature is enabled globally.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-feature=+fp16"]
