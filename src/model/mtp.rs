@@ -253,17 +253,58 @@ impl Model {
             cur_tok = d;
         }
         self.prof.tick(&self.gpu, 8);
-        // Verify [pending, d_1..d_k] in one pass.
+        let mut out = self.verify_drafts_inner(st, pending, &drafts, sampler, true)?;
+        let hs = out.hidden.clone();
+        if !out.accepted.is_empty() {
+            self.mtp_kv_catchup(
+                st,
+                &Self::row(&hs, 0, out.accepted.len(), hidden),
+                &out.accepted,
+                pos0,
+            );
+        }
+        out.hidden = Self::row(&hs, out.accepted.len(), 1, hidden);
+        self.prof.tick(&self.gpu, 9);
+        Ok(out)
+    }
+
+    /// Verify `drafts` proposed by an external drafter (e.g. a PHOTON drafter adapter) in
+    /// one batched forward pass over `[pending, drafts...]`, rolling back GDN and KV state
+    /// after the last accepted draft.
+    pub fn verify_drafts(
+        &mut self,
+        st: &mut State,
+        pending: u32,
+        drafts: &[u32],
+        sampler: &mut Sampler,
+    ) -> Result<SpecOut> {
+        let pos0 = st.pos;
+        self.ensure_pages(st, pos0 + drafts.len() + 1)?;
+        let out = self.verify_drafts_inner(st, pending, drafts, sampler, false)?;
+        self.prof.tick(&self.gpu, 9);
+        Ok(out)
+    }
+
+    fn verify_drafts_inner(
+        &mut self,
+        st: &mut State,
+        pending: u32,
+        drafts: &[u32],
+        sampler: &mut Sampler,
+        keep_hidden: bool,
+    ) -> Result<SpecOut> {
+        let pos0 = st.pos;
+        let k = drafts.len();
         let mut batch = Vec::with_capacity(k + 1);
         batch.push(pending);
-        batch.extend_from_slice(&drafts);
+        batch.extend_from_slice(drafts);
         let greedy = sampler.is_greedy();
         let out = self.forward_ext(
             &batch,
             st,
             FwdOpts {
                 all_rows: true,
-                keep_hidden: true,
+                keep_hidden,
                 snap: true,
                 greedy,
             },
@@ -282,20 +323,16 @@ impl Model {
                 break pred;
             }
         };
-        let hs = out.hidden.expect("hidden requested");
         if a < k {
             self.rollback_gdn(st, a + 1);
         }
         st.pos = pos0 + a + 1;
         st.tokens.truncate(st.pos);
-        if a > 0 {
-            self.mtp_kv_catchup(st, &Self::row(&hs, 0, a, hidden), &drafts[..a], pos0);
-        }
-        self.prof.tick(&self.gpu, 9);
+        let hidden = out.hidden.unwrap_or_else(|| self.gpu.alloc(1));
         Ok(SpecOut {
             accepted: drafts[..a].to_vec(),
             next,
-            hidden: Self::row(&hs, a, 1, hidden),
+            hidden,
             drafted: k,
         })
     }

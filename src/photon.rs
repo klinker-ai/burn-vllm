@@ -522,6 +522,64 @@ fn reencode_top_inputs(
     )
 }
 
+/// Lightweight PHOTON drafter adapter for speculative decoding alongside any base
+/// `burn-vllm` model (`--photon-draft <adapter.photon>`).
+pub struct PhotonDrafter {
+    model: Photon,
+    mode: GenerationMode,
+    /// Maximum context window (in tokens, rounded up to a compression multiple) fed to
+    /// the drafter per step so draft latency stays bounded O(1).
+    window: usize,
+}
+
+impl PhotonDrafter {
+    /// Load a PHOTON drafter bundle (`.photon` or `.json`) on `backend` / `dtype`.
+    pub fn load(
+        path: &Path,
+        backend: Option<&str>,
+        dtype: FloatDType,
+        mode: GenerationMode,
+    ) -> Result<Self> {
+        let model = load_from_bundle(path, backend, dtype)?;
+        let compression = model.config.cumulative_chunk(model.config.levels());
+        let window = (compression * 4).min(model.config.max_seq_len);
+        Ok(Self {
+            model,
+            mode,
+            window,
+        })
+    }
+
+    /// Vocabulary size of the drafter (must match the base model).
+    pub fn vocab(&self) -> usize {
+        self.model.config.vocab
+    }
+
+    /// Draft `k` greedy candidate tokens given the accepted `context` token history.
+    pub fn draft(&self, context: &[u32], k: usize) -> Result<Vec<u32>> {
+        if k == 0 || context.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = context.len().saturating_sub(self.window);
+        let slice = &context[start..];
+        let mut drafts = Vec::with_capacity(k);
+        let params = GenerateParams {
+            max_new: k,
+            mode: self.mode,
+            sampling: sampler::Params {
+                temperature: 0.0,
+                ..sampler::Params::default()
+            },
+            stop: Vec::new(),
+        };
+        generate(&self.model, slice, &params, |tok| {
+            drafts.push(tok);
+            Ok(false)
+        })?;
+        Ok(drafts)
+    }
+}
+
 /// Magic bytes for a sparse top-K teacher logit shard (`photon-distill` `KLOGITS1` format).
 pub const KLOGITS_MAGIC: &[u8; 8] = b"KLOGITS1";
 

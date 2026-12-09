@@ -112,6 +112,12 @@ struct Cli {
     /// Text file to tokenize for `--dump-klogits` (defaults to `--prompt` values).
     #[arg(long)]
     corpus: Option<PathBuf>,
+    /// PHOTON drafter adapter bundle (`.photon`/`.json`) for speculative decoding.
+    #[arg(long)]
+    photon_draft: Option<PathBuf>,
+    /// Number of tokens drafted per speculative step by `--photon-draft`.
+    #[arg(long, default = "4")]
+    photon_draft_k: usize,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -339,7 +345,11 @@ fn main() -> Result<()> {
         expert_slots: args.expert_slots,
         vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
         max_ctx: args.ctx,
-        spec_k: args.mtp,
+        spec_k: if args.photon_draft.is_some() {
+            args.photon_draft_k
+        } else {
+            args.mtp
+        },
     };
     let mut model = model::Model::load(gpu, gguf, &opts)?;
     if let Some(out_path) = &args.dump_klogits {
@@ -361,13 +371,43 @@ fn main() -> Result<()> {
             args.ctx,
         );
     }
+    let photon_drafter = match &args.photon_draft {
+        Some(path) => {
+            let d = photon::PhotonDrafter::load(
+                path,
+                args.backend.as_deref(),
+                photon::parse_dtype(&args.photon_dtype)?,
+                photon::parse_mode(&args.photon_mode)?,
+            )?;
+            if d.vocab() != model.cfg.vocab {
+                bail!(
+                    "PHOTON drafter vocab {} does not match base model vocab {}",
+                    d.vocab(),
+                    model.cfg.vocab
+                );
+            }
+            eprintln!(
+                "photon-draft: loaded {} (k={})",
+                path.display(),
+                args.photon_draft_k
+            );
+            Some(d)
+        }
+        None => None,
+    };
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
         .iter()
         .filter_map(|s| tok.token_id(s))
         .chain([tok.eos])
         .collect();
-    let spec_k = if model.has_mtp() { args.mtp } else { 0 };
-    if args.mtp > 0 && !model.has_mtp() {
+    let spec_k = if photon_drafter.is_some() {
+        args.photon_draft_k
+    } else if model.has_mtp() {
+        args.mtp
+    } else {
+        0
+    };
+    if args.mtp > 0 && photon_drafter.is_none() && !model.has_mtp() {
         eprintln!("warning: --mtp needs a GGUF with an MTP (nextn) block; ignoring");
     }
     let params = generate::Params {
@@ -411,20 +451,27 @@ fn main() -> Result<()> {
         print!("{text}");
         let mut out_bytes = Vec::new();
         let mut printed = 0;
-        let out = generate::generate(&mut model, &mut st, &prompt, &params, |next| {
-            out_bytes.extend(tok.token_bytes(next));
-            let valid = match std::str::from_utf8(&out_bytes[printed..]) {
-                Ok(s) => s.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            print!(
-                "{}",
-                std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
-            );
-            std::io::stdout().flush()?;
-            printed += valid;
-            Ok(false)
-        })?;
+        let out = generate::generate_with_drafter(
+            &mut model,
+            &mut st,
+            &prompt,
+            &params,
+            photon_drafter.as_ref(),
+            |next| {
+                out_bytes.extend(tok.token_bytes(next));
+                let valid = match std::str::from_utf8(&out_bytes[printed..]) {
+                    Ok(s) => s.len(),
+                    Err(e) => e.valid_up_to(),
+                };
+                print!(
+                    "{}",
+                    std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
+                );
+                std::io::stdout().flush()?;
+                printed += valid;
+                Ok(false)
+            },
+        )?;
         println!();
         if out.radix_hit > 0 {
             eprintln!(
@@ -504,6 +551,8 @@ mod tests {
             dump_klogits: None,
             klogits_top_k: 32,
             corpus: None,
+            photon_draft: None,
+            photon_draft_k: 4,
         }
     }
 

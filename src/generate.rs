@@ -46,10 +46,12 @@ pub struct SpecStats {
 }
 
 /// Decode path chosen for one turn. The requested draft count is clamped to zero when the
-/// model has no MTP head; the chosen mode then drives both prefill and decode.
+/// model has no MTP head (and no external drafter); the chosen mode then drives both prefill
+/// and decode.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeMode {
-    Speculative(usize),
+    SpeculativeMtp(usize),
+    SpeculativeExternal(usize),
     Greedy,
     Sampled,
 }
@@ -79,12 +81,26 @@ pub fn generate(
     st: &mut State,
     prompt: &[u32],
     p: &Params,
+    on_token: impl FnMut(u32) -> Result<bool>,
+) -> Result<Outcome> {
+    generate_with_drafter(model, st, prompt, p, None, on_token)
+}
+
+/// Same as [`generate`], with an optional external [`crate::photon::PhotonDrafter`] adapter
+/// for speculative decoding on models without a built-in MTP head.
+pub fn generate_with_drafter(
+    model: &mut Model,
+    st: &mut State,
+    prompt: &[u32],
+    p: &Params,
+    drafter: Option<&crate::photon::PhotonDrafter>,
     mut on_token: impl FnMut(u32) -> Result<bool>,
 ) -> Result<Outcome> {
-    let spec_k = if model.has_mtp() { p.spec_k } else { 0 };
     let mut sampler = sampler::Sampler::new(p.sampling.clone());
-    let mode = if spec_k > 0 {
-        DecodeMode::Speculative(spec_k)
+    let mode = if drafter.is_some() && p.spec_k > 0 {
+        DecodeMode::SpeculativeExternal(p.spec_k)
+    } else if model.has_mtp() && p.spec_k > 0 {
+        DecodeMode::SpeculativeMtp(p.spec_k)
     } else if sampler.is_greedy() {
         DecodeMode::Greedy
     } else {
@@ -93,7 +109,7 @@ pub fn generate(
     let stats_before = model.stats.clone();
 
     let t0 = Instant::now();
-    let (mut logits, mut h_prev, radix_hit) = if matches!(mode, DecodeMode::Speculative(_)) {
+    let (mut logits, mut h_prev, radix_hit) = if matches!(mode, DecodeMode::SpeculativeMtp(_)) {
         let (l, h, hit) = model.prefill_spec(prompt, p.chunk, st)?;
         (l, Some(h), hit)
     } else {
@@ -114,7 +130,7 @@ pub fn generate(
     };
     let mut spec = SpecStats::default();
     match mode {
-        DecodeMode::Speculative(k) => {
+        DecodeMode::SpeculativeMtp(k) => {
             let mut pending_token = sampler.sample(&logits);
             let mut emitted = 0usize;
             while emitted < p.max_new {
@@ -147,6 +163,40 @@ pub fn generate(
                 h_prev = Some(out.hidden);
             }
         }
+        DecodeMode::SpeculativeExternal(k) => {
+            let drafter = drafter.expect("external drafter present");
+            let mut context = prompt.to_vec();
+            let mut pending_token = sampler.sample(&logits);
+            let mut emitted = 0usize;
+            while emitted < p.max_new {
+                if emit(pending_token)? {
+                    break;
+                }
+                context.push(pending_token);
+                emitted += 1;
+                if emitted >= p.max_new || !has_room_for_verify(st, k) {
+                    break;
+                }
+                let drafts = drafter.draft(&context, k)?;
+                let out = model.verify_drafts(st, pending_token, &drafts, &mut sampler)?;
+                spec.steps += 1;
+                spec.drafted += out.drafted;
+                spec.accepted += out.accepted.len();
+                let mut stopped_while_drafting = false;
+                for d in out.accepted {
+                    if emitted >= p.max_new || emit(d)? {
+                        stopped_while_drafting = true;
+                        break;
+                    }
+                    context.push(d);
+                    emitted += 1;
+                }
+                if stopped_while_drafting {
+                    break;
+                }
+                pending_token = out.next;
+            }
+        }
         DecodeMode::Greedy => {
             let mut next = sampler.sample(&logits);
             for _ in 0..p.max_new {
@@ -175,6 +225,10 @@ pub fn generate(
         decode_secs: t1.elapsed().as_secs_f64(),
         prefill_stats: stats0.since(&stats_before),
         decode_stats: model.stats.since(&stats0),
-        spec: matches!(mode, DecodeMode::Speculative(_)).then_some(spec),
+        spec: matches!(
+            mode,
+            DecodeMode::SpeculativeMtp(_) | DecodeMode::SpeculativeExternal(_)
+        )
+        .then_some(spec),
     })
 }
