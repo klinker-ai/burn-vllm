@@ -112,6 +112,9 @@ struct Cli {
     /// Also export BF16 base-model hidden states (`KLOGITS2`) for hidden-conditioned PHOTON drafters.
     #[arg(long)]
     klogits_hidden: bool,
+    /// Export an `EAGLE1` hidden-state + token-embedding shard for shared-head PHOTON drafters.
+    #[arg(long)]
+    dump_eagle: Option<PathBuf>,
     /// Text file to tokenize for `--dump-klogits` (defaults to `--prompt` values).
     #[arg(long)]
     corpus: Option<PathBuf>,
@@ -355,6 +358,18 @@ fn main() -> Result<()> {
         },
     };
     let mut model = model::Model::load(gpu, gguf, &opts)?;
+    if let Some(out_path) = &args.dump_eagle {
+        let mut tokens = Vec::new();
+        if let Some(corpus_path) = &args.corpus {
+            let text = std::fs::read_to_string(corpus_path)?;
+            tokens.extend(tok.encode(&text)?);
+        } else {
+            for p in &args.prompts {
+                tokens.extend(tok.encode(p)?);
+            }
+        }
+        return photon::dump_eagle(&mut model, &tokens, out_path, args.chunk, args.ctx);
+    }
     if let Some(out_path) = &args.dump_klogits {
         let mut tokens = Vec::new();
         if let Some(corpus_path) = &args.corpus {
@@ -383,26 +398,36 @@ fn main() -> Result<()> {
                 photon::parse_dtype(&args.photon_dtype)?,
                 photon::parse_mode(&args.photon_mode)?,
             )?;
-            if d.vocab() != model.cfg.vocab {
-                bail!(
-                    "PHOTON drafter vocab {} does not match base model vocab {}",
-                    d.vocab(),
-                    model.cfg.vocab
-                );
-            }
-            if let Some(cd) = d.cond_dim() {
-                if cd != model.cfg.hidden {
+            if let Some(eh) = d.eagle_hidden_dim() {
+                if eh != model.cfg.hidden {
                     bail!(
-                        "PHOTON drafter cond_dim {cd} does not match base model hidden {}",
+                        "EAGLE PHOTON drafter hidden_dim {eh} does not match base model hidden {}",
                         model.cfg.hidden
                     );
                 }
+            } else {
+                if d.vocab() != model.cfg.vocab {
+                    bail!(
+                        "PHOTON drafter vocab {} does not match base model vocab {}",
+                        d.vocab(),
+                        model.cfg.vocab
+                    );
+                }
+                if let Some(cd) = d.cond_dim() {
+                    if cd != model.cfg.hidden {
+                        bail!(
+                            "PHOTON drafter cond_dim {cd} does not match base model hidden {}",
+                            model.cfg.hidden
+                        );
+                    }
+                }
             }
             eprintln!(
-                "photon-draft: loaded {} (k={}, cond_dim={:?})",
+                "photon-draft: loaded {} (k={}, cond_dim={:?}, eagle_hidden_dim={:?})",
                 path.display(),
                 args.photon_draft_k,
-                d.cond_dim()
+                d.cond_dim(),
+                d.eagle_hidden_dim(),
             );
             Some(d)
         }
@@ -564,6 +589,7 @@ mod tests {
             dump_klogits: None,
             klogits_top_k: 32,
             klogits_hidden: false,
+            dump_eagle: None,
             corpus: None,
             photon_draft: None,
             photon_draft_k: 4,

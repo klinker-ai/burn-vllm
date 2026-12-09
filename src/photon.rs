@@ -601,12 +601,27 @@ impl PhotonDrafter {
         // Warm up once at load time with the fixed window shape so CUDA/CubeCL
         // kernel compilation and autotuning never stall decode steps.
         let t0 = Instant::now();
-        let warm_cond = drafter.cond_dim().map(|cd| vec![0.0f32; window * cd]);
-        let _ =
-            drafter.draft_conditioned(&vec![0u32; window], warm_cond.as_deref(), compression)?;
+        if let Some(h) = drafter.eagle_hidden_dim() {
+            let zeros = vec![0.0f32; window * h];
+            let _ = drafter.draft_eagle_with(
+                &zeros,
+                &zeros,
+                compression,
+                |_| vec![0.0f32; h],
+                |_| 0u32,
+            )?;
+        } else {
+            let warm_cond = drafter.cond_dim().map(|cd| vec![0.0f32; window * cd]);
+            let _ = drafter.draft_conditioned(
+                &vec![0u32; window],
+                warm_cond.as_deref(),
+                compression,
+            )?;
+        }
         eprintln!(
-            "photon-draft: warmed up (window={window}, k={compression}, cond_dim={:?}) in {:.2}s",
+            "photon-draft: warmed up (window={window}, k={compression}, cond_dim={:?}, eagle_hidden_dim={:?}) in {:.2}s",
             drafter.cond_dim(),
+            drafter.eagle_hidden_dim(),
             t0.elapsed().as_secs_f64()
         );
         Ok(drafter)
@@ -622,9 +637,141 @@ impl PhotonDrafter {
         self.model.config.cond_dim
     }
 
+    /// Base-model hidden dimension when this is an EAGLE shared-`embed`/`lm_head` drafter.
+    pub fn eagle_hidden_dim(&self) -> Option<usize> {
+        self.model.config.eagle_hidden_dim
+    }
+
     /// Fixed context window length (in tokens) fed to the drafter per step.
     pub fn window(&self) -> usize {
         self.window
+    }
+
+    /// Draft `k` greedy candidate tokens using EAGLE-style hidden-state prediction,
+    /// reusing the base model's frozen `embed` and GPU `lm_head`.
+    pub fn draft_eagle(
+        &self,
+        base: &crate::model::Model,
+        context: &[u32],
+        h_prev: &[f32],
+        k: usize,
+    ) -> Result<Vec<u32>> {
+        if k == 0 || context.is_empty() {
+            return Ok(Vec::new());
+        }
+        let h = self
+            .model
+            .config
+            .eagle_hidden_dim
+            .context("draft_eagle called on non-EAGLE drafter")?;
+        let mut tok_buf;
+        let slice = if context.len() >= self.window {
+            &context[context.len() - self.window..]
+        } else {
+            tok_buf = vec![0u32; self.window];
+            let pad = self.window - context.len();
+            tok_buf[pad..].copy_from_slice(context);
+            tok_buf.as_slice()
+        };
+        let embed_f32 = base.embed_tokens(slice);
+        let rows = h_prev.len() / h;
+        let mut h_padded = vec![0.0f32; self.window * h];
+        if rows >= self.window {
+            let start = (rows - self.window) * h;
+            h_padded.copy_from_slice(&h_prev[start..start + self.window * h]);
+        } else if rows > 0 {
+            let pad = (self.window - rows) * h;
+            h_padded[pad..].copy_from_slice(&h_prev[..rows * h]);
+        }
+        self.draft_eagle_with(
+            &embed_f32,
+            &h_padded,
+            k,
+            |tok| base.embed_tokens(&[tok]),
+            |hidden| base.lm_head_argmax(hidden),
+        )
+    }
+
+    fn draft_eagle_with(
+        &self,
+        embed_f32: &[f32],
+        h_prev_f32: &[f32],
+        k: usize,
+        mut embed_one: impl FnMut(u32) -> Vec<f32>,
+        mut lm_head_argmax: impl FnMut(&[f32]) -> u32,
+    ) -> Result<Vec<u32>> {
+        let h = self
+            .model
+            .config
+            .eagle_hidden_dim
+            .context("draft_eagle_with requires eagle_hidden_dim")?;
+        let eagle_out = self
+            .model
+            .eagle_out
+            .as_ref()
+            .context("missing eagle_out head")?;
+        let levels = self.model.config.levels();
+        ensure!(
+            levels == 1,
+            "EAGLE drafter currently supports 1-level PHOTON adapters (got {levels})"
+        );
+        let chunk_len = self.model.config.levels[0].chunk_len;
+        let steps = k.min(chunk_len);
+
+        let e_t = Tensor::<2>::from_data(
+            TensorData::new(embed_f32.to_vec(), [self.window, h]),
+            &self.model.device,
+        );
+        let h_t = Tensor::<2>::from_data(
+            TensorData::new(h_prev_f32.to_vec(), [self.window, h]),
+            &self.model.device,
+        );
+        let x0 = self.model.eagle_project_input(e_t, h_t);
+        let enc_states = self.model.encode_features(x0);
+        let units = enc_states[1].dims()[0];
+        let last_latent = enc_states[1]
+            .clone()
+            .narrow(0, units - 1, 1)
+            .squeeze_dim::<1>(0);
+        let prefix = self.model.decoder[0]
+            .converter
+            .forward(last_latent.unsqueeze_dim::<2>(0))
+            .squeeze_dim::<2>(0);
+        let local = &self.model.decoder[0].local;
+        let mut cache = local.start(&prefix);
+        let mut state = cache.last.clone();
+
+        let mut drafts = Vec::with_capacity(steps);
+        let mut prev_tok = 0u32;
+        let mut prev_h: Option<Tensor<2>> = None;
+        for j in 0..steps {
+            if j > 0 {
+                let next_e = Tensor::<2>::from_data(
+                    TensorData::new(embed_one(prev_tok), [1, h]),
+                    &self.model.device,
+                );
+                let next_x0 = self
+                    .model
+                    .eagle_project_input(next_e, prev_h.take().unwrap())
+                    .squeeze_dim::<1>(0);
+                state = local.step_cached(&mut cache, next_x0);
+            }
+            let h_hat = eagle_out.forward(state.clone().unsqueeze_dim::<2>(0));
+            let h_f32 = if h_hat.dtype() == DType::F32 {
+                h_hat.clone()
+            } else {
+                h_hat.clone().cast(FloatDType::F32)
+            };
+            let h_vec: Vec<f32> = h_f32
+                .into_data()
+                .try_to_vec()
+                .map_err(|err| anyhow::anyhow!("cannot read EAGLE hidden state: {err}"))?;
+            let next_tok = lm_head_argmax(&h_vec);
+            drafts.push(next_tok);
+            prev_tok = next_tok;
+            prev_h = Some(h_hat);
+        }
+        Ok(drafts)
     }
 
     /// Draft `k` greedy candidate tokens given the accepted `context` token history.
@@ -694,6 +841,8 @@ impl PhotonDrafter {
 pub const KLOGITS_MAGIC: &[u8; 8] = b"KLOGITS1";
 /// Magic bytes for a sparse top-K teacher logit + BF16 hidden-state shard (`KLOGITS2` format).
 pub const KLOGITS2_MAGIC: &[u8; 8] = b"KLOGITS2";
+/// Magic bytes for an EAGLE hidden-state + token-embedding shard (`EAGLE1` format).
+pub const EAGLE_MAGIC: &[u8; 8] = b"EAGLE1\0\0";
 
 #[inline]
 fn f32_to_bf16_bits(v: f32) -> u16 {
@@ -836,6 +985,90 @@ pub fn dump_klogits(
     let total_bytes = header_bytes + seq_len * 4 + seq_len * k * 8 + seq_len * hidden_dim * 2;
     eprintln!(
         "klogits: wrote {} ({seq_len} tokens, top-{k}, hidden={hidden_dim}, {:.2} MiB)",
+        out_path.display(),
+        total_bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+/// Export an `EAGLE1` shard (`tokens`, BF16 base token embeddings `e[t]`, and aligned
+/// BF16 base hidden states `h_prev[t] = h[t - 1]`) for training a shared-head EAGLE
+/// PHOTON drafter without running `lm_head` on every token.
+pub fn dump_eagle(
+    model: &mut crate::model::Model,
+    tokens: &[u32],
+    out_path: &Path,
+    chunk: usize,
+    ctx: usize,
+) -> Result<()> {
+    ensure!(!tokens.is_empty(), "empty token sequence for --dump-eagle");
+    let hidden_dim = model.cfg.hidden;
+    let seq_len = tokens.len();
+
+    let mut all_embed_bf16: Vec<u16> = Vec::with_capacity(seq_len * hidden_dim);
+    let mut all_hidden_bf16: Vec<u16> = Vec::with_capacity(seq_len * hidden_dim);
+    let started = Instant::now();
+
+    let mut pos = 0usize;
+    while pos < seq_len {
+        let win_end = (pos + ctx).min(seq_len);
+        let window = &tokens[pos..win_end];
+        let mut st = model.new_state(ctx, 0);
+
+        let emb_f32 = model.embed_tokens(window);
+        all_embed_bf16.extend(emb_f32.into_iter().map(f32_to_bf16_bits));
+
+        // Position 0 of each window has no preceding hidden state.
+        all_hidden_bf16.resize(all_hidden_bf16.len() + hidden_dim, 0);
+
+        let feed_len = window.len().saturating_sub(1);
+        let mut off = 0usize;
+        while off < feed_len {
+            let end = (off + chunk).min(feed_len);
+            let out = model.forward_ext(
+                &window[off..end],
+                &mut st,
+                crate::model::FwdOpts {
+                    all_rows: false,
+                    keep_hidden: true,
+                    greedy: true,
+                    ..Default::default()
+                },
+            )?;
+            let rows = end - off;
+            let h_buf = out.hidden.expect("hidden requested");
+            let h_f32 = model.read_hidden_rows(&h_buf, rows);
+            all_hidden_bf16.extend(h_f32.into_iter().map(f32_to_bf16_bits));
+            off = end;
+        }
+        model.release_state(st);
+        pos = win_end;
+        eprintln!(
+            "eagle: {pos}/{seq_len} tokens ({:.1} tok/s)",
+            pos as f64 / started.elapsed().as_secs_f64().max(1e-6)
+        );
+    }
+
+    let mut file = std::io::BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?,
+    );
+    file.write_all(EAGLE_MAGIC)?;
+    file.write_all(&(seq_len as u64).to_le_bytes())?;
+    file.write_all(&(hidden_dim as u32).to_le_bytes())?;
+    for &t in tokens {
+        file.write_all(&t.to_le_bytes())?;
+    }
+    for &e in &all_embed_bf16 {
+        file.write_all(&e.to_le_bytes())?;
+    }
+    for &h in &all_hidden_bf16 {
+        file.write_all(&h.to_le_bytes())?;
+    }
+    file.flush()?;
+    let total_bytes = 20 + seq_len * 4 + seq_len * hidden_dim * 4;
+    eprintln!(
+        "eagle: wrote {} ({seq_len} tokens, hidden={hidden_dim}, {:.2} MiB)",
         out_path.display(),
         total_bytes as f64 / (1024.0 * 1024.0)
     );

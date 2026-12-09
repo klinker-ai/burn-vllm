@@ -109,7 +109,7 @@ pub fn generate_with_drafter(
     let stats_before = model.stats.clone();
 
     let t0 = Instant::now();
-    let cond_dim = drafter.and_then(|d| d.cond_dim());
+    let cond_dim = drafter.and_then(|d| d.eagle_hidden_dim().or_else(|| d.cond_dim()));
     let mut ext_tail_hidden: Vec<f32> = Vec::new();
     let (mut logits, mut h_prev, radix_hit) = if matches!(mode, DecodeMode::SpeculativeMtp(_)) {
         let (l, h, hit) = model.prefill_spec(prompt, p.chunk, st)?;
@@ -214,7 +214,13 @@ pub fn generate_with_drafter(
                 if emitted >= p.max_new || !has_room_for_verify(st, k) {
                     break;
                 }
-                let drafts = if hdim > 0 {
+                let drafts = if drafter.eagle_hidden_dim().is_some() {
+                    let mut flat_h = Vec::with_capacity(h_history.len() * hdim);
+                    for row in &h_history {
+                        flat_h.extend_from_slice(row);
+                    }
+                    drafter.draft_eagle(model, &context, &flat_h, k)?
+                } else if hdim > 0 {
                     let mut flat_h = Vec::with_capacity(h_history.len() * hdim);
                     for row in &h_history {
                         flat_h.extend_from_slice(row);

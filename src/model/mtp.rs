@@ -278,6 +278,15 @@ impl Model {
         self.gpu.read_f32(&slice)
     }
 
+    /// Project a single hidden-state vector `[hidden]` through the base model's GPU
+    /// `lm_head` and return the greedy argmax token ID.
+    pub fn lm_head_argmax(&self, hidden: &[f32]) -> u32 {
+        let hn = self.gpu.upload_f32(hidden);
+        let logits = self.gpu.alloc(self.cfg.vocab);
+        self.gpu.qmatmul(&self.lm_head, &hn, 1, &logits, false);
+        self.gpu.argmax_rows(&logits, 1, self.cfg.vocab)[0]
+    }
+
     /// Prefill `prompt` in chunks and return `(last_logits, tail_hidden)` where
     /// `tail_hidden` contains the normed hidden states `[prompt.len().min(tail_len), hidden]`
     /// for the final `tail_len` tokens of `prompt`.
