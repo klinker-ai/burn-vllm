@@ -522,6 +522,118 @@ fn reencode_top_inputs(
     )
 }
 
+/// Magic bytes for a sparse top-K teacher logit shard (`photon-distill` `KLOGITS1` format).
+pub const KLOGITS_MAGIC: &[u8; 8] = b"KLOGITS1";
+
+/// Extract the top-`k` `(token_id, logit)` pairs from one logits row, descending by logit.
+fn top_k_row(row: &[f32], k: usize) -> (Vec<u32>, Vec<f32>) {
+    let k = k.min(row.len());
+    let mut idx: Vec<u32> = (0..row.len() as u32).collect();
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k, |&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+        idx.truncate(k);
+    }
+    idx.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+    let logits = idx.iter().map(|&i| row[i as usize]).collect();
+    (idx, logits)
+}
+
+/// Run a teacher `burn-vllm` [`crate::model::Model`] over `tokens` in context windows,
+/// writing aligned sparse top-`top_k` teacher logits in `KLOGITS1` format for `photon-distill`.
+///
+/// Alignment: PHOTON's `reconstruction_logits[t]` predicts `tokens[t]` from `tokens[..t]`,
+/// which matches the causal teacher's logits at position `t - 1`. Position `0` of each
+/// window receives a peaked target on `tokens[0]`.
+pub fn dump_klogits(
+    model: &mut crate::model::Model,
+    tokens: &[u32],
+    out_path: &Path,
+    top_k: usize,
+    chunk: usize,
+    ctx: usize,
+) -> Result<()> {
+    ensure!(
+        !tokens.is_empty(),
+        "empty token sequence for --dump-klogits"
+    );
+    ensure!(top_k > 0, "--klogits-top-k must be > 0");
+    let vocab = model.cfg.vocab;
+    let k = top_k.min(vocab);
+    let seq_len = tokens.len();
+
+    let mut all_ids: Vec<u32> = Vec::with_capacity(seq_len * k);
+    let mut all_logits: Vec<f32> = Vec::with_capacity(seq_len * k);
+    let started = Instant::now();
+
+    let mut pos = 0usize;
+    while pos < seq_len {
+        let win_end = (pos + ctx).min(seq_len);
+        let window = &tokens[pos..win_end];
+        let mut st = model.new_state(window.len(), 0);
+
+        // Position 0 of the window has no preceding token in the teacher; emit a
+        // peaked target on window[0] so every row in KLOGITS1 is well-defined.
+        all_ids.push(window[0]);
+        all_logits.push(10.0);
+        for j in 1..k {
+            let filler = if j as u32 == window[0] { 0 } else { j as u32 };
+            all_ids.push(filler);
+            all_logits.push(0.0);
+        }
+
+        // Run the teacher over window[0..window.len() - 1] in chunks of `chunk` tokens.
+        // Teacher row `i` predicts `window[i + 1]`.
+        let feed_len = window.len().saturating_sub(1);
+        let mut off = 0usize;
+        while off < feed_len {
+            let end = (off + chunk).min(feed_len);
+            let out = model.forward_ext(
+                &window[off..end],
+                &mut st,
+                crate::model::FwdOpts {
+                    all_rows: true,
+                    ..Default::default()
+                },
+            )?;
+            let rows = end - off;
+            for r in 0..rows {
+                let row = &out.logits[r * vocab..(r + 1) * vocab];
+                let (ids, vals) = top_k_row(row, k);
+                all_ids.extend_from_slice(&ids);
+                all_logits.extend_from_slice(&vals);
+            }
+            off = end;
+        }
+        model.release_state(st);
+        pos = win_end;
+        eprintln!(
+            "klogits: {pos}/{seq_len} tokens ({:.1} tok/s)",
+            pos as f64 / started.elapsed().as_secs_f64().max(1e-6)
+        );
+    }
+
+    let mut file =
+        File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
+    file.write_all(KLOGITS_MAGIC)?;
+    file.write_all(&(seq_len as u64).to_le_bytes())?;
+    file.write_all(&(k as u32).to_le_bytes())?;
+    for &t in tokens {
+        file.write_all(&t.to_le_bytes())?;
+    }
+    for &id in &all_ids {
+        file.write_all(&id.to_le_bytes())?;
+    }
+    for &v in &all_logits {
+        file.write_all(&v.to_le_bytes())?;
+    }
+    eprintln!(
+        "klogits: wrote {} ({seq_len} tokens, top-{k}, {:.2} MiB)",
+        out_path.display(),
+        (20 + seq_len * 4 + seq_len * k * 8) as f64 / (1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

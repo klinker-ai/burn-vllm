@@ -103,6 +103,15 @@ struct Cli {
     /// PHOTON weight/compute dtype: f32, bf16, or f16.
     #[arg(long, default = "f32")]
     photon_dtype: String,
+    /// Export sparse top-K teacher logits (`KLOGITS1` shard for `photon-distill`) to PATH.
+    #[arg(long)]
+    dump_klogits: Option<PathBuf>,
+    /// Number of top-K teacher candidates per token for `--dump-klogits`.
+    #[arg(long, default = "32")]
+    klogits_top_k: usize,
+    /// Text file to tokenize for `--dump-klogits` (defaults to `--prompt` values).
+    #[arg(long)]
+    corpus: Option<PathBuf>,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -333,6 +342,25 @@ fn main() -> Result<()> {
         spec_k: args.mtp,
     };
     let mut model = model::Model::load(gpu, gguf, &opts)?;
+    if let Some(out_path) = &args.dump_klogits {
+        let mut tokens = Vec::new();
+        if let Some(corpus_path) = &args.corpus {
+            let text = std::fs::read_to_string(corpus_path)?;
+            tokens.extend(tok.encode(&text)?);
+        } else {
+            for p in &args.prompts {
+                tokens.extend(tok.encode(p)?);
+            }
+        }
+        return photon::dump_klogits(
+            &mut model,
+            &tokens,
+            out_path,
+            args.klogits_top_k,
+            args.chunk,
+            args.ctx,
+        );
+    }
     let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
         .iter()
         .filter_map(|s| tok.token_id(s))
@@ -473,6 +501,9 @@ mod tests {
             tokenizer: None,
             photon_mode: "hierarchical".into(),
             photon_dtype: "f32".into(),
+            dump_klogits: None,
+            klogits_top_k: 32,
+            corpus: None,
         }
     }
 
