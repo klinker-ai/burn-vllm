@@ -19,6 +19,47 @@ pub struct SpecOut {
     pub drafted: usize,
 }
 
+/// Reusable GPU scratch buffers and optional vocabulary-pruned `lm_head` for
+/// EAGLE-style drafters, avoiding per-step GPU allocations and optionally cutting
+/// `lm_head` memory bandwidth by slicing a frequent-token shortlist.
+pub struct DraftLmHead {
+    sliced: Option<QWeight>,
+    token_ids: Option<Vec<u32>>,
+    n_rows: usize,
+    hn: Buf,
+    logits: Buf,
+    part_v: Buf,
+    part_i: Buf,
+    out: Buf,
+}
+
+impl DraftLmHead {
+    /// Number of candidate vocabulary rows evaluated by this draft head.
+    pub fn vocab_len(&self) -> usize {
+        self.n_rows
+    }
+
+    /// Project a single hidden-state vector `[hidden]` and return the greedy argmax
+    /// token ID in the base model's vocabulary without allocating GPU buffers.
+    pub fn argmax(&self, model: &Model, hidden: &[f32]) -> u32 {
+        model.gpu.write_f32(&self.hn, hidden);
+        let weight = self.sliced.as_ref().unwrap_or(&model.lm_head);
+        model.gpu.qmatmul(weight, &self.hn, 1, &self.logits, false);
+        let raw = model.gpu.argmax_rows_into(
+            &self.logits,
+            1,
+            self.n_rows,
+            &self.part_v,
+            &self.part_i,
+            &self.out,
+        )[0];
+        match &self.token_ids {
+            Some(ids) => ids[raw as usize],
+            None => raw,
+        }
+    }
+}
+
 impl Model {
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
@@ -285,6 +326,60 @@ impl Model {
         let logits = self.gpu.alloc(self.cfg.vocab);
         self.gpu.qmatmul(&self.lm_head, &hn, 1, &logits, false);
         self.gpu.argmax_rows(&logits, 1, self.cfg.vocab)[0]
+    }
+
+    /// Build a reusable [`DraftLmHead`] for EAGLE-style drafters. When `0 < top_n < vocab`,
+    /// slices the first `top_n` rows of `lm_head` (plus any `extra_tokens` such as stop/EOS
+    /// IDs) into a compact GPU `QWeight` so draft-step `lm_head` bandwidth scales down by
+    /// `top_n / vocab`. Pre-allocates all GPU scratch buffers for zero-alloc per-step argmax.
+    pub fn build_draft_lm_head(&self, top_n: usize, extra_tokens: &[u32]) -> Result<DraftLmHead> {
+        let vocab = self.cfg.vocab;
+        let hidden = self.cfg.hidden;
+        let (sliced, token_ids, n_rows) = if top_n > 0 && top_n < vocab {
+            let mut extras: Vec<u32> = extra_tokens
+                .iter()
+                .copied()
+                .filter(|&id| (id as usize) >= top_n && (id as usize) < vocab)
+                .collect();
+            extras.sort_unstable();
+            extras.dedup();
+            let ty = self.lm_head_info.ty;
+            let row_bytes = ty.row_bytes(hidden).context("invalid lm_head row width")?;
+            let all = self.gguf.bytes(&self.lm_head_info);
+            let (packed, token_ids, n_rows) = if extras.is_empty() {
+                (quant::repack(ty, &all[..top_n * row_bytes]), None, top_n)
+            } else {
+                let mut ids: Vec<u32> = (0..top_n as u32).collect();
+                ids.extend_from_slice(&extras);
+                let mut gathered = Vec::with_capacity(ids.len() * row_bytes);
+                for &id in &ids {
+                    let start = id as usize * row_bytes;
+                    gathered.extend_from_slice(&all[start..start + row_bytes]);
+                }
+                let n = ids.len();
+                (quant::repack(ty, &gathered), Some(ids), n)
+            };
+            let weight = QWeight {
+                fmt: packed.fmt,
+                k: hidden,
+                n: n_rows,
+                w0: self.gpu.upload_u32(&packed.w0),
+                w1: self.gpu.upload_u32(&packed.w1),
+            };
+            (Some(weight), token_ids, n_rows)
+        } else {
+            (None, None, vocab)
+        };
+        Ok(DraftLmHead {
+            sliced,
+            token_ids,
+            n_rows,
+            hn: self.gpu.alloc(hidden),
+            logits: self.gpu.alloc(n_rows),
+            part_v: self.gpu.alloc(64),
+            part_i: self.gpu.alloc(64),
+            out: self.gpu.alloc(1),
+        })
     }
 
     /// Prefill `prompt` in chunks and return `(last_logits, tail_hidden)` where

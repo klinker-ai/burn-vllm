@@ -83,7 +83,7 @@ pub fn generate(
     p: &Params,
     on_token: impl FnMut(u32) -> Result<bool>,
 ) -> Result<Outcome> {
-    generate_with_drafter(model, st, prompt, p, None, on_token)
+    generate_with_drafter(model, st, prompt, p, None, None, on_token)
 }
 
 /// Same as [`generate`], with an optional external [`crate::photon::PhotonDrafter`] adapter
@@ -94,6 +94,7 @@ pub fn generate_with_drafter(
     prompt: &[u32],
     p: &Params,
     drafter: Option<&crate::photon::PhotonDrafter>,
+    draft_head: Option<&crate::model::DraftLmHead>,
     mut on_token: impl FnMut(u32) -> Result<bool>,
 ) -> Result<Outcome> {
     let mut sampler = sampler::Sampler::new(p.sampling.clone());
@@ -176,6 +177,12 @@ pub fn generate_with_drafter(
             let hdim = cond_dim.unwrap_or(0);
             let win = drafter.window();
             let is_eagle = drafter.eagle_hidden_dim().is_some();
+            let owned_head = if is_eagle && draft_head.is_none() {
+                Some(model.build_draft_lm_head(0, &p.stop)?)
+            } else {
+                None
+            };
+            let eagle_head = draft_head.or(owned_head.as_ref());
             let mut h_history: Vec<Vec<f32>> = Vec::new();
             let mut e_history: Vec<Vec<f32>> = Vec::new();
             let mut pending_h: Vec<f32> = Vec::new();
@@ -240,7 +247,13 @@ pub fn generate_with_drafter(
                     for row in &h_history {
                         flat_h.extend_from_slice(row);
                     }
-                    drafter.draft_eagle_embedded(model, &flat_e, &flat_h, k)?
+                    drafter.draft_eagle_embedded(
+                        model,
+                        eagle_head.expect("eagle draft_head present"),
+                        &flat_e,
+                        &flat_h,
+                        k,
+                    )?
                 } else if hdim > 0 {
                     let mut flat_h = Vec::with_capacity(h_history.len() * hdim);
                     for row in &h_history {

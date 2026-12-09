@@ -652,6 +652,7 @@ impl PhotonDrafter {
     pub fn draft_eagle_embedded(
         &self,
         base: &crate::model::Model,
+        head: &crate::model::DraftLmHead,
         embed_tail: &[f32],
         h_prev: &[f32],
         k: usize,
@@ -683,7 +684,7 @@ impl PhotonDrafter {
             &h_padded,
             k,
             |tok| base.embed_tokens(&[tok]),
-            |hidden| base.lm_head_argmax(hidden),
+            |hidden| head.argmax(base, hidden),
         )
     }
 

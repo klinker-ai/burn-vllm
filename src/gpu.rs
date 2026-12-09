@@ -187,6 +187,17 @@ impl Gpu {
         self.write_many(vec![(dst, offset, data)]);
     }
 
+    /// Overwrite `dst[..data.len()]` with `data` without allocating a new device buffer.
+    pub fn write_f32(&self, dst: &Buf, data: &[f32]) {
+        assert!(data.len() <= dst.len);
+        let end = dst.h.size() - (data.len() * 4) as u64;
+        let h = dst.h.clone().offset_end(end);
+        self.client.write(
+            &h,
+            Bytes::from_bytes_vec(bytemuck::cast_slice(data).to_vec()),
+        );
+    }
+
     /// Batched [`Self::write_at`].
     ///
     /// Each destination handle is bounded on both ends: wgpu copies the whole bound
@@ -1212,6 +1223,21 @@ impl Gpu {
         let part_v = self.alloc(rows * NSPLIT);
         let part_i = self.alloc(rows * NSPLIT);
         let out = self.alloc(rows);
+        self.argmax_rows_into(logits, rows, n, &part_v, &part_i, &out)
+    }
+
+    /// Argmax along each row of `logits` (`[rows, n]`) using caller-provided scratch buffers.
+    pub fn argmax_rows_into(
+        &self,
+        logits: &Buf,
+        rows: usize,
+        n: usize,
+        part_v: &Buf,
+        part_i: &Buf,
+        out: &Buf,
+    ) -> Vec<u32> {
+        const NSPLIT: usize = 64;
+        assert!(part_v.len >= rows * NSPLIT && part_i.len >= rows * NSPLIT && out.len >= rows);
         unsafe {
             kernels::argmax_stage1::launch_unchecked(
                 &self.client,
@@ -1233,7 +1259,7 @@ impl Gpu {
                 NSPLIT,
             );
         }
-        self.read_u32(&out)
+        self.read_u32(out)
     }
 
     /// Interleaved RoPE over `[t, nh, hd]` in place, with per-token cos/sin `[t, hd/2]`.

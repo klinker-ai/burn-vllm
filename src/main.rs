@@ -124,6 +124,9 @@ struct Cli {
     /// Number of tokens drafted per speculative step by `--photon-draft`.
     #[arg(long, default = "4")]
     photon_draft_k: usize,
+    /// Optional shortlist vocabulary size (top-N token IDs + stop tokens) for EAGLE drafter `lm_head` (0 = full vocab).
+    #[arg(long, default = "0")]
+    photon_draft_vocab: usize,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -472,6 +475,21 @@ fn main() -> Result<()> {
         );
     }
 
+    let draft_head = if photon_drafter
+        .as_ref()
+        .is_some_and(|d| d.eagle_hidden_dim().is_some())
+    {
+        let head = model.build_draft_lm_head(args.photon_draft_vocab, &params.stop)?;
+        eprintln!(
+            "photon-draft lm_head: {} / {} vocab rows",
+            head.vocab_len(),
+            model.cfg.vocab
+        );
+        Some(head)
+    } else {
+        None
+    };
+
     for (pi, raw_prompt) in args.prompts.iter().enumerate() {
         let text = if args.raw {
             raw_prompt.clone()
@@ -495,6 +513,7 @@ fn main() -> Result<()> {
             &prompt,
             &params,
             photon_drafter.as_ref(),
+            draft_head.as_ref(),
             |next| {
                 out_bytes.extend(tok.token_bytes(next));
                 let valid = match std::str::from_utf8(&out_bytes[printed..]) {
@@ -593,6 +612,7 @@ mod tests {
             corpus: None,
             photon_draft: None,
             photon_draft_k: 4,
+            photon_draft_vocab: 0,
         }
     }
 

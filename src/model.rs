@@ -325,6 +325,7 @@ pub struct Model {
     mtp: Option<MtpW>,
     out_norm: Buf,
     lm_head: QWeight,
+    lm_head_info: TensorInfo,
     embd: TensorInfo,
     pub kv_pool: KvPool,
     pub radix: RadixTree,
@@ -441,6 +442,7 @@ pub struct FwdOut {
 }
 
 mod mtp;
+pub use mtp::DraftLmHead;
 
 pub struct State {
     pub pos: usize,
@@ -790,6 +792,11 @@ impl Model {
                         upload_weight(gpu_ref, &mut session, head_name)?,
                     ))
                 })?;
+        let lm_head_info = g
+            .tensors
+            .get(head_name)
+            .cloned()
+            .expect("validated lm_head tensor");
         let embd = session.take_with_rank("token_embd.weight", 2)?.clone();
         session.finish()?;
         let mut attn_idx = Vec::with_capacity(cfg.n_layers + cfg.n_mtp);
@@ -815,6 +822,7 @@ impl Model {
             mtp,
             out_norm,
             lm_head,
+            lm_head_info,
             embd,
             kv_pool,
             radix,
