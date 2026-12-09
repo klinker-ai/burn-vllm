@@ -806,8 +806,10 @@ pub fn dump_klogits(
         );
     }
 
-    let mut file =
-        File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
+    let mut file = std::io::BufWriter::with_capacity(
+        4 * 1024 * 1024,
+        File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?,
+    );
     if include_hidden {
         file.write_all(KLOGITS2_MAGIC)?;
         file.write_all(&(seq_len as u64).to_le_bytes())?;
