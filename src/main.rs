@@ -100,6 +100,9 @@ struct Cli {
     /// PHOTON decoding schedule: hierarchical, hierarchical-append, or recursive.
     #[arg(long, default = "hierarchical")]
     photon_mode: String,
+    /// PHOTON weight/compute dtype: f32, bf16, or f16.
+    #[arg(long, default = "f32")]
+    photon_dtype: String,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -188,6 +191,7 @@ fn main() -> Result<()> {
             no_think: args.no_think,
             tokenizer: args.tokenizer.as_deref(),
             mode: photon::parse_mode(&args.photon_mode)?,
+            dtype: photon::parse_dtype(&args.photon_dtype)?,
             max_new: args.n,
             sampling: args.sampling(),
         };
@@ -202,6 +206,7 @@ fn main() -> Result<()> {
             no_think: args.no_think,
             tokenizer: args.tokenizer.as_deref(),
             mode: photon::parse_mode(&args.photon_mode)?,
+            dtype: photon::parse_dtype(&args.photon_dtype)?,
             max_new: args.n,
             sampling: args.sampling(),
         };
@@ -467,6 +472,7 @@ mod tests {
             embed_video: Vec::new(),
             tokenizer: None,
             photon_mode: "hierarchical".into(),
+            photon_dtype: "f32".into(),
         }
     }
 

@@ -59,8 +59,9 @@ model on CPU.
 ./target/release/burn-vllm --model model.photon --photon-mode recursive --prompt "1,2,3,4" -n 16
 ```
 
-Options: `--photon-mode hierarchical|hierarchical-append|recursive`, `--tokenizer PATH`
-(or pass comma-separated token IDs to `--prompt` when running without a tokenizer).
+Options: `--photon-mode hierarchical|hierarchical-append|recursive`,
+`--photon-dtype f32|bf16|f16`, `--tokenizer PATH` (or pass comma-separated token IDs to
+`--prompt` when running without a tokenizer).
 
 ### OpenAI-compatible server
 

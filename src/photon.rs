@@ -12,7 +12,7 @@ use lm_loader::Gguf;
 use photon_lm::{
     Photon,
     bundle::{BUNDLE_MAGIC, PhotonBundle},
-    burn_tensor::{Device, Int, Tensor},
+    burn_tensor::{DType, Device, FloatDType, Int, Tensor},
     encoder::EncoderCache,
     generate::GenerationMode,
 };
@@ -31,6 +31,7 @@ pub struct RunOptions<'a> {
     pub no_think: bool,
     pub tokenizer: Option<&'a Path>,
     pub mode: GenerationMode,
+    pub dtype: FloatDType,
     pub max_new: usize,
     pub sampling: sampler::Params,
 }
@@ -86,6 +87,25 @@ fn mode_name(mode: GenerationMode) -> &'static str {
     }
 }
 
+/// Parse a CLI floating-point dtype name (`f32`, `bf16`, `f16`).
+pub fn parse_dtype(name: &str) -> Result<FloatDType> {
+    match name {
+        "f32" | "fp32" => Ok(FloatDType::F32),
+        "bf16" | "bfloat16" => Ok(FloatDType::BF16),
+        "f16" | "fp16" => Ok(FloatDType::F16),
+        other => bail!("unknown --photon-dtype {other:?} (expected f32, bf16, or f16)"),
+    }
+}
+
+fn dtype_name(dtype: FloatDType) -> &'static str {
+    match dtype {
+        FloatDType::F32 => "f32",
+        FloatDType::BF16 => "bf16",
+        FloatDType::F16 => "f16",
+        _ => "other",
+    }
+}
+
 /// Resolve `--backend` to a `photon-lm` compute [`Device`] and whether to split
 /// embeddings / `lm_head` onto CPU (`flex`) while placing `level.*` on GPU.
 pub fn resolve_device(backend: Option<&str>) -> Result<(Device, bool)> {
@@ -135,38 +155,43 @@ pub fn load_placed(
     bundle: PhotonBundle,
     compute_device: &Device,
     split_embed_to_cpu: bool,
+    dtype: FloatDType,
 ) -> Result<Photon> {
     let model = if split_embed_to_cpu {
-        Photon::from_bundle_placed(bundle, &|name| {
-            if name.starts_with("level.") {
-                compute_device.clone()
-            } else {
-                Device::flex()
-            }
-        })
+        Photon::from_bundle_placed_dtype(
+            bundle,
+            &|name| {
+                if name.starts_with("level.") {
+                    compute_device.clone()
+                } else {
+                    Device::flex()
+                }
+            },
+            dtype,
+        )
     } else {
-        Photon::from_bundle_placed(bundle, &|_| compute_device.clone())
+        Photon::from_bundle_placed_dtype(bundle, &|_| compute_device.clone(), dtype)
     };
     model.context("loading PHOTON weights")
 }
 
 /// Load a [`Photon`] model from a `.photon` or `.json` bundle file.
-pub fn load_from_bundle(path: &Path, backend: Option<&str>) -> Result<Photon> {
+pub fn load_from_bundle(path: &Path, backend: Option<&str>, dtype: FloatDType) -> Result<Photon> {
     let (compute, split) = resolve_device(backend)?;
     let bundle = load_bundle(path)?;
-    load_placed(bundle, &compute, split)
+    load_placed(bundle, &compute, split, dtype)
 }
 
 /// Load a [`Photon`] model from a `general.architecture == "photon"` GGUF.
-pub fn load_from_gguf(gguf: &Gguf, backend: Option<&str>) -> Result<Photon> {
+pub fn load_from_gguf(gguf: &Gguf, backend: Option<&str>, dtype: FloatDType) -> Result<Photon> {
     let (compute, split) = resolve_device(backend)?;
     let converted = photon_convert::convert_gguf(gguf).context("converting PHOTON GGUF")?;
-    load_placed(converted.bundle, &compute, split)
+    load_placed(converted.bundle, &compute, split, dtype)
 }
 
 /// Run a PHOTON model from a `.photon` or `.json` bundle file.
 pub fn run_bundle(path: &Path, opts: &RunOptions<'_>) -> Result<()> {
-    let model = load_from_bundle(path, opts.backend)?;
+    let model = load_from_bundle(path, opts.backend, opts.dtype)?;
     let tok = opts
         .tokenizer
         .map(Tokenizer::from_hf_json)
@@ -181,7 +206,7 @@ pub fn run_gguf(gguf: &Gguf, opts: &RunOptions<'_>) -> Result<()> {
         Some(path) => Some(Tokenizer::from_hf_json(path).context("loading --tokenizer")?),
         None => Tokenizer::from_gguf(gguf).ok(),
     };
-    let model = load_from_gguf(gguf, opts.backend)?;
+    let model = load_from_gguf(gguf, opts.backend, opts.dtype)?;
     run_loaded(&model, tok.as_ref(), opts)
 }
 
@@ -189,12 +214,13 @@ fn run_loaded(model: &Photon, tok: Option<&Tokenizer>, opts: &RunOptions<'_>) ->
     let levels = model.config.levels();
     let compression = model.config.cumulative_chunk(levels);
     eprintln!(
-        "photon: vocab={}, d_model={}, levels={}, compression={}, mode={}",
+        "photon: vocab={}, d_model={}, levels={}, compression={}, mode={}, dtype={}",
         model.config.vocab,
         model.config.d_model,
         levels,
         compression,
         mode_name(opts.mode),
+        dtype_name(opts.dtype),
     );
 
     let stop: Vec<u32> = match tok {
@@ -393,6 +419,11 @@ pub fn generate(
                     }
                     if l == 1 {
                         let logits_t = model.lm_head.forward(state.clone().unsqueeze_dim::<2>(0));
+                        let logits_t = if logits_t.dtype() == DType::F32 {
+                            logits_t
+                        } else {
+                            logits_t.cast(FloatDType::F32)
+                        };
                         let logits: Vec<f32> = logits_t
                             .into_data()
                             .try_to_vec()
@@ -551,11 +582,37 @@ mod tests {
         assert!(is_bundle_path(&json_path));
 
         for path in [&bin_path, &json_path] {
-            let loaded = load_from_bundle(path, Some("flex")).unwrap();
+            let loaded = load_from_bundle(path, Some("flex"), FloatDType::F32).unwrap();
             assert_eq!(loaded.to_bundle(), bundle);
         }
 
+        for dtype in [FloatDType::BF16, FloatDType::F16] {
+            let loaded = load_from_bundle(&bin_path, Some("flex"), dtype).unwrap();
+            assert_eq!(loaded.embed.dtype(), DType::from(dtype));
+            let mut got = Vec::new();
+            let outcome = generate(
+                &loaded,
+                &[1, 2, 3, 4],
+                &greedy_params(GenerationMode::Recursive, 4, vec![]),
+                |tok| {
+                    got.push(tok);
+                    Ok(false)
+                },
+            )
+            .unwrap();
+            assert_eq!(outcome.generated, 4);
+            assert_eq!(got.len(), 4);
+        }
+
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_dtype_accepts_known_names_and_rejects_unknown() {
+        assert_eq!(parse_dtype("f32").unwrap(), FloatDType::F32);
+        assert_eq!(parse_dtype("bf16").unwrap(), FloatDType::BF16);
+        assert_eq!(parse_dtype("f16").unwrap(), FloatDType::F16);
+        assert!(parse_dtype("fp8").is_err());
     }
 
     #[test]
