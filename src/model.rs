@@ -1026,6 +1026,10 @@ impl Model {
         Ok((logits, matched))
     }
 
+    pub fn embed_tokens(&self, tokens: &[u32]) -> Vec<f32> {
+        self.embed(tokens)
+    }
+
     fn embed(&self, tokens: &[u32]) -> Vec<f32> {
         let h = self.cfg.hidden;
         let row_bytes = self
@@ -1074,8 +1078,12 @@ impl Model {
         let c = self.cfg.clone();
         let gm = self.gemm_min_m;
         let x = self.gpu.upload_f32(&self.embed(tokens));
-        let pipelined =
-            c.n_experts > 0 && (2..=64).contains(&t) && std::env::var_os("BURN_NO_PIPE").is_none();
+        let all_resident =
+            !self.moes.is_empty() && self.moes.iter().all(|m| m.experts.resident(c.n_experts));
+        let pipelined = c.n_experts > 0
+            && (2..=64).contains(&t)
+            && !(all_resident && t <= 8)
+            && std::env::var_os("BURN_NO_PIPE").is_none();
         let mut pending_promo: Option<(usize, usize, usize)> = None;
         if pipelined {
             self.layers_pipelined(&x, t, st, opts.snap, &mut pending_promo);
