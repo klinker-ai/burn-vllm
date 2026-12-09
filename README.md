@@ -47,6 +47,21 @@ Each input prints one JSON line with its embedding. These GGUFs carry no tokeniz
 the Hugging Face `tokenizer.json` from the model repo with `--tokenizer`. Images use the
 `keep_ratio` transform at 448 px; videos sample 16 frames at 224 px and need `ffmpeg`.
 
+### PHOTON hierarchical language models
+
+PHOTON bundles (`.photon` binary `PHOTONB1` or `.json`) and `photon` GGUFs run through
+`photon-lm`. On GPU backends (`cuda`, `wgpu`), encoder and decoder levels run on the GPU
+while token embeddings and `lm_head` stay on CPU (`flex`); `--backend flex` runs the full
+model on CPU.
+
+```sh
+./target/release/burn-vllm --model model.photon --tokenizer tokenizer.json --prompt "Hi" -n 64
+./target/release/burn-vllm --model model.photon --photon-mode recursive --prompt "1,2,3,4" -n 16
+```
+
+Options: `--photon-mode hierarchical|hierarchical-append|recursive`, `--tokenizer PATH`
+(or pass comma-separated token IDs to `--prompt` when running without a tokenizer).
+
 ### OpenAI-compatible server
 
 ```sh
@@ -79,3 +94,4 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 | `src/server.rs` | OpenAI-compatible HTTP API on axum; one engine thread owns the model |
 | `src/embed.rs` | Clipstral (`mistral_contrastive`) weights and forwards: text tower (EOS pooling), ViT + patch merging, temporal encoder, shared projection |
 | `src/imageproc.rs` | image decode, keep-ratio area resize, SigLIP normalization, patch columns, ffmpeg video frame sampling |
+| `src/photon.rs` | PHOTON hierarchical LM runtime on `photon-lm` (`.photon`/`.json` bundles and `photon` GGUFs, CPU/GPU placement, streaming sampling) |
