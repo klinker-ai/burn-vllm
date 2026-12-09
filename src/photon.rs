@@ -627,7 +627,7 @@ pub fn dump_klogits(
     while pos < seq_len {
         let win_end = (pos + ctx).min(seq_len);
         let window = &tokens[pos..win_end];
-        let mut st = model.new_state(window.len(), 0);
+        let mut st = model.new_state(ctx, 0);
 
         // Position 0 of the window has no preceding token in the teacher; emit a
         // peaked target on window[0] so every row in KLOGITS1 is well-defined.
