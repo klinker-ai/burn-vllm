@@ -175,7 +175,9 @@ pub fn generate_with_drafter(
             let mut context = prompt.to_vec();
             let hdim = cond_dim.unwrap_or(0);
             let win = drafter.window();
+            let is_eagle = drafter.eagle_hidden_dim().is_some();
             let mut h_history: Vec<Vec<f32>> = Vec::new();
+            let mut e_history: Vec<Vec<f32>> = Vec::new();
             let mut pending_h: Vec<f32> = Vec::new();
             if hdim > 0 {
                 // ext_tail_hidden holds [h[n - m], ..., h[n - 1]] for the last m prompt tokens.
@@ -195,6 +197,14 @@ pub fn generate_with_drafter(
                     }
                 }
                 pending_h = ext_tail_hidden[(m - 1) * hdim..m * hdim].to_vec();
+                if is_eagle {
+                    let tail_toks = &prompt[prompt.len() - prompt_tail..];
+                    let emb = model.embed_tokens(tail_toks);
+                    e_history.reserve(prompt_tail + 1);
+                    for i in 0..prompt_tail {
+                        e_history.push(emb[i * hdim..(i + 1) * hdim].to_vec());
+                    }
+                }
             }
             let mut pending_token = sampler.sample(&logits);
             let mut emitted = 0usize;
@@ -209,17 +219,28 @@ pub fn generate_with_drafter(
                         let drop_n = h_history.len() - win;
                         h_history.drain(..drop_n);
                     }
+                    if is_eagle {
+                        e_history.push(model.embed_tokens(&[pending_token]));
+                        if e_history.len() > win {
+                            let drop_n = e_history.len() - win;
+                            e_history.drain(..drop_n);
+                        }
+                    }
                 }
                 emitted += 1;
                 if emitted >= p.max_new || !has_room_for_verify(st, k) {
                     break;
                 }
-                let drafts = if drafter.eagle_hidden_dim().is_some() {
+                let drafts = if is_eagle {
+                    let mut flat_e = Vec::with_capacity(e_history.len() * hdim);
+                    for row in &e_history {
+                        flat_e.extend_from_slice(row);
+                    }
                     let mut flat_h = Vec::with_capacity(h_history.len() * hdim);
                     for row in &h_history {
                         flat_h.extend_from_slice(row);
                     }
-                    drafter.draft_eagle(model, &context, &flat_h, k)?
+                    drafter.draft_eagle_embedded(model, &flat_e, &flat_h, k)?
                 } else if hdim > 0 {
                     let mut flat_h = Vec::with_capacity(h_history.len() * hdim);
                     for row in &h_history {
@@ -239,6 +260,11 @@ pub fn generate_with_drafter(
                 } else {
                     Vec::new()
                 };
+                let accepted_emb = if is_eagle && !out.accepted.is_empty() {
+                    model.embed_tokens(&out.accepted)
+                } else {
+                    Vec::new()
+                };
                 let mut stopped_while_drafting = false;
                 for (j, d) in out.accepted.into_iter().enumerate() {
                     if emitted >= p.max_new || emit(d)? {
@@ -248,6 +274,9 @@ pub fn generate_with_drafter(
                     context.push(d);
                     if hdim > 0 {
                         h_history.push(verified_h[j * hdim..(j + 1) * hdim].to_vec());
+                        if is_eagle {
+                            e_history.push(accepted_emb[j * hdim..(j + 1) * hdim].to_vec());
+                        }
                     }
                     emitted += 1;
                 }

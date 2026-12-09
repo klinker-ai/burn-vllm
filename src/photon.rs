@@ -647,6 +647,46 @@ impl PhotonDrafter {
         self.window
     }
 
+    /// Draft `k` greedy candidate tokens using EAGLE-style hidden-state prediction
+    /// from pre-embedded `[rows, H]` token embeddings and `[rows, H]` base hidden states.
+    pub fn draft_eagle_embedded(
+        &self,
+        base: &crate::model::Model,
+        embed_tail: &[f32],
+        h_prev: &[f32],
+        k: usize,
+    ) -> Result<Vec<u32>> {
+        if k == 0 || embed_tail.is_empty() {
+            return Ok(Vec::new());
+        }
+        let h = self
+            .model
+            .config
+            .eagle_hidden_dim
+            .context("draft_eagle_embedded called on non-EAGLE drafter")?;
+        let pad_tail = |src: &[f32]| -> Vec<f32> {
+            let rows = src.len() / h;
+            let mut out = vec![0.0f32; self.window * h];
+            if rows >= self.window {
+                let start = (rows - self.window) * h;
+                out.copy_from_slice(&src[start..start + self.window * h]);
+            } else if rows > 0 {
+                let pad = (self.window - rows) * h;
+                out[pad..].copy_from_slice(&src[..rows * h]);
+            }
+            out
+        };
+        let embed_padded = pad_tail(embed_tail);
+        let h_padded = pad_tail(h_prev);
+        self.draft_eagle_with(
+            &embed_padded,
+            &h_padded,
+            k,
+            |tok| base.embed_tokens(&[tok]),
+            |hidden| base.lm_head_argmax(hidden),
+        )
+    }
+
     /// Draft `k` greedy candidate tokens using EAGLE-style hidden-state prediction,
     /// reusing the base model's frozen `embed` and GPU `lm_head`.
     pub fn draft_eagle(
