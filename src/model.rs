@@ -1737,8 +1737,10 @@ impl Model {
         let gm = self.gemm_min_m;
         let npairs = t * topk;
 
-        if self.moes[li].experts.resident(ne) && t <= 2 {
+        if self.moes[li].experts.resident(ne) && t <= 8 {
             // Fully resident: no host round-trip, one tile per (token, k) pair.
+            // Covers single-token decode and small speculative verify windows (k <= 7)
+            // without falling back to host routing + CPU MoE.
             let gpu = &self.gpu;
             let w = &self.moes[li];
             let logits = gpu.linear(&w.router, h2, t, gm);
