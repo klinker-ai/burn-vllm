@@ -534,13 +534,18 @@ pub struct PhotonDrafter {
 
 impl PhotonDrafter {
     /// Load a PHOTON drafter bundle (`.photon` or `.json`) on `backend` / `dtype`.
+    ///
+    /// Drafters are small enough to stay fully resident on the compute device (no
+    /// CPU offload of `embed`/`lm_head`), avoiding per-token host transfers.
     pub fn load(
         path: &Path,
         backend: Option<&str>,
         dtype: FloatDType,
         mode: GenerationMode,
     ) -> Result<Self> {
-        let model = load_from_bundle(path, backend, dtype)?;
+        let (compute, _) = resolve_device(backend)?;
+        let bundle = load_bundle(path)?;
+        let model = load_placed(bundle, &compute, false, dtype)?;
         let compression = model.config.cumulative_chunk(model.config.levels());
         let window = (compression * 4).min(model.config.max_seq_len);
         Ok(Self {
