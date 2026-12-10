@@ -9,6 +9,7 @@ mod kernels;
 mod kolibri;
 mod model;
 mod olmicro;
+mod q8k;
 mod qwen4;
 mod quant;
 mod radix;
