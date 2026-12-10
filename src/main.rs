@@ -127,6 +127,9 @@ struct Cli {
     /// Optional shortlist vocabulary size (top-N token IDs + stop tokens) for EAGLE drafter `lm_head` (0 = full vocab).
     #[arg(long, default = "0")]
     photon_draft_vocab: usize,
+    /// Optional backend override for `--photon-draft` (e.g. `flex` or `cuda`; defaults to `--backend`).
+    #[arg(long)]
+    photon_draft_backend: Option<String>,
 }
 
 /// Mutually exclusive ways to run the binary. Flags that select more than one are resolved
@@ -395,9 +398,13 @@ fn main() -> Result<()> {
     }
     let photon_drafter = match &args.photon_draft {
         Some(path) => {
+            let draft_backend = args
+                .photon_draft_backend
+                .as_deref()
+                .or(args.backend.as_deref());
             let d = photon::PhotonDrafter::load(
                 path,
-                args.backend.as_deref(),
+                draft_backend,
                 photon::parse_dtype(&args.photon_dtype)?,
                 photon::parse_mode(&args.photon_mode)?,
             )?;
@@ -613,6 +620,7 @@ mod tests {
             photon_draft: None,
             photon_draft_k: 4,
             photon_draft_vocab: 0,
+            photon_draft_backend: None,
         }
     }
 
