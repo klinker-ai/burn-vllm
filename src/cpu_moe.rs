@@ -1518,6 +1518,7 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 mod neon {
 
+
     /// Two-row MMLA dot: one activation load feeds two weight rows. SMMLA's
     /// lanes are [a0.b0, a0.b1, a1.b0, a1.b1]; with the activation duplicated
     /// into a0/a1 and b0/b1 the two weight rows, lanes 0/2 hold row 0's chunk
