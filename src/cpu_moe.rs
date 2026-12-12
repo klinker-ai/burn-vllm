@@ -1534,6 +1534,153 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon {
 
+    /// IQ3_XXS for four tokens: the grid expansion is done once per row and
+    /// group, and each token keeps its own sum in the single-token order.
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot_iq3xxs_q8_multi4(src: &[u8], qxs: &[&QuantX; 4], out: *mut f32, stride: usize) {
+        use lm_loader::iq_grids::IQ3XXS_GRID;
+        unsafe {
+            let nsb = qxs[0].d.len() / 8;
+            let zero = vdupq_n_s32(0);
+            let mut sum = [0.0f32; 4];
+            let mut qp = [
+                qxs[0].qs.as_ptr(),
+                qxs[1].qs.as_ptr(),
+                qxs[2].qs.as_ptr(),
+                qxs[3].qs.as_ptr(),
+            ];
+            let dp = [
+                qxs[0].d.as_ptr(),
+                qxs[1].d.as_ptr(),
+                qxs[2].d.as_ptr(),
+                qxs[3].d.as_ptr(),
+            ];
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 98);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for s in 0..8usize {
+                    let qs = b.add(2 + 8 * s);
+                    let aux = u32::from_le_bytes([
+                        *b.add(66 + 4 * s),
+                        *b.add(67 + 4 * s),
+                        *b.add(68 + 4 * s),
+                        *b.add(69 + 4 * s),
+                    ]);
+                    let mut w = [0i8; 32];
+                    for l in 0..4usize {
+                        let g1 = IQ3XXS_GRID[*qs.add(2 * l) as usize];
+                        let g2 = IQ3XXS_GRID[*qs.add(2 * l + 1) as usize];
+                        let sg = SIGN_LUT
+                            [crate::quant::ksign(((aux >> (7 * l)) & 127) as usize) as usize];
+                        mul_store8(w.as_mut_ptr().add(8 * l), g1, g2, sg);
+                    }
+                    let scale = d * (0.5 + (aux >> 28) as f32) * 0.5;
+                    for ti in 0..4usize {
+                        let sc = scale * *dp[ti].add(sb * 8 + s);
+                        sum[ti] += sc * dot_grid32(&w, qp[ti], zero);
+                        qp[ti] = qp[ti].add(32);
+                    }
+                }
+            }
+            for (ti, &v) in sum.iter().enumerate() {
+                *out.add(ti * stride) = v;
+            }
+        }
+    }
+
+    /// IQ3_S for four tokens, sharing each row's grid expansion.
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot_iq3s_q8_multi4(src: &[u8], qxs: &[&QuantX; 4], out: *mut f32, stride: usize) {
+        use lm_loader::iq_grids::IQ3S_GRID;
+        unsafe {
+            let nsb = qxs[0].d.len() / 8;
+            let zero = vdupq_n_s32(0);
+            let mut sum = [0.0f32; 4];
+            let mut qp = [
+                qxs[0].qs.as_ptr(),
+                qxs[1].qs.as_ptr(),
+                qxs[2].qs.as_ptr(),
+                qxs[3].qs.as_ptr(),
+            ];
+            let dp = [
+                qxs[0].d.as_ptr(),
+                qxs[1].d.as_ptr(),
+                qxs[2].d.as_ptr(),
+                qxs[3].d.as_ptr(),
+            ];
+            for sb in 0..nsb {
+                let b = src.as_ptr().add(sb * 110);
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                for s in 0..8usize {
+                    let qs = b.add(2 + 8 * s);
+                    let qh = *b.add(66 + s) as u32;
+                    let signs = b.add(74 + 4 * s);
+                    let mut w = [0i8; 32];
+                    for l in 0..4usize {
+                        let i1 = *qs.add(2 * l) as usize | ((qh << (8 - 2 * l)) & 256) as usize;
+                        let i2 = *qs.add(2 * l + 1) as usize | ((qh << (7 - 2 * l)) & 256) as usize;
+                        let g1 = IQ3S_GRID[i1];
+                        let g2 = IQ3S_GRID[i2];
+                        let sg = SIGN_LUT[*signs.add(l) as usize];
+                        mul_store8(w.as_mut_ptr().add(8 * l), g1, g2, sg);
+                    }
+                    let scale = d
+                        * (1.0 + 2.0 * ((*b.add(106 + s / 2) >> (4 * (s % 2))) & 0xF) as f32);
+                    for ti in 0..4usize {
+                        let sc = scale * *dp[ti].add(sb * 8 + s);
+                        sum[ti] += sc * dot_grid32(&w, qp[ti], zero);
+                        qp[ti] = qp[ti].add(32);
+                    }
+                }
+            }
+            for (ti, &v) in sum.iter().enumerate() {
+                *out.add(ti * stride) = v;
+            }
+        }
+    }
+
+    /// IQ4_NL for four tokens, sharing each row's table lookups.
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot_iq4nl_q8_multi4(src: &[u8], qxs: &[&QuantX; 4], out: *mut f32, stride: usize) {
+        unsafe {
+            let nb = qxs[0].qs.len() / 32;
+            let lo4 = vdupq_n_u8(0x0F);
+            let zero = vdupq_n_s32(0);
+            let table = vld1q_s8(crate::quant::KVALUES_IQ4NL.as_ptr());
+            let mut sum = [0.0f32; 4];
+            let mut qp = [
+                qxs[0].qs.as_ptr(),
+                qxs[1].qs.as_ptr(),
+                qxs[2].qs.as_ptr(),
+                qxs[3].qs.as_ptr(),
+            ];
+            let dp = [
+                qxs[0].d.as_ptr(),
+                qxs[1].d.as_ptr(),
+                qxs[2].d.as_ptr(),
+                qxs[3].d.as_ptr(),
+            ];
+            for bi in 0..nb {
+                let p = src.as_ptr().add(bi * 18);
+                let dw = f16::from_le_bytes([*p, *p.add(1)]).to_f32();
+                let raw = vld1q_u8(p.add(2));
+                let w0 = vqtbl1q_s8(table, vandq_u8(raw, lo4));
+                let w1 = vqtbl1q_s8(table, vshrq_n_u8(raw, 4));
+                for ti in 0..4usize {
+                    let dot0 = vaddvq_s32(vdotq_s32(zero, w0, vld1q_s8(qp[ti])));
+                    let dot1 = vaddvq_s32(vdotq_s32(zero, w1, vld1q_s8(qp[ti].add(16))));
+                    let d = dw * *dp[ti].add(bi);
+                    sum[ti] += d * ((dot0 + dot1) as f32);
+                    qp[ti] = qp[ti].add(32);
+                }
+            }
+            for (ti, &v) in sum.iter().enumerate() {
+                *out.add(ti * stride) = v;
+            }
+        }
+    }
+
+
     /// The DotProd kernel for `ty`, resolved once so a caller looping over the
     /// rows of one matrix does not repeat the type match and feature check per
     /// row. `None` means there is no native kernel and the portable dispatch is
@@ -4709,5 +4856,47 @@ pub(crate) fn row_dot_kernel(ty: GgmlType) -> Option<unsafe fn(&[u8], &QuantX) -
     {
         let _ = ty;
         None
+    }
+}
+
+// Re-added from the merged branch: items missing from this side.
+/// Four-token version of [`dot_q8`] for one weight row: the row is unpacked
+/// once and dotted against four activations. `out.add(ti * stride)` receives
+/// token `ti`'s result; every token keeps its single-token accumulation order,
+/// so the values are bit-identical to four separate [`dot_q8`] calls.
+///
+/// # Safety
+/// `out.add(ti * stride)` must be valid and writable for every `ti`, and the
+/// four locations must be disjoint.
+pub unsafe fn dot_q8_multi4(
+    ty: GgmlType,
+    src: &[u8],
+    qxs: &[&QuantX; 4],
+    xs: &[f32],
+    out: *mut f32,
+    stride: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if neon::dotprod_available() {
+        match ty {
+            GgmlType::Iq3Xxs => {
+                unsafe { neon::dot_iq3xxs_q8_multi4(src, qxs, out, stride) };
+                return;
+            }
+            GgmlType::Iq3S => {
+                unsafe { neon::dot_iq3s_q8_multi4(src, qxs, out, stride) };
+                return;
+            }
+            GgmlType::Iq4Nl => {
+                unsafe { neon::dot_iq4nl_q8_multi4(src, qxs, out, stride) };
+                return;
+            }
+            _ => {}
+        }
+    }
+    let cols = xs.len() / 4;
+    for (ti, qx) in qxs.iter().enumerate() {
+        let v = dot_q8(ty, src, qx, &xs[ti * cols..(ti + 1) * cols]);
+        unsafe { *out.add(ti * stride) = v };
     }
 }
