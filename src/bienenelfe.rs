@@ -258,6 +258,100 @@ struct SpecMeta {
     rb: usize,
     n: usize,
     act: Act,
+    /// Native row dot resolved once, when the host has one for this type.
+    dot: Option<unsafe fn(&[u8], &QuantX) -> f32>,
+}
+
+/// Expand one IQ2_S group of 8 weights exactly as `iq2s_block` does:
+/// `y[j] = (db * grid[j]) * sign[j]`, with the sign applied as an exact ±1.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn iq2s_expand(y: &mut [f32; 8], grid: u64, sg: u8, db: f32) {
+    let g = grid.to_le_bytes();
+    for j in 0..8 {
+        let sgn = if sg & (1 << j) != 0 { -1.0 } else { 1.0 };
+        y[j] = db * g[j] as f32 * sgn;
+    }
+}
+
+/// NEON form of [`iq2s_expand`]: widen the 8 grid bytes to f32 lanes, scale by
+/// `db`, then flip the sign bit where the sign byte says so. Every operation is
+/// the same IEEE one the scalar reference performs, so the values are identical.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn iq2s_expand(y: &mut [f32; 8], grid: u64, sg: u8, db: f32) {
+    use std::arch::aarch64::*;
+    // Per-lane sign masks for each 8-bit sign byte (0x8000_0000 = negative).
+    const fn sign_masks() -> [u32; 2048] {
+        let mut t = [0u32; 2048];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut j = 0usize;
+            while j < 8 {
+                if i & (1 << j) != 0 {
+                    t[8 * i + j] = 0x8000_0000u32;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        t
+    }
+    static SIGN_MASKS: [u32; 2048] = sign_masks();
+    // SAFETY: NEON is baseline on aarch64; the table indices are in bounds.
+    unsafe {
+        let g = grid.to_le_bytes();
+        let g16 = vmovl_u8(vld1_u8(g.as_ptr()));
+        let lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(g16)));
+        let hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(g16)));
+        let dbv = vdupq_n_f32(db);
+        let mlo = vld1q_u32(SIGN_MASKS[8 * sg as usize..].as_ptr());
+        let mhi = vld1q_u32(SIGN_MASKS[8 * sg as usize + 4..].as_ptr());
+        let ylo = veorq_u32(vreinterpretq_u32_f32(vmulq_f32(lo, dbv)), mlo);
+        let yhi = veorq_u32(vreinterpretq_u32_f32(vmulq_f32(hi, dbv)), mhi);
+        vst1q_f32(y.as_mut_ptr(), vreinterpretq_f32_u32(ylo));
+        vst1q_f32(y.as_mut_ptr().add(4), vreinterpretq_f32_u32(yhi));
+    }
+}
+
+/// Fused IQ2_S dequant + exact f64 dot for `R` rows against one activation.
+///
+/// Each row is dequantized exactly as `dequant` would and accumulated in f64
+/// in the same element order; the rows are independent, so their chains are
+/// interleaved to hide the f64 add latency.
+fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f32]) -> [f32; R] {
+    use lm_loader::iq_grids::IQ2S_GRID;
+    let mut sum = [0.0f64; R];
+    let mut y = [[0.0f32; 8]; R];
+    let nb = rows[0].len() / 82;
+    for blk in 0..nb {
+        let xb = &xq[blk * 256..(blk + 1) * 256];
+        for s in 0..8 {
+            let mut db = [[0.0f32; 2]; R];
+            for (r, row) in rows.iter().enumerate() {
+                let b = &row[blk * 82..(blk + 1) * 82];
+                let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+                db[r][0] = d * (0.5 + (b[74 + s] & 0xF) as f32) * 0.25;
+                db[r][1] = d * (0.5 + (b[74 + s] >> 4) as f32) * 0.25;
+            }
+            for l in 0..4 {
+                for (r, row) in rows.iter().enumerate() {
+                    let b = &row[blk * 82..(blk + 1) * 82];
+                    let idx =
+                        b[2 + 4 * s + l] as usize | (((b[66 + s] as usize) << (8 - 2 * l)) & 0x300);
+                    let sg = b[34 + 4 * s + l];
+                    iq2s_expand(&mut y[r], IQ2S_GRID[idx], sg, db[r][l / 2]);
+                }
+                for j in 0..8 {
+                    let xv = xb[32 * s + 8 * l + j] as f64;
+                    for r in 0..R {
+                        sum[r] += (y[r][j] as f64) * xv;
+                    }
+                }
+            }
+        }
+    }
+    std::array::from_fn(|r| sum[r] as f32)
 }
 
 /// Whether the native dot kernel for `ty` reproduces the reference arithmetic.
@@ -325,7 +419,11 @@ fn dispatch_specs(specs: &[MatSpec<'_, '_>]) -> Result<Vec<Vec<f32>>> {
             s.ty
         );
         let act = prepare_act(s.ty, s.x, s.cols, n);
-        meta.push(SpecMeta { rb, n, act });
+        let dot = match act {
+            Act::DotQ8 { .. } => crate::cpu_moe::row_dot_kernel(s.ty),
+            _ => None,
+        };
+        meta.push(SpecMeta { rb, n, act, dot });
         max_cols = max_cols.max(s.cols);
         max_n = max_n.max(n);
     }
@@ -393,7 +491,8 @@ mod rowpool {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
 
-    use super::{Act, MatSpec, SpecMeta, dot_f64};
+    use super::{Act, MatSpec, SpecMeta, dot_f64, iq2s_rows_dot_f64};
+    use lm_loader::GgmlType;
 
     /// Never exceed this many threads, however many CPUs the host reports.
     const MAX_THREADS: usize = 32;
@@ -438,26 +537,63 @@ mod rowpool {
                         }
                     }
                 }
-                Act::DotQ8 { qxs, xqs } => {
-                    for row in start..end {
-                        let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
-                        for ti in 0..m.n {
-                            let v = crate::cpu_moe::dot_q8(s.ty, row_raw, &qxs[ti], &xqs[ti]);
-                            unsafe { *base.add(ti * stride + row) = v };
+                Act::DotQ8 { qxs, xqs } => match m.dot {
+                    Some(kernel) => {
+                        for row in start..end {
+                            let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                            for (ti, qx) in qxs.iter().enumerate() {
+                                // SAFETY: resolved only on a host with the kernel's features.
+                                let v = unsafe { kernel(row_raw, qx) };
+                                unsafe { *base.add(ti * stride + row) = v };
+                            }
                         }
                     }
-                }
+                    None => {
+                        for row in start..end {
+                            let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                            for (ti, (qx, xq)) in qxs.iter().zip(xqs).enumerate() {
+                                let v = crate::cpu_moe::dot_q8(s.ty, row_raw, qx, xq);
+                                unsafe { *base.add(ti * stride + row) = v };
+                            }
+                        }
+                    }
+                },
                 Act::Exact { xqs } => {
-                    for row in start..end {
-                        crate::quant::dequant(
-                            s.ty,
-                            &s.raw[row * m.rb..(row + 1) * m.rb],
-                            &mut w[..s.cols],
-                        )
-                        .expect("validated matrix row");
+                    if s.ty == GgmlType::Iq2S {
                         for (ti, xq) in xqs.iter().enumerate() {
-                            let v = dot_f64(&w[..s.cols], xq);
-                            unsafe { *base.add(ti * stride + row) = v };
+                            let mut row = start;
+                            while row + 4 <= end {
+                                let rows = [
+                                    &s.raw[row * m.rb..(row + 1) * m.rb],
+                                    &s.raw[(row + 1) * m.rb..(row + 2) * m.rb],
+                                    &s.raw[(row + 2) * m.rb..(row + 3) * m.rb],
+                                    &s.raw[(row + 3) * m.rb..(row + 4) * m.rb],
+                                ];
+                                let vals = iq2s_rows_dot_f64::<4>(&rows, xq);
+                                for (i, &v) in vals.iter().enumerate() {
+                                    unsafe { *base.add(ti * stride + row + i) = v };
+                                }
+                                row += 4;
+                            }
+                            while row < end {
+                                let rows = [&s.raw[row * m.rb..(row + 1) * m.rb]];
+                                let [v] = iq2s_rows_dot_f64::<1>(&rows, xq);
+                                unsafe { *base.add(ti * stride + row) = v };
+                                row += 1;
+                            }
+                        }
+                    } else {
+                        for row in start..end {
+                            crate::quant::dequant(
+                                s.ty,
+                                &s.raw[row * m.rb..(row + 1) * m.rb],
+                                &mut w[..s.cols],
+                            )
+                            .expect("validated matrix row");
+                            for (ti, xq) in xqs.iter().enumerate() {
+                                let v = dot_f64(&w[..s.cols], xq);
+                                unsafe { *base.add(ti * stride + row) = v };
+                            }
                         }
                     }
                 }
