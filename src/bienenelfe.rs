@@ -16,7 +16,6 @@
 use crate::cpu_moe::QuantX;
 use anyhow::{Result, ensure};
 use lm_loader::{GgmlType, Gguf, TensorInfo};
-use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 
 pub use lm_loader::BienenelfeConfig as Config;
@@ -136,35 +135,17 @@ fn dot_f16_ggml(x: &[u16], y: &[u16]) -> f32 {
 /// Matrix-vector product over a flat F32 weight matrix (row-major, `rows` rows).
 fn matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     assert_eq!(w.len(), rows * cols);
-    (0..rows)
-        .into_par_iter()
-        .map(|r| dot_f64(&w[r * cols..(r + 1) * cols], x))
-        .collect()
-}
-
-/// Multi-token version of [`matvec_f32`]: `xs` is `[cols, n]` token-major and
-/// the result is `[rows, n]` token-major.
-fn matvec_f32_multi(w: &[f32], rows: usize, cols: usize, xs: &[f32], n: usize) -> Vec<f32> {
-    if n == 1 {
-        return matvec_f32(w, rows, cols, xs);
-    }
-    assert_eq!(w.len(), rows * cols);
-    let per_row: Vec<Vec<f32>> = (0..rows)
-        .into_par_iter()
-        .map(|r| {
-            let row = &w[r * cols..(r + 1) * cols];
-            (0..n)
-                .map(|t| dot_f64(row, &xs[t * cols..(t + 1) * cols]))
-                .collect()
-        })
-        .collect();
-    let mut out = vec![0.0f32; rows * n];
-    for (r, vals) in per_row.into_iter().enumerate() {
-        for (t, v) in vals.into_iter().enumerate() {
-            out[t * rows + r] = v;
-        }
-    }
-    out
+    let raw: &[u8] = bytemuck::cast_slice(w);
+    dispatch_specs(&[MatSpec {
+        ty: GgmlType::F32,
+        raw,
+        rows,
+        cols,
+        x,
+    }])
+    .expect("validated matrix")
+    .pop()
+    .expect("one output")
 }
 
 /// Q8_K activation as the `QuantX` the native dot kernels consume: i8 quants
@@ -243,45 +224,20 @@ fn kernel_matches(ty: GgmlType) -> bool {
 
 /// Matrix-vector product over a GGUF weight row slice, using native quantized dots.
 fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
-    if ty == GgmlType::F32 {
-        let w: &[f32] = bytemuck::cast_slice(&raw[..rows * cols * 4]);
-        return matvec_f32(w, rows, cols, x);
-    }
-    let rb = ty.row_bytes(cols).expect("validated matrix row width");
-    let mode = std::env::var("BIENENELFE_DOT").unwrap_or_default();
-    if mode == "q8_32" {
-        let qx = QuantX::from_f32(x);
-        return (0..rows)
-            .into_par_iter()
-            .map(|r| crate::cpu_moe::dot_q8(ty, &raw[r * rb..(r + 1) * rb], &qx, x))
-            .collect();
-    }
-    if mode != "exact" && kernel_matches(ty) {
-        // The reference's own activation quantization fed to the native
-        // integer dot kernels.
-        let qx = quant_x_for(ty, x);
-        let xq = dequantize_quant_x(&qx);
-        return (0..rows)
-            .into_par_iter()
-            .map(|r| crate::cpu_moe::dot_q8(ty, &raw[r * rb..(r + 1) * rb], &qx, &xq))
-            .collect();
-    }
-    // Exact dequantized dot against the reference's quantized activations.
-    let xq = dequantize_quant_x(&quant_x_for(ty, x));
-    (0..rows)
-        .into_par_iter()
-        .map_init(
-            || vec![0.0f32; cols],
-            |w, r| {
-                crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w)
-                    .expect("validated matrix row");
-                dot_f64(w, &xq)
-            },
-        )
-        .collect()
+    dispatch_specs(&[MatSpec {
+        ty,
+        raw,
+        rows,
+        cols,
+        x,
+    }])
+    .expect("validated matrix")
+    .pop()
+    .expect("one output")
 }
 
-/// Multi-token version of [`matvec_gguf`].
+/// Multi-token version of [`matvec_gguf`]: `xs` is `[cols, n]` token-major and
+/// the result is `[rows, n]` token-major.
 fn matvec_gguf_multi(
     ty: GgmlType,
     raw: &[u8],
@@ -290,67 +246,432 @@ fn matvec_gguf_multi(
     xs: &[f32],
     n: usize,
 ) -> Vec<f32> {
-    if n == 1 {
-        return matvec_gguf(ty, raw, rows, cols, xs);
-    }
+    assert_eq!(xs.len(), cols * n);
+    matvec_gguf(ty, raw, rows, cols, xs)
+}
+
+// ---------------------------------------------------------------------------
+// Batched row dispatch
+// ---------------------------------------------------------------------------
+
+/// One matrix-vector product in a batched dispatch: `rows` output rows of
+/// `cols` weights each, dotted against `x` (`[cols, n]`, token-major).
+struct MatSpec<'a> {
+    ty: GgmlType,
+    raw: &'a [u8],
+    rows: usize,
+    cols: usize,
+    x: &'a [f32],
+}
+
+/// How one spec's activations are prepared for its row dots.
+enum Act<'a> {
+    /// F32 weights, dotted directly against the f32 activations.
+    F32(&'a [f32]),
+    /// The reference's activation quantization fed to the native integer dots.
+    DotQ8 {
+        qxs: Vec<QuantX>,
+        xqs: Vec<Vec<f32>>,
+    },
+    /// Exact dequantized dot against the reference's quantized activations.
+    Exact { xqs: Vec<Vec<f32>> },
+}
+
+struct SpecMeta<'a> {
+    rb: usize,
+    n: usize,
+    act: Act<'a>,
+}
+
+/// Prepare one spec's activations exactly as the single-token path did.
+fn prepare_act<'a>(ty: GgmlType, raw: &'a [u8], x: &[f32], cols: usize, n: usize) -> Act<'a> {
     if ty == GgmlType::F32 {
-        let w: &[f32] = bytemuck::cast_slice(&raw[..rows * cols * 4]);
-        return matvec_f32_multi(w, rows, cols, xs, n);
+        let w: &'a [f32] = bytemuck::cast_slice(raw);
+        return Act::F32(w);
     }
-    let rb = ty.row_bytes(cols).expect("validated matrix row width");
     let mode = std::env::var("BIENENELFE_DOT").unwrap_or_default();
-    if mode == "q8_32" || (mode != "exact" && kernel_matches(ty)) {
+    if mode == "q8_32" {
         let qxs: Vec<QuantX> = (0..n)
-            .map(|t| {
-                let xt = &xs[t * cols..(t + 1) * cols];
-                if mode == "q8_32" {
-                    QuantX::from_f32(xt)
-                } else {
-                    quant_x_for(ty, xt)
-                }
-            })
+            .map(|t| QuantX::from_f32(&x[t * cols..(t + 1) * cols]))
+            .collect();
+        let xqs: Vec<Vec<f32>> = (0..n)
+            .map(|t| x[t * cols..(t + 1) * cols].to_vec())
+            .collect();
+        return Act::DotQ8 { qxs, xqs };
+    }
+    if mode != "exact" && kernel_matches(ty) {
+        let qxs: Vec<QuantX> = (0..n)
+            .map(|t| quant_x_for(ty, &x[t * cols..(t + 1) * cols]))
             .collect();
         let xqs: Vec<Vec<f32>> = qxs.iter().map(dequantize_quant_x).collect();
-        let per_row: Vec<Vec<f32>> = (0..rows)
-            .into_par_iter()
-            .map(|r| {
-                let row = &raw[r * rb..(r + 1) * rb];
-                (0..n)
-                    .map(|t| crate::cpu_moe::dot_q8(ty, row, &qxs[t], &xqs[t]))
-                    .collect()
-            })
-            .collect();
-        let mut out = vec![0.0f32; rows * n];
-        for (r, vals) in per_row.into_iter().enumerate() {
-            for (t, v) in vals.into_iter().enumerate() {
-                out[t * rows + r] = v;
+        return Act::DotQ8 { qxs, xqs };
+    }
+    // Exact dequantized dot against the reference's quantized activations.
+    Act::Exact {
+        xqs: (0..n)
+            .map(|t| dequantize_quant_x(&quant_x_for(ty, &x[t * cols..(t + 1) * cols])))
+            .collect(),
+    }
+}
+
+/// Run a batch of matrix-vector products in one pool dispatch.
+///
+/// Every row of every spec is an independent dot product, so batching changes
+/// only who computes a row, never how: each row is still dotted exactly as a
+/// single-spec dispatch did.
+fn dispatch_specs(specs: &[MatSpec<'_>]) -> Result<Vec<Vec<f32>>> {
+    ensure!(!specs.is_empty(), "empty matvec batch");
+    let mut meta = Vec::with_capacity(specs.len());
+    let mut max_cols = 0usize;
+    let mut max_n = 0usize;
+    for s in specs {
+        ensure!(
+            s.cols > 0 && s.x.len().is_multiple_of(s.cols),
+            "input {} is not a multiple of {}",
+            s.x.len(),
+            s.cols
+        );
+        let n = s.x.len() / s.cols;
+        let rb = s.ty.row_bytes(s.cols)?;
+        ensure!(
+            s.raw.len() >= s.rows * rb,
+            "{} bytes for {} rows of {} bytes ({:?})",
+            s.raw.len(),
+            s.rows,
+            rb,
+            s.ty
+        );
+        let act = prepare_act(s.ty, s.raw, s.x, s.cols, n);
+        meta.push(SpecMeta { rb, n, act });
+        max_cols = max_cols.max(s.cols);
+        max_n = max_n.max(n);
+    }
+    // Split every spec into row chunks and hand the most expensive chunks out
+    // first, so a thread that draws a heavy chunk starts it early instead of
+    // everybody idling behind one straggler. The chunk count follows each
+    // spec's share of the total work.
+    let total_cost: f64 = specs
+        .iter()
+        .enumerate()
+        .map(|(si, s)| (s.rows * s.cols * meta[si].n) as f64)
+        .sum();
+    let mut units: Vec<(usize, usize, usize)> = Vec::new();
+    for (si, s) in specs.iter().enumerate() {
+        let cost = (s.rows * s.cols * meta[si].n) as f64;
+        let target = 128.0 * cost / total_cost.max(1.0);
+        let u = (target.round() as usize).clamp(1, s.rows);
+        let chunk = s.rows.div_ceil(u).max(1);
+        let mut r = 0;
+        while r < s.rows {
+            let e = (r + chunk).min(s.rows);
+            units.push((si, r, e));
+            r = e;
+        }
+    }
+    if max_n > 1 {
+        // Unequal per-row cost only exists once a spec carries several
+        // activation columns; a decode dispatch is small enough that sorting
+        // costs more than the straggler it removes.
+        let cost = |&(si, a, b): &(usize, usize, usize)| {
+            std::cmp::Reverse((b - a) * specs[si].cols * meta[si].n)
+        };
+        units.sort_by_key(cost);
+    }
+    let mut outs: Vec<Vec<f32>> = specs
+        .iter()
+        .enumerate()
+        .map(|(si, s)| vec![0.0f32; s.rows * meta[si].n])
+        .collect();
+    let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+    let job = rowpool::RowJob {
+        specs,
+        meta: &meta,
+        units: &units,
+        outs: &ptrs,
+        max_cols,
+        max_n,
+    };
+    rowpool::run(&job);
+    Ok(outs)
+}
+
+/// A persistent row-worker pool.
+///
+/// Every dispatch used to go through rayon's fork-join and crossbeam-epoch
+/// reclamation; with hundreds of dispatches per token that bookkeeping was a
+/// large slice of the profile. The workers here stay alive across dispatches:
+/// the caller publishes one job, bumps a generation counter, and everybody
+/// (caller included) pulls row batches from a shared atomic cursor.
+mod rowpool {
+    use std::any::Any;
+    use std::cell::RefCell;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::{self, JoinHandle};
+
+    use super::{Act, MatSpec, SpecMeta, dot_f64};
+
+    /// Never exceed this many threads, however many CPUs the host reports.
+    const MAX_THREADS: usize = 32;
+
+    pub(super) struct RowJob<'a> {
+        pub specs: &'a [MatSpec<'a>],
+        pub meta: &'a [SpecMeta<'a>],
+        /// `(spec, row_start, row_end)` work units, most expensive first.
+        pub units: &'a [(usize, usize, usize)],
+        /// One token-major output buffer per spec.
+        pub outs: &'a [*mut f32],
+        pub max_cols: usize,
+        pub max_n: usize,
+    }
+
+    // Rows write disjoint elements of the per-spec token-major buffers, so no
+    // two workers ever touch the same element even though they share pointers.
+    unsafe impl Sync for RowJob<'_> {}
+    unsafe impl Send for RowJob<'_> {}
+
+    impl RowJob<'_> {
+        /// Rows `start..end` all belong to spec `si`: the activation match and
+        /// the per-spec constants are hoisted out of the row loop.
+        #[inline]
+        fn segment(&self, si: usize, start: usize, end: usize, w: &mut [f32]) {
+            let s = &self.specs[si];
+            let m = &self.meta[si];
+            let stride = s.rows;
+            let base = self.outs[si];
+            // The buffer is token-major `[rows, n]`: row r of token ti lives at
+            // `ti * stride + r`. Writes go through the raw base pointer so the
+            // per-row ranges never form overlapping `&mut` slices; each element
+            // is written by exactly one row.
+            match &m.act {
+                Act::F32(wt) => {
+                    for row in start..end {
+                        let wr = &wt[row * s.cols..(row + 1) * s.cols];
+                        for ti in 0..m.n {
+                            let v = dot_f64(wr, &s.x[ti * s.cols..(ti + 1) * s.cols]);
+                            unsafe { *base.add(ti * stride + row) = v };
+                        }
+                    }
+                }
+                Act::DotQ8 { qxs, xqs } => {
+                    for row in start..end {
+                        let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                        for ti in 0..m.n {
+                            let v = crate::cpu_moe::dot_q8(s.ty, row_raw, &qxs[ti], &xqs[ti]);
+                            unsafe { *base.add(ti * stride + row) = v };
+                        }
+                    }
+                }
+                Act::Exact { xqs } => {
+                    for row in start..end {
+                        crate::quant::dequant(
+                            s.ty,
+                            &s.raw[row * m.rb..(row + 1) * m.rb],
+                            &mut w[..s.cols],
+                        )
+                        .expect("validated matrix row");
+                        for (ti, xq) in xqs.iter().enumerate() {
+                            let v = dot_f64(&w[..s.cols], xq);
+                            unsafe { *base.add(ti * stride + row) = v };
+                        }
+                    }
+                }
             }
         }
-        return out;
-    }
-    let xq: Vec<f32> = (0..n)
-        .flat_map(|t| dequantize_quant_x(&quant_x_for(ty, &xs[t * cols..(t + 1) * cols])))
-        .collect();
-    let per_row: Vec<Vec<f32>> = (0..rows)
-        .into_par_iter()
-        .map_init(
-            || vec![0.0f32; cols],
-            |w, r| {
-                crate::quant::dequant(ty, &raw[r * rb..(r + 1) * rb], w)
-                    .expect("validated matrix row");
-                (0..n)
-                    .map(|t| dot_f64(w, &xq[t * cols..(t + 1) * cols]))
-                    .collect()
-            },
-        )
-        .collect();
-    let mut out = vec![0.0f32; rows * n];
-    for (r, vals) in per_row.into_iter().enumerate() {
-        for (t, v) in vals.into_iter().enumerate() {
-            out[t * rows + r] = v;
+
+        fn run(&self, w: &mut Vec<f32>, next: &AtomicUsize) {
+            let need = self.max_cols.max(self.max_n * 9);
+            if w.len() < need {
+                w.resize(need, 0.0);
+            }
+            loop {
+                let u = next.fetch_add(1, Ordering::Relaxed);
+                if u >= self.units.len() {
+                    break;
+                }
+                let (si, start, end) = self.units[u];
+                self.segment(si, start, end, w);
+            }
         }
     }
-    out
+
+    /// Keep each hot atomic on its own cache line: the caller polls `done`
+    /// while every worker hammers `next_row`, and sharing a line turns those
+    /// loads into a coherence storm.
+    #[repr(align(64))]
+    struct Padded<T>(T);
+
+    impl<T> std::ops::Deref for Padded<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+
+    struct Inner {
+        generation: Padded<AtomicU64>,
+        next_row: Padded<AtomicUsize>,
+        done: Padded<AtomicUsize>,
+        /// `*const RowJob` as a usize; valid until `done` reaches `workers`.
+        job: Padded<AtomicUsize>,
+        /// Thread waiting for the current dispatch, tagged with its generation
+        /// so a straggler from the previous dispatch cannot consume it.
+        caller: Mutex<Option<(u64, thread::Thread)>>,
+        panic: Mutex<Option<Box<dyn Any + Send>>>,
+        workers: usize,
+    }
+
+    struct Pool {
+        inner: Arc<Inner>,
+        handles: Vec<JoinHandle<()>>,
+    }
+
+    fn thread_count() -> usize {
+        std::env::var("BURN_CPU_THREADS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
+            .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(8)
+            .clamp(1, MAX_THREADS)
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    /// Serializes dispatches: there is one published job at a time.
+    static GATE: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static CALLER_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct DoneGuard<'a> {
+        inner: &'a Inner,
+        generation: u64,
+    }
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            if self.inner.done.fetch_add(1, Ordering::Release) + 1 != self.inner.workers {
+                return;
+            }
+            let mut slot = self.inner.caller.lock().unwrap();
+            if slot.as_ref().is_some_and(|(g, _)| *g == self.generation) {
+                let (_, t) = slot.take().unwrap();
+                drop(slot);
+                t.unpark();
+            }
+        }
+    }
+
+    impl Pool {
+        fn new(threads: usize) -> Self {
+            // The caller participates, so only `threads - 1` extra threads.
+            let workers = threads - 1;
+            let inner = Arc::new(Inner {
+                generation: Padded(AtomicU64::new(0)),
+                next_row: Padded(AtomicUsize::new(0)),
+                done: Padded(AtomicUsize::new(0)),
+                job: Padded(AtomicUsize::new(0)),
+                caller: Mutex::new(None),
+                panic: Mutex::new(None),
+                workers,
+            });
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let inner = Arc::clone(&inner);
+                handles.push(
+                    thread::Builder::new()
+                        .name("bienenelfe-row".into())
+                        .spawn(move || worker(inner))
+                        .expect("spawn row worker"),
+                );
+            }
+            Pool { inner, handles }
+        }
+
+        fn run(&self, job: &RowJob<'_>) {
+            let _gate = GATE.lock().unwrap();
+            let inner = &*self.inner;
+            inner.next_row.store(0, Ordering::Relaxed);
+            inner.done.store(0, Ordering::Relaxed);
+            inner
+                .job
+                .store(std::ptr::from_ref(job) as usize, Ordering::Release);
+            let generation = inner.generation.load(Ordering::Relaxed) + 1;
+            *inner.caller.lock().unwrap() = Some((generation, thread::current()));
+            inner.generation.fetch_add(1, Ordering::Release);
+            for h in &self.handles {
+                h.thread().unpark();
+            }
+            let result = CALLER_SCRATCH.with(|s| {
+                let mut w = s.borrow_mut();
+                panic::catch_unwind(AssertUnwindSafe(|| {
+                    job.run(&mut w, &inner.next_row)
+                }))
+            });
+            let mut spins = 0u32;
+            while inner.done.load(Ordering::Acquire) < inner.workers {
+                if spins < 1024 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    thread::park();
+                    spins = 0;
+                }
+            }
+            // Every worker has stopped touching `job`, so it may be dropped.
+            std::hint::black_box(job);
+            let worker_panic = inner.panic.lock().unwrap().take();
+            if let Some(p) = worker_panic {
+                panic::resume_unwind(p);
+            }
+            if let Err(p) = result {
+                panic::resume_unwind(p);
+            }
+        }
+    }
+
+    fn worker(inner: Arc<Inner>) {
+        let mut w: Vec<f32> = Vec::new();
+        let mut seen = 0u64;
+        loop {
+            let mut spins = 0u32;
+            loop {
+                let g = inner.generation.load(Ordering::Acquire);
+                if g != seen {
+                    seen = g;
+                    break;
+                }
+                if spins < 64 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    thread::park();
+                    spins = 0;
+                }
+            }
+            let job = unsafe { &*(inner.job.load(Ordering::Acquire) as *const RowJob<'_>) };
+            let guard = DoneGuard {
+                inner: &inner,
+                generation: seen,
+            };
+            let res = panic::catch_unwind(AssertUnwindSafe(|| job.run(&mut w, &inner.next_row)));
+            if let Err(p) = res
+                && let Ok(mut slot) = inner.panic.lock()
+            {
+                slot.get_or_insert(p);
+            }
+            drop(guard);
+        }
+    }
+
+    pub(super) fn run(job: &RowJob<'_>) {
+        POOL.get_or_init(|| Pool::new(thread_count())).run(job);
+    }
 }
 
 // ---------------------------------------------------------------------------
