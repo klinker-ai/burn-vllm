@@ -1534,6 +1534,34 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod neon {
 
+    /// The DotProd kernel for `ty`, resolved once so a caller looping over the
+    /// rows of one matrix does not repeat the type match and feature check per
+    /// row. `None` means there is no native kernel and the portable dispatch is
+    /// still needed.
+    pub fn resolved_dot(ty: GgmlType) -> Option<unsafe fn(&[u8], &QuantX) -> f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        Some(match ty {
+            GgmlType::Mxfp4 => dot_mxfp4_q8_dotprod,
+            GgmlType::Q5K => dot_q5k_q8_dotprod,
+            GgmlType::Q6K => dot_q6k_q8_dotprod,
+            GgmlType::Q4K => dot_q4k_q8_dotprod,
+            GgmlType::Q3K => dot_q3k_q8_dotprod,
+            GgmlType::Q8_0 => dot_q8_0_q8_dotprod,
+            GgmlType::Q5_1 => dot_q5_1_q8_dotprod,
+            GgmlType::Iq4Nl => dot_iq4nl_q8_dotprod,
+            GgmlType::Iq3S => dot_iq3s_q8_dotprod,
+            GgmlType::Iq2S => dot_iq2s_q8_dotprod,
+            GgmlType::Iq2Xxs => dot_iq2xxs_q8_dotprod,
+            GgmlType::Iq2Xs => dot_iq2xs_q8_dotprod,
+            GgmlType::Iq3Xxs => dot_iq3xxs_q8_dotprod,
+            GgmlType::Nvfp4 => dot_nvfp4_q8_dotprod,
+            _ => return None,
+        })
+    }
+
+
     /// Two-row MMLA dot: one activation load feeds two weight rows. SMMLA's
     /// lanes are [a0.b0, a0.b1, a1.b0, a1.b1]; with the activation duplicated
     /// into a0/a1 and b0/b1 the two weight rows, lanes 0/2 hold row 0's chunk
@@ -4663,4 +4691,20 @@ pub fn q8_0_tile_dot(w: &[u8], a: &QuantX) -> f32 {
         acc += (dot as f32) * (dw * da);
     }
     acc
+}
+
+// Re-added from the merged branch: items missing from this side.
+#[cfg(target_arch = "aarch64")]
+/// The single-row DotProd kernel for `ty`, resolved once. `None` means the
+/// caller must keep using [`dot_q8`]'s portable dispatch.
+pub(crate) fn row_dot_kernel(ty: GgmlType) -> Option<unsafe fn(&[u8], &QuantX) -> f32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::resolved_dot(ty)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = ty;
+        None
+    }
 }
