@@ -10,8 +10,9 @@ JIT-compiled at runtime (NVRTC on CUDA, WGSL/SPIR-V on wgpu), so the build is a 
 - Model: `qwen35moe` GGUF (Qwen3.5-35B-A3B): 30 Gated-DeltaNet layers + 10 gated
   full-attention layers, 256-expert top-8 MoE with a gated shared expert.
 - Weight formats read directly from the GGUF: F32, Q8_0, MXFP4, Q5_K, Q6_K.
-- Single sequence, chunked prefill, contiguous f32 KV cache (paged attention is not ported
-  yet).
+- Single sequence, chunked prefill, paged KV cache (16-token blocks, FP16-packed K/V)
+  with RadixAttention prefix reuse. Continuous batching is designed in
+  `docs/proposals/continuous-batching.md`.
 - Experts larger than VRAM: each layer keeps an LRU pool of expert slots on the device and
   refills misses from the mmap'd GGUF. With enough VRAM every expert is resident and decode
   never syncs with the host for routing.

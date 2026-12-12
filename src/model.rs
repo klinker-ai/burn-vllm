@@ -445,6 +445,8 @@ mod mtp;
 pub struct State {
     pub pos: usize,
     pub max_ctx: usize,
+    /// Per-sequence block table: logical KV block -> physical page in [`KvPool`].
+    /// `page_table_buf` holds the same mapping on the device for the attention kernels.
     pub page_table: Vec<u32>,
     page_table_buf: Buf,
     pub tokens: Vec<u32>,
@@ -894,6 +896,7 @@ impl Model {
         for _ in start..need {
             let p = self
                 .kv_pool
+                .pages
                 .alloc_page(&mut self.radix)
                 .context("paged KV pool exhausted")?;
             st.page_table.push(p);
@@ -906,7 +909,7 @@ impl Model {
     /// Unpin all KV pages held by `st` (pages saved in `self.radix` remain cached until evicted).
     pub fn release_state(&mut self, st: State) {
         for p in st.page_table {
-            self.kv_pool.unpin(p);
+            self.kv_pool.pages.unpin(p);
         }
     }
 
@@ -964,7 +967,7 @@ impl Model {
             &st.tokens[..aligned],
             &st.page_table[..nblocks],
             ckpt,
-            &mut self.kv_pool,
+            &mut self.kv_pool.pages,
         );
     }
 
@@ -980,7 +983,7 @@ impl Model {
         let require_gdn = self.has_gdn();
         let m = self
             .radix
-            .match_prefix(prompt, &mut self.kv_pool, require_gdn, true);
+            .match_prefix(prompt, &mut self.kv_pool.pages, require_gdn, true);
         let matched = m.matched_tokens;
         if matched > 0 {
             st.page_table.extend_from_slice(&m.pages);
@@ -1001,7 +1004,7 @@ impl Model {
                 &prompt[..KV_PAGE_SIZE],
                 &st.page_table[..1],
                 Some(ckpt),
-                &mut self.kv_pool,
+                &mut self.kv_pool.pages,
             );
         }
         let start_pos = st.pos;
@@ -1015,7 +1018,7 @@ impl Model {
                     &prompt[..cur_end],
                     &st.page_table[..nblocks],
                     Some(ckpt),
-                    &mut self.kv_pool,
+                    &mut self.kv_pool.pages,
                 );
             }
         }

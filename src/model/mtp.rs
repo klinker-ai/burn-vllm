@@ -117,7 +117,7 @@ impl Model {
         let require_gdn = self.has_gdn();
         let m = self
             .radix
-            .match_prefix(prompt, &mut self.kv_pool, require_gdn, true);
+            .match_prefix(prompt, &mut self.kv_pool.pages, require_gdn, true);
         let matched = m.matched_tokens;
         let mut carry: Option<Buf> = None;
         if matched > 0 {
@@ -171,7 +171,7 @@ impl Model {
                         &prompt[..cur_end],
                         &st.page_table[..nblocks],
                         Some(ckpt),
-                        &mut this.kv_pool,
+                        &mut this.kv_pool.pages,
                     );
                 }
             }

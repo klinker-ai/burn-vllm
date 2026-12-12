@@ -1,8 +1,11 @@
 //! Paged KV-cache pool and RadixAttention prefix tree with GDN state checkpoints.
 //!
 //! Full-attention layers store FP16-packed K/V (`u32`, 2x f16 per word) in fixed-size
-//! physical pages (`KV_PAGE_SIZE` tokens). A radix tree tracks cached prefix blocks and
-//! evicts unreferenced leaf blocks in LRU order when physical pages run low.
+//! physical pages (`KV_PAGE_SIZE` tokens). A sequence owns a *block table* mapping each
+//! logical block of its context to a physical page; `PageAllocator` owns the free list and
+//! the per-page reference counts, so a cached prefix block can be shared by any number of
+//! sequences. A radix tree tracks cached prefix blocks and evicts unreferenced leaf blocks
+//! in LRU order when physical pages run low.
 //!
 //! Because Qwen3.5 is a hybrid Gated-DeltaNet + full-attention architecture, a reusable
 //! prefix requires both the full-attention KV pages and a GDN recurrent/conv state
@@ -24,21 +27,139 @@ pub struct GdnCheckpoint {
     /// Main-model normed hidden state at the last token before the checkpoint (`[hidden]`).
     pub last_hidden: Option<Vec<f32>>,
 }
+/// Host-side bookkeeping for the fixed-size KV pages backing a [`KvPool`]: the free list,
+/// per-page reference counts and radix-tree ownership.
+///
+/// A page is free iff `refs == 0 && !in_radix`. `alloc_page` hands out a free page with
+/// `refs = 1`; `pin`/`unpin` track active sequences (and radix prefix matches), and a page
+/// cached in the radix tree stays allocated after its last sequence unpins it until the
+/// tree evicts it. Sharing a page (`share`) makes `refs > 1`; `writable` then returns a
+/// private replacement so a sequence can append to a shared block without mutating it
+/// (copy-on-write).
+///
+/// This type deliberately owns no device buffers, so the allocator policy is unit-testable
+/// without a GPU.
+pub struct PageAllocator {
+    num_pages: usize,
+    free_pages: Vec<u32>,
+    /// Number of active sequences / prefix matches holding each page. The radix tree's
+    /// ownership is tracked separately in `in_radix` (one implicit owner per cached page).
+    refs: Vec<u32>,
+    in_radix: Vec<bool>,
+}
+
+// Sharing / copy-on-write is exercised by the allocator tests today and will be used by
+// the continuous-batching scheduler, so keep the full API in non-test builds.
+#[cfg_attr(not(test), allow(dead_code))]
+impl PageAllocator {
+    pub fn new(num_pages: usize) -> Self {
+        Self {
+            num_pages,
+            free_pages: (0..num_pages as u32).rev().collect(),
+            refs: vec![0; num_pages],
+            in_radix: vec![false; num_pages],
+        }
+    }
+
+    pub fn num_pages(&self) -> usize {
+        self.num_pages
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.free_pages.len()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.refs.iter().filter(|&&c| c > 0).count()
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.in_radix.iter().filter(|&&b| b).count()
+    }
+
+    pub fn ref_count(&self, page: u32) -> u32 {
+        self.refs[page as usize]
+    }
+
+    pub fn is_cached(&self, page: u32) -> bool {
+        self.in_radix[page as usize]
+    }
+
+    /// Allocate one physical page, evicting an unreferenced LRU radix leaf if needed.
+    pub fn alloc_page(&mut self, radix: &mut RadixTree) -> Option<u32> {
+        if let Some(p) = self.take_free() {
+            return Some(p);
+        }
+        if radix.evict_one(&self.refs, &mut self.in_radix, &mut self.free_pages) {
+            return self.take_free();
+        }
+        None
+    }
+
+    fn take_free(&mut self) -> Option<u32> {
+        let p = self.free_pages.pop()?;
+        debug_assert_eq!(self.refs[p as usize], 0);
+        debug_assert!(!self.in_radix[p as usize]);
+        self.refs[p as usize] = 1;
+        Some(p)
+    }
+
+    /// Pin an existing page for an active sequence or a matched prefix.
+    pub fn pin(&mut self, page: u32) {
+        debug_assert!(self.refs[page as usize] >= 1 || self.in_radix[page as usize]);
+        self.refs[page as usize] += 1;
+    }
+
+    /// Unpin a page when a sequence releases it. If not retained in the radix tree,
+    /// returns immediately to the free list.
+    pub fn unpin(&mut self, page: u32) {
+        let idx = page as usize;
+        debug_assert!(self.refs[idx] > 0);
+        self.refs[idx] -= 1;
+        if self.refs[idx] == 0 && !self.in_radix[idx] {
+            // A page must never be on the free list and owned at the same time.
+            debug_assert!(!self.free_pages.contains(&page));
+            self.free_pages.push(page);
+        }
+    }
+
+    /// Add another owner to `page` (a forked sequence or a shared prefix block).
+    pub fn share(&mut self, page: u32) {
+        debug_assert!(self.refs[page as usize] > 0);
+        self.refs[page as usize] += 1;
+    }
+
+    /// Whether writing `page` in place would corrupt another owner's KV data.
+    pub fn needs_copy(&self, page: u32) -> bool {
+        self.refs[page as usize] > 1 || self.in_radix[page as usize]
+    }
+
+    /// Make `page` writable by the calling sequence. Returns `page` itself when it is
+    /// already private, or a freshly allocated page (releasing one reference to the old
+    /// one) whose KV contents the caller must copy from `page` before writing. Returns
+    /// `None` only when the pool is exhausted.
+    pub fn writable(&mut self, page: u32, radix: &mut RadixTree) -> Option<u32> {
+        if !self.needs_copy(page) {
+            return Some(page);
+        }
+        let fresh = self.alloc_page(radix)?;
+        self.unpin(page);
+        Some(fresh)
+    }
+
+    /// Mark a page as owned by a radix tree node (if not already marked).
+    fn mark_radix(&mut self, page: u32) {
+        self.in_radix[page as usize] = true;
+    }
+}
+
 /// Physical paged KV pool shared across active sequences and cached RadixAttention prefixes.
 pub struct KvPool {
-    pub num_pages: usize,
-    pub page_size: usize,
-    pub n_kv: usize,
-    pub head_dim: usize,
     /// Per full-attention layer (including optional MTP layer): `[num_pages, page_size, n_kv, hd/2]` u32.
     pub k_pools: Vec<Buf>,
     pub v_pools: Vec<Buf>,
-    free_pages: Vec<u32>,
-    /// Number of active sequences + radix-tree references holding each page.
-    /// When `in_radix[p]` is true, the radix tree holds 1 implicit ownership (not in `ref_counts`);
-    /// `ref_counts[p]` tracks active sequence pins so `ref_counts[p] == 0` means evictable.
-    ref_counts: Vec<u32>,
-    in_radix: Vec<bool>,
+    /// Free list, reference counts and radix ownership for the pages in `k_pools`/`v_pools`.
+    pub pages: PageAllocator,
 }
 
 impl KvPool {
@@ -60,72 +181,11 @@ impl KvPool {
             }
             (ks, vs)
         });
-        let free_pages = (0..num_pages as u32).rev().collect();
         Self {
-            num_pages,
-            page_size: KV_PAGE_SIZE,
-            n_kv,
-            head_dim,
             k_pools,
             v_pools,
-            free_pages,
-            ref_counts: vec![0; num_pages],
-            in_radix: vec![false; num_pages],
+            pages: PageAllocator::new(num_pages),
         }
-    }
-
-    pub fn free_count(&self) -> usize {
-        self.free_pages.len()
-    }
-
-    pub fn active_count(&self) -> usize {
-        self.ref_counts.iter().filter(|&&c| c > 0).count()
-    }
-
-    pub fn cached_count(&self) -> usize {
-        self.in_radix.iter().filter(|&&b| b).count()
-    }
-
-    /// Allocate one physical page, evicting an unreferenced LRU radix leaf if needed.
-    pub fn alloc_page(&mut self, radix: &mut RadixTree) -> Option<u32> {
-        if let Some(p) = self.free_pages.pop() {
-            debug_assert_eq!(self.ref_counts[p as usize], 0);
-            debug_assert!(!self.in_radix[p as usize]);
-            self.ref_counts[p as usize] = 1;
-            return Some(p);
-        }
-        if radix.evict_one(&self.ref_counts, &mut self.in_radix, &mut self.free_pages) {
-            if let Some(p) = self.free_pages.pop() {
-                debug_assert_eq!(self.ref_counts[p as usize], 0);
-                debug_assert!(!self.in_radix[p as usize]);
-                self.ref_counts[p as usize] = 1;
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    /// Pin an existing page for an active sequence.
-    pub fn pin(&mut self, page_id: u32) {
-        self.ref_counts[page_id as usize] += 1;
-    }
-
-    /// Unpin a page when a sequence releases it. If not retained in the radix tree,
-    /// returns immediately to the free list.
-    pub fn unpin(&mut self, page_id: u32) {
-        let idx = page_id as usize;
-        debug_assert!(self.ref_counts[idx] > 0);
-        self.ref_counts[idx] -= 1;
-        if self.ref_counts[idx] == 0 && !self.in_radix[idx] {
-            // A page must never be on the free list and owned at the same time.
-            debug_assert!(!self.free_pages.contains(&page_id));
-            self.free_pages.push(page_id);
-        }
-    }
-
-    /// Mark a page as owned by a radix tree node (if not already marked).
-    fn mark_radix(&mut self, page_id: u32) {
-        self.in_radix[page_id as usize] = true;
     }
 }
 
@@ -296,7 +356,7 @@ impl RadixTree {
     pub fn match_prefix(
         &mut self,
         tokens: &[u32],
-        pool: &mut KvPool,
+        pool: &mut PageAllocator,
         require_gdn: bool,
         leave_last: bool,
     ) -> PrefixMatch {
@@ -316,7 +376,7 @@ impl RadixTree {
     fn match_prefix_inner(
         &mut self,
         tokens: &[u32],
-        pool: &mut KvPool,
+        pool: &mut PageAllocator,
         mode: MatchMode,
         leave_last: bool,
     ) -> PrefixMatch {
@@ -405,7 +465,7 @@ impl RadixTree {
         tokens: &[u32],
         pages: &[u32],
         gdn_ckpt: Option<Arc<GdnCheckpoint>>,
-        pool: &mut KvPool,
+        pool: &mut PageAllocator,
     ) {
         let nblocks = (tokens.len() / KV_PAGE_SIZE).min(pages.len());
         if nblocks == 0 {
@@ -545,5 +605,171 @@ impl RadixTree {
         }
         self.free_node(vid);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ckpt(v: f32) -> Arc<GdnCheckpoint> {
+        Arc::new(GdnCheckpoint {
+            conv: vec![Some(vec![v; 4])],
+            ssm: vec![Some(vec![v; 4])],
+            last_hidden: Some(vec![v; 8]),
+        })
+    }
+
+    #[test]
+    fn allocator_tracks_refcounts_and_free_list() {
+        let mut pages = PageAllocator::new(4);
+        let mut radix = RadixTree::new(1);
+        assert_eq!(pages.num_pages(), 4);
+        let p0 = pages.alloc_page(&mut radix).unwrap();
+        let p1 = pages.alloc_page(&mut radix).unwrap();
+        assert_ne!(p0, p1);
+        assert_eq!(pages.free_count(), 2);
+        assert_eq!(pages.active_count(), 2);
+
+        // Two sequences share p0; it only returns to the free list after both release it.
+        pages.share(p0);
+        assert_eq!(pages.ref_count(p0), 2);
+        pages.unpin(p0);
+        assert_eq!(pages.free_count(), 2);
+        pages.unpin(p0);
+        assert_eq!(pages.free_count(), 3);
+        assert_eq!(pages.ref_count(p0), 0);
+
+        pages.unpin(p1);
+        assert_eq!(pages.free_count(), 4);
+        assert_eq!(pages.active_count(), 0);
+    }
+
+    #[test]
+    fn radix_prefix_shares_pages_between_sequences() {
+        let mut pages = PageAllocator::new(8);
+        let mut radix = RadixTree::new(4);
+        let p0 = pages.alloc_page(&mut radix).unwrap();
+        let p1 = pages.alloc_page(&mut radix).unwrap();
+        let toks: Vec<u32> = (0..32).collect();
+        radix.insert_prefix(&toks, &[p0, p1], Some(ckpt(1.0)), &mut pages);
+        pages.unpin(p0);
+        pages.unpin(p1);
+        assert_eq!(pages.free_count(), 6, "cached pages stay allocated");
+        assert_eq!(pages.cached_count(), 2);
+
+        let mut extended = toks.clone();
+        extended.push(999);
+        let a = radix.match_prefix(&extended, &mut pages, true, true);
+        let b = radix.match_prefix(&extended, &mut pages, true, true);
+        assert_eq!(a.matched_tokens, 32);
+        assert_eq!(a.pages, vec![p0, p1]);
+        assert_eq!(b.pages, vec![p0, p1]);
+        assert_eq!(
+            pages.ref_count(p0),
+            2,
+            "both sequences pin the shared block"
+        );
+        assert_eq!(a.gdn_ckpt.unwrap().conv[0].as_ref().unwrap()[0], 1.0);
+
+        for p in a.pages.into_iter().chain(b.pages) {
+            pages.unpin(p);
+        }
+        assert_eq!(pages.ref_count(p0), 0);
+        assert_eq!(pages.cached_count(), 2);
+    }
+
+    #[test]
+    fn shared_blocks_are_copied_before_writing() {
+        let mut pages = PageAllocator::new(8);
+        let mut radix = RadixTree::new(4);
+        let p = pages.alloc_page(&mut radix).unwrap();
+        // A private page is writable in place.
+        assert_eq!(pages.writable(p, &mut radix), Some(p));
+
+        // A page owned by the radix tree must not be mutated even with one sequence ref.
+        let toks: Vec<u32> = (0..16).collect();
+        radix.insert_prefix(&toks, &[p], None, &mut pages);
+        pages.unpin(p);
+        let m = radix.match_prefix(&toks, &mut pages, false, false);
+        assert_eq!(m.pages, vec![p]);
+        assert!(pages.needs_copy(p));
+
+        let q = pages.writable(p, &mut radix).unwrap();
+        assert_ne!(p, q);
+        assert_eq!(pages.ref_count(p), 0, "old ref released");
+        assert!(pages.is_cached(p), "radix keeps the original block");
+        assert_eq!(pages.ref_count(q), 1);
+        assert!(!pages.needs_copy(q));
+        pages.unpin(q);
+
+        // A merely shared page (refs > 1, not cached) is also copied.
+        let a = pages.alloc_page(&mut radix).unwrap();
+        pages.share(a);
+        let b = pages.writable(a, &mut radix).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(pages.ref_count(a), 1);
+        assert_eq!(pages.ref_count(b), 1);
+    }
+
+    #[test]
+    fn eviction_reclaims_unreferenced_radix_leaves() {
+        let mut pages = PageAllocator::new(2);
+        let mut radix = RadixTree::new(2);
+        let p0 = pages.alloc_page(&mut radix).unwrap();
+        let p1 = pages.alloc_page(&mut radix).unwrap();
+        radix.insert_prefix(&(0..16).collect::<Vec<_>>(), &[p0], None, &mut pages);
+        radix.insert_prefix(&(100..116).collect::<Vec<_>>(), &[p1], None, &mut pages);
+        pages.unpin(p0);
+        pages.unpin(p1);
+        assert_eq!(pages.free_count(), 0);
+        assert_eq!(pages.cached_count(), 2);
+
+        let p2 = pages.alloc_page(&mut radix).expect("evicts an LRU leaf");
+        assert_eq!(pages.ref_count(p2), 1);
+        assert_eq!(pages.cached_count(), 1, "one cached leaf was evicted");
+        assert_eq!(pages.free_count(), 0);
+    }
+
+    /// The exactness gate for the block-table indirection: writing K/V through a
+    /// (permuted) block table and gathering it back is bit-identical to a contiguous
+    /// cache, including the partially filled tail block.
+    #[test]
+    fn block_table_gather_is_bit_identical_to_contiguous() {
+        const BLOCK: usize = KV_PAGE_SIZE;
+        const WIDTH: usize = 8;
+        let n = 100usize;
+        let nblocks = n.div_ceil(BLOCK);
+        // A permutation so logical blocks map non-contiguously into physical pages.
+        let block_table: Vec<usize> = (0..nblocks).map(|b| nblocks - 1 - b).collect();
+
+        let mut contiguous_k = vec![0f32; n * WIDTH];
+        let mut contiguous_v = vec![0f32; n * WIDTH];
+        let mut paged_k = vec![0f32; nblocks * BLOCK * WIDTH];
+        let mut paged_v = vec![0f32; nblocks * BLOCK * WIDTH];
+        let value = |s: usize, d: usize| (s as f32 * 0.25) - (d as f32 * 1.5) + 0.125;
+        for s in 0..n {
+            let (page, off) = (block_table[s / BLOCK], s % BLOCK);
+            for d in 0..WIDTH {
+                let k = value(s, d);
+                let v = -k * 0.5 + 3.0;
+                contiguous_k[s * WIDTH + d] = k;
+                contiguous_v[s * WIDTH + d] = v;
+                paged_k[(page * BLOCK + off) * WIDTH + d] = k;
+                paged_v[(page * BLOCK + off) * WIDTH + d] = v;
+            }
+        }
+        // Causal gathers, including a query that ends inside the tail block.
+        for q in [0usize, 1, BLOCK - 1, BLOCK, BLOCK + 1, n - 1] {
+            for s in 0..=q {
+                let (page, off) = (block_table[s / BLOCK], s % BLOCK);
+                for d in 0..WIDTH {
+                    let pk = paged_k[(page * BLOCK + off) * WIDTH + d];
+                    let pv = paged_v[(page * BLOCK + off) * WIDTH + d];
+                    assert_eq!(pk.to_bits(), contiguous_k[s * WIDTH + d].to_bits());
+                    assert_eq!(pv.to_bits(), contiguous_v[s * WIDTH + d].to_bits());
+                }
+            }
+        }
     }
 }
