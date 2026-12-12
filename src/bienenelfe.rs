@@ -463,12 +463,11 @@ fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f64]) -> [f32; R] 
 }
 
 /// Whether the native dot kernel for `ty` reproduces the reference arithmetic.
-/// IQ2_S keeps the exact dequantized dot: even a kernel that follows
-/// `ggml_vec_dot_iq2_s_q8_K`'s integer accumulation order flips the greedy
-/// continuation, because the port's upstream activations already differ from
-/// llama.cpp by a few ulp and the continuation is 1-ulp sensitive.
-fn kernel_matches(ty: GgmlType) -> bool {
-    ty != GgmlType::Iq2S
+/// The IQ2_S NEON kernel matches `ggml_vec_dot_iq2_s_q8_K` bit for bit, so
+/// every type with a native kernel is enabled; `BIENENELFE_DOT=exact` still
+/// forces the exact dequantized f64 dot for debugging.
+fn kernel_matches(_ty: GgmlType) -> bool {
+    true
 }
 
 /// Prepare one spec's activations exactly as the single-token path did.
@@ -607,7 +606,9 @@ mod rowpool {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
 
-    use super::{Act, MatSpec, SpecMeta, dot_f64, dot_f64x4, iq2s_rows4_dot_f64, iq2s_rows_dot_f64};
+    use super::{
+        Act, MatSpec, SpecMeta, dot_f64, dot_f64x4, iq2s_rows_dot_f64, iq2s_rows4_dot_f64,
+    };
     use lm_loader::GgmlType;
 
     /// Never exceed this many threads, however many CPUs the host reports.
@@ -872,9 +873,7 @@ mod rowpool {
             }
             let result = CALLER_SCRATCH.with(|s| {
                 let mut w = s.borrow_mut();
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    job.run(&mut w, &inner.next_row)
-                }))
+                panic::catch_unwind(AssertUnwindSafe(|| job.run(&mut w, &inner.next_row)))
             });
             let mut spins = 0u32;
             while inner.done.load(Ordering::Acquire) < inner.workers {
@@ -1455,10 +1454,26 @@ impl<'a> Model<'a> {
         // Router for every token in one dispatch.
         let logits_all = self.mat(&format!("{b}ffn_gate_inp.weight"), x, n)?;
         // Trace-only buffers: a decode with tracing off allocates none of them.
-        let mut probs_all = if tracing { vec![0.0f32; ne * n] } else { Vec::new() };
-        let mut biased_all = if tracing { vec![0.0f32; ne * n] } else { Vec::new() };
-        let mut topk_all = if tracing { vec![0.0f32; k * n] } else { Vec::new() };
-        let mut weights_all = if tracing { vec![0.0f32; k * n] } else { Vec::new() };
+        let mut probs_all = if tracing {
+            vec![0.0f32; ne * n]
+        } else {
+            Vec::new()
+        };
+        let mut biased_all = if tracing {
+            vec![0.0f32; ne * n]
+        } else {
+            Vec::new()
+        };
+        let mut topk_all = if tracing {
+            vec![0.0f32; k * n]
+        } else {
+            Vec::new()
+        };
+        let mut weights_all = if tracing {
+            vec![0.0f32; k * n]
+        } else {
+            Vec::new()
+        };
 
         // Per-token gating, selection and (expert, weight) list.
         let mut selected: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
