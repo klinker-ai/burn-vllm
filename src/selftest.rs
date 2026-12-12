@@ -5,7 +5,7 @@ use crate::cpu_moe::{self, CpuExpertJob};
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, GgmlType};
-use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
+use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, PageAllocator, RadixTree};
 use anyhow::{Result, ensure};
 use lm_loader::Gguf;
 use std::sync::Arc;
@@ -475,7 +475,7 @@ pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
         attn_test(gpu, &mut rng)?;
         argmax_test(gpu, &mut rng)?;
         paged_attn_test(gpu, &mut rng)?;
-        radix_test(gpu)?;
+        radix_test()?;
     }
     println!("selftest passed");
     Ok(())
@@ -1110,8 +1110,8 @@ fn paged_attn_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
     Ok(())
 }
 
-fn radix_test(gpu: &Gpu) -> Result<()> {
-    let mut pool = KvPool::new(gpu, 1, 6, 2, 256);
+fn radix_test() -> Result<()> {
+    let mut pool = PageAllocator::new(6);
     let mut radix = RadixTree::new(4);
     let mk_ckpt = |v: f32| {
         Arc::new(GdnCheckpoint {
