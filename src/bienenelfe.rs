@@ -97,6 +97,24 @@ fn dot_f64(w: &[f32], x: &[f32]) -> f32 {
         .sum::<f64>() as f32
 }
 
+/// Four independent [`dot_f64`] chains against one activation, interleaved so
+/// the f64 add latency of one chain is hidden by the other three. Every chain
+/// keeps dot_f64's exact element order, so each result is bit-identical.
+#[inline]
+fn dot_f64x4(w: [&[f32]; 4], x: &[f32]) -> [f32; 4] {
+    let n = x.len();
+    let [w0, w1, w2, w3] = w.map(|w| &w[..n]);
+    let mut a = [0.0f64; 4];
+    for j in 0..n {
+        let xv = x[j] as f64;
+        a[0] += w0[j] as f64 * xv;
+        a[1] += w1[j] as f64 * xv;
+        a[2] += w2[j] as f64 * xv;
+        a[3] += w3[j] as f64 * xv;
+    }
+    a.map(|v| v as f32)
+}
+
 /// `ggml_vec_dot_f16` on aarch64 without FP16 vector arithmetic: four f32x4
 /// accumulators over f16 inputs, 16 elements per step, pairwise reduction, then
 /// the horizontal sum. `x`/`y` are f16 bit patterns.
@@ -251,7 +269,12 @@ enum Act {
         xqs: Vec<Vec<f32>>,
     },
     /// Exact dequantized dot against the reference's quantized activations.
-    Exact { xqs: Vec<Vec<f32>> },
+    Exact {
+        xqs: Vec<Vec<f32>>,
+        /// The same activations widened to f64 once per token, so the fused
+        /// IQ2_S kernel does not repeat the conversion for every row group.
+        xqs64: Vec<Vec<f64>>,
+    },
 }
 
 struct SpecMeta {
@@ -319,7 +342,7 @@ fn iq2s_expand(y: &mut [f32; 8], grid: u64, sg: u8, db: f32) {
 /// Each row is dequantized exactly as `dequant` would and accumulated in f64
 /// in the same element order; the rows are independent, so their chains are
 /// interleaved to hide the f64 add latency.
-fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f32]) -> [f32; R] {
+fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f64]) -> [f32; R] {
     use lm_loader::iq_grids::IQ2S_GRID;
     let mut sum = [0.0f64; R];
     let mut y = [[0.0f32; 8]; R];
@@ -343,7 +366,7 @@ fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f32]) -> [f32; R] 
                     iq2s_expand(&mut y[r], IQ2S_GRID[idx], sg, db[r][l / 2]);
                 }
                 for j in 0..8 {
-                    let xv = xb[32 * s + 8 * l + j] as f64;
+                    let xv = xb[32 * s + 8 * l + j];
                     for r in 0..R {
                         sum[r] += (y[r][j] as f64) * xv;
                     }
@@ -355,8 +378,10 @@ fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f32]) -> [f32; R] 
 }
 
 /// Whether the native dot kernel for `ty` reproduces the reference arithmetic.
-/// IQ2_S keeps the exact dequantized dot: its integer kernel rounds differently
-/// from the dequantized reference and flips the greedy continuation.
+/// IQ2_S keeps the exact dequantized dot: even a kernel that follows
+/// `ggml_vec_dot_iq2_s_q8_K`'s integer accumulation order flips the greedy
+/// continuation, because the port's upstream activations already differ from
+/// llama.cpp by a few ulp and the continuation is 1-ulp sensitive.
 fn kernel_matches(ty: GgmlType) -> bool {
     ty != GgmlType::Iq2S
 }
@@ -384,11 +409,14 @@ fn prepare_act(ty: GgmlType, x: &[f32], cols: usize, n: usize) -> Act {
         return Act::DotQ8 { qxs, xqs };
     }
     // Exact dequantized dot against the reference's quantized activations.
-    Act::Exact {
-        xqs: (0..n)
-            .map(|t| dequantize_quant_x(&quant_x_for(ty, &x[t * cols..(t + 1) * cols])))
-            .collect(),
-    }
+    let xqs: Vec<Vec<f32>> = (0..n)
+        .map(|t| dequantize_quant_x(&quant_x_for(ty, &x[t * cols..(t + 1) * cols])))
+        .collect();
+    let xqs64 = xqs
+        .iter()
+        .map(|v| v.iter().map(|&e| e as f64).collect())
+        .collect();
+    Act::Exact { xqs, xqs64 }
 }
 
 /// Run a batch of matrix-vector products in one pool dispatch.
@@ -441,7 +469,10 @@ fn dispatch_specs(specs: &[MatSpec<'_, '_>]) -> Result<Vec<Vec<f32>>> {
         let cost = (s.rows * s.cols * meta[si].n) as f64;
         let target = 128.0 * cost / total_cost.max(1.0);
         let u = (target.round() as usize).clamp(1, s.rows);
-        let chunk = s.rows.div_ceil(u).max(1);
+        // Row kernels work four rows at a time (F32 dots, exact IQ2_S), so keep
+        // chunks a multiple of four: a 3-row chunk would always fall back to
+        // the single-row path.
+        let chunk = s.rows.div_ceil(u).max(1).next_multiple_of(4).min(s.rows);
         let mut r = 0;
         while r < s.rows {
             let e = (r + chunk).min(s.rows);
@@ -491,7 +522,7 @@ mod rowpool {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
 
-    use super::{Act, MatSpec, SpecMeta, dot_f64, iq2s_rows_dot_f64};
+    use super::{Act, MatSpec, SpecMeta, dot_f64, dot_f64x4, iq2s_rows_dot_f64};
     use lm_loader::GgmlType;
 
     /// Never exceed this many threads, however many CPUs the host reports.
@@ -529,7 +560,23 @@ mod rowpool {
             match &m.act {
                 Act::F32 => {
                     let wt: &[f32] = bytemuck::cast_slice(s.raw);
-                    for row in start..end {
+                    // Four rows at a time: each row's f64 chain is independent,
+                    // so interleaving them hides the add latency without
+                    // changing any chain's order.
+                    let mut row = start;
+                    while row + 4 <= end {
+                        let w: [&[f32]; 4] = std::array::from_fn(|r| {
+                            &wt[(row + r) * s.cols..(row + r + 1) * s.cols]
+                        });
+                        for ti in 0..m.n {
+                            let vals = dot_f64x4(w, &s.x[ti * s.cols..(ti + 1) * s.cols]);
+                            for (i, &v) in vals.iter().enumerate() {
+                                unsafe { *base.add(ti * stride + row + i) = v };
+                            }
+                        }
+                        row += 4;
+                    }
+                    for row in row..end {
                         let wr = &wt[row * s.cols..(row + 1) * s.cols];
                         for ti in 0..m.n {
                             let v = dot_f64(wr, &s.x[ti * s.cols..(ti + 1) * s.cols]);
@@ -569,9 +616,9 @@ mod rowpool {
                         }
                     }
                 }
-                Act::Exact { xqs } => {
+                Act::Exact { xqs, xqs64 } => {
                     if s.ty == GgmlType::Iq2S {
-                        for (ti, xq) in xqs.iter().enumerate() {
+                        for (ti, xq) in xqs64.iter().enumerate() {
                             let mut row = start;
                             while row + 4 <= end {
                                 let rows = [
