@@ -1537,7 +1537,12 @@ pub(crate) mod neon {
     /// IQ3_XXS for four tokens: the grid expansion is done once per row and
     /// group, and each token keeps its own sum in the single-token order.
     #[target_feature(enable = "dotprod")]
-    pub unsafe fn dot_iq3xxs_q8_multi4(src: &[u8], qxs: &[&QuantX; 4], out: *mut f32, stride: usize) {
+    pub unsafe fn dot_iq3xxs_q8_multi4(
+        src: &[u8],
+        qxs: &[&QuantX; 4],
+        out: *mut f32,
+        stride: usize,
+    ) {
         use lm_loader::iq_grids::IQ3XXS_GRID;
         unsafe {
             let nsb = qxs[0].d.len() / 8;
@@ -1624,8 +1629,8 @@ pub(crate) mod neon {
                         let sg = SIGN_LUT[*signs.add(l) as usize];
                         mul_store8(w.as_mut_ptr().add(8 * l), g1, g2, sg);
                     }
-                    let scale = d
-                        * (1.0 + 2.0 * ((*b.add(106 + s / 2) >> (4 * (s % 2))) & 0xF) as f32);
+                    let scale =
+                        d * (1.0 + 2.0 * ((*b.add(106 + s / 2) >> (4 * (s % 2))) & 0xF) as f32);
                     for ti in 0..4usize {
                         let sc = scale * *dp[ti].add(sb * 8 + s);
                         sum[ti] += sc * dot_grid32(&w, qp[ti], zero);
@@ -1641,7 +1646,12 @@ pub(crate) mod neon {
 
     /// IQ4_NL for four tokens, sharing each row's table lookups.
     #[target_feature(enable = "dotprod")]
-    pub unsafe fn dot_iq4nl_q8_multi4(src: &[u8], qxs: &[&QuantX; 4], out: *mut f32, stride: usize) {
+    pub unsafe fn dot_iq4nl_q8_multi4(
+        src: &[u8],
+        qxs: &[&QuantX; 4],
+        out: *mut f32,
+        stride: usize,
+    ) {
         unsafe {
             let nb = qxs[0].qs.len() / 32;
             let lo4 = vdupq_n_u8(0x0F);
@@ -1680,7 +1690,6 @@ pub(crate) mod neon {
         }
     }
 
-
     /// The DotProd kernel for `ty`, resolved once so a caller looping over the
     /// rows of one matrix does not repeat the type match and feature check per
     /// row. `None` means there is no native kernel and the portable dispatch is
@@ -1707,7 +1716,6 @@ pub(crate) mod neon {
             _ => return None,
         })
     }
-
 
     /// Two-row MMLA dot: one activation load feeds two weight rows. SMMLA's
     /// lanes are [a0.b0, a0.b1, a1.b0, a1.b1]; with the activation duplicated
@@ -3398,7 +3406,8 @@ pub(crate) mod neon {
                     for l2 in 0..2usize {
                         let l = 2 * l2;
                         // l = 0,1 share the low-nibble scale; l = 2,3 the high nibble.
-                        let sv = vdupq_n_s32(1 + 2 * if l2 == 0 { sc & 0xF } else { sc >> 4 } as i32);
+                        let sv =
+                            vdupq_n_s32(1 + 2 * if l2 == 0 { sc & 0xF } else { sc >> 4 } as i32);
                         let w0 = {
                             let idx = *b.add(2 + 4 * s + l) as usize
                                 | (((*b.add(66 + s) as usize) << (8 - 2 * l)) & 0x300);
@@ -3419,11 +3428,8 @@ pub(crate) mod neon {
                                 vld1_s8(SIGN_I8[sg as usize].as_ptr()),
                             )
                         };
-                        let p = vdotq_s32(
-                            zero,
-                            vcombine_s8(w0, w1),
-                            vld1q_s8(qp.add(32 * s + 8 * l)),
-                        );
+                        let p =
+                            vdotq_s32(zero, vcombine_s8(w0, w1), vld1q_s8(qp.add(32 * s + 8 * l)));
                         acc = vaddq_s32(acc, vmulq_s32(p, sv));
                     }
                 }
@@ -3868,41 +3874,52 @@ pub(crate) mod neon {
             debug_assert!(src.len() >= nsb * 144);
             let lo4 = vdupq_n_u8(0x0F);
             let zero = vdupq_n_s32(0);
-            let mut sum = 0.0f32;
-            let mut min_acc = 0.0f32;
-            let mut qp = qx.qs.as_ptr();
-            let dp = qx.d.as_ptr();
-            let bp = qx.bsum.as_ptr();
+            let mut sumf = 0.0f32;
             for sb in 0..nsb {
                 let b = src.as_ptr().add(sb * 144);
-                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
-                let dmin = f16::from_le_bytes([*b.add(2), *b.add(3)]).to_f32();
+                let yd = *qx.d.as_ptr().add(sb * 8);
+                let d = yd * f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                let dmin = yd * f16::from_le_bytes([*b.add(2), *b.add(3)]).to_f32();
                 let scales = std::slice::from_raw_parts(b.add(4), 12);
-                let qs = b.add(16);
-                for pair in 0..4usize {
-                    let ql = qs.add(pair * 32);
-                    for odd in 0..2usize {
-                        let s = pair * 2 + odd;
-                        let bi = sb * 8 + s;
-                        let (sc, m) = scale_min_k4(s, scales);
-                        let v0 = vld1q_u8(ql);
-                        let v1 = vld1q_u8(ql.add(16));
-                        let (n0, n1) = if odd == 0 {
-                            (vandq_u8(v0, lo4), vandq_u8(v1, lo4))
-                        } else {
-                            (vshrq_n_u8(v0, 4), vshrq_n_u8(v1, 4))
-                        };
-                        let x0 = vld1q_s8(qp);
-                        let x1 = vld1q_s8(qp.add(16));
-                        let dot0 = vaddvq_s32(vdotq_s32(zero, vreinterpretq_s8_u8(n0), x0));
-                        let dot1 = vaddvq_s32(vdotq_s32(zero, vreinterpretq_s8_u8(n1), x1));
-                        sum += ((dot0 + dot1) as f32) * (d * (sc as f32) * *dp.add(bi));
-                        min_acc += dmin * (m as f32) * *bp.add(bi);
-                        qp = qp.add(32);
-                    }
+                let qp = qx.qs.as_ptr().add(sb * 256);
+                // ggml's Q4_K/Q8_K kernel folds the min correction with the
+                // pairwise Q8 block sums and keeps the two 4-bit dot sums in
+                // int32 until the end of the super-block.
+                let mut prod = 0i32;
+                for s in 0..8usize {
+                    let bsum: i32 = qx.qs[sb * 256 + s * 32..sb * 256 + (s + 1) * 32]
+                        .iter()
+                        .map(|&v| v as i32)
+                        .sum();
+                    let (_, m) = scale_min_k4(s, scales);
+                    prod += bsum * m as i32;
                 }
+                sumf -= dmin * (prod as f32);
+                let mut sumi1 = 0i32;
+                let mut sumi2 = 0i32;
+                for j in 0..4usize {
+                    let q4bits0 = vld1q_u8(b.add(16 + 32 * j));
+                    let q4bits1 = vld1q_u8(b.add(32 + 32 * j));
+                    let q8_0 = vld1q_s8(qp.add(64 * j));
+                    let q8_1 = vld1q_s8(qp.add(64 * j + 16));
+                    let p1 = vdotq_s32(
+                        vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q4bits0, lo4)), q8_0),
+                        vreinterpretq_s8_u8(vandq_u8(q4bits1, lo4)),
+                        q8_1,
+                    );
+                    sumi1 += vaddvq_s32(p1) * scale_min_k4(2 * j, scales).0 as i32;
+                    let q8_2 = vld1q_s8(qp.add(64 * j + 32));
+                    let q8_3 = vld1q_s8(qp.add(64 * j + 48));
+                    let p2 = vdotq_s32(
+                        vdotq_s32(zero, vreinterpretq_s8_u8(vshrq_n_u8(q4bits0, 4)), q8_2),
+                        vreinterpretq_s8_u8(vshrq_n_u8(q4bits1, 4)),
+                        q8_3,
+                    );
+                    sumi2 += vaddvq_s32(p2) * scale_min_k4(2 * j + 1, scales).0 as i32;
+                }
+                sumf += d * ((sumi1 + sumi2) as f32);
             }
-            sum - min_acc
+            sumf
         }
     }
 
@@ -4237,8 +4254,9 @@ pub(crate) mod neon {
                         let g2 = IQ3S_GRID[i2];
                         let sg = SIGN_LUT[b[74 + 4 * s + l] as usize].to_le_bytes();
                         for j in 0..4 {
-                            w[8 * l + j] = (g1[j] as i8).wrapping_mul(sg[j] as i8);
-                            w[8 * l + 4 + j] = (g2[j] as i8).wrapping_mul(sg[j + 4] as i8);
+                            w[8 * l + j] = (g1.to_le_bytes()[j] as i8).wrapping_mul(sg[j] as i8);
+                            w[8 * l + 4 + j] =
+                                (g2.to_le_bytes()[j] as i8).wrapping_mul(sg[j + 4] as i8);
                         }
                     }
                     let dot: i32 = w
@@ -4472,34 +4490,48 @@ pub(crate) mod neon {
             assert_close(GgmlType::Q3K, dot_q3k_q8(&src, &qx), q3k_ordered(&src, &qx));
         }
 
-        /// Order-matched scalar reference for the Q4_K kernel above.
+        /// Order-matched scalar reference for the Q4_K kernel above: ggml's
+        /// NEON kernel keeps both 4-bit dot sums in int32 per super-block and
+        /// folds the min correction before the scaled dot.
         fn q4k_ordered(src: &[u8], qx: &QuantX) -> f32 {
             let nsb = qx.d.len() / 8;
-            let mut sum = 0.0f32;
-            let mut min_acc = 0.0f32;
+            let mut sumf = 0.0f32;
             for sb in 0..nsb {
                 let b = &src[sb * 144..(sb + 1) * 144];
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+                let yd = qx.d[sb * 8];
+                let d = yd * f16::from_le_bytes([b[0], b[1]]).to_f32();
+                let dmin = yd * f16::from_le_bytes([b[2], b[3]]).to_f32();
                 let scales = &b[4..16];
-                let qs = &b[16..];
-                for pair in 0..4 {
-                    for odd in 0..2 {
-                        let s = pair * 2 + odd;
-                        let bi = sb * 8 + s;
-                        let (sc, m) = scale_min_k4(s, scales);
-                        let mut dot = 0i32;
-                        for i in 0..32 {
-                            let byte = qs[pair * 32 + i];
-                            let nib = if odd == 0 { byte & 0x0F } else { byte >> 4 };
-                            dot += (nib as i32) * (qx.qs[bi * 32 + i] as i32);
-                        }
-                        sum += (dot as f32) * (d * (sc as f32) * qx.d[bi]);
-                        min_acc += dmin * (m as f32) * qx.bsum[bi];
-                    }
+                let mut prod = 0i32;
+                for s in 0..8 {
+                    let bsum: i32 = qx.qs[sb * 256 + s * 32..sb * 256 + (s + 1) * 32]
+                        .iter()
+                        .map(|&v| v as i32)
+                        .sum();
+                    prod += bsum * scale_min_k4(s, scales).1 as i32;
                 }
+                sumf -= dmin * (prod as f32);
+                let mut sumi1 = 0i32;
+                let mut sumi2 = 0i32;
+                for j in 0..4 {
+                    let mut p1 = 0i32;
+                    let mut p2 = 0i32;
+                    for i in 0..16 {
+                        let q8 = qx.qs[sb * 256 + 64 * j + i] as i32;
+                        p1 += (b[16 + 32 * j + i] & 0x0F) as i32 * q8;
+                        p1 += (b[32 + 32 * j + i] & 0x0F) as i32
+                            * (qx.qs[sb * 256 + 64 * j + 16 + i] as i32);
+                        p2 += (b[16 + 32 * j + i] >> 4) as i32
+                            * (qx.qs[sb * 256 + 64 * j + 32 + i] as i32);
+                        p2 += (b[32 + 32 * j + i] >> 4) as i32
+                            * (qx.qs[sb * 256 + 64 * j + 48 + i] as i32);
+                    }
+                    sumi1 += p1 * scale_min_k4(2 * j, scales).0 as i32;
+                    sumi2 += p2 * scale_min_k4(2 * j + 1, scales).0 as i32;
+                }
+                sumf += d * ((sumi1 + sumi2) as f32);
             }
-            sum - min_acc
+            sumf
         }
 
         fn sample_q4k() -> (Vec<u8>, Vec<f32>, QuantX) {
@@ -4528,7 +4560,16 @@ pub(crate) mod neon {
                     *v = ((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
                 }
             }
-            let qx = QuantX::from_f32(&x);
+            let mut qx = QuantX::from_f32(&x);
+            // Q4_K is dotted against Q8_K, whose scale is per 256-value
+            // super-block; QuantX::from_f32 stores a per-32 scale, so unify
+            // each super-block the way Q8_K does.
+            for sb in 0..blocks {
+                let d0 = qx.d[sb * 8];
+                for s in 1..8 {
+                    qx.d[sb * 8 + s] = d0;
+                }
+            }
             (src, x, qx)
         }
 
@@ -4550,9 +4591,17 @@ pub(crate) mod neon {
                 eprintln!("skipping: host has no DotProd support");
                 return;
             }
-            let (src, x, qx) = sample_q4k();
+            let (src, _x, qx) = sample_q4k();
             let neon = unsafe { dot_q4k_q8_dotprod(&src, &qx) };
-            let portable = dot_scalar(GgmlType::Q4K, &src, &x);
+            // Compare against the portable dot on the same (Q8_K) activation,
+            // so only the reduction order differs.
+            let xq: Vec<f32> = qx
+                .qs
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| v as f32 * qx.d[i / 32])
+                .collect();
+            let portable = dot_scalar(GgmlType::Q4K, &src, &xq);
             assert!((neon - portable).abs() <= 1e-2 * portable.abs().max(1.0));
         }
 
