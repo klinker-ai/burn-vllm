@@ -3353,48 +3353,83 @@ pub(crate) mod neon {
         unsafe { vaddv_s32(vdot_s32(zero, vld1_s8(w.as_ptr()), vld1_s8(qp))) as f32 }
     }
 
+    /// Per-lane ±1 for each 8-bit sign byte, so a grid vector is signed with one
+    /// `vmul_s8` instead of eight scalar branches.
+    const fn sign_i8() -> [[i8; 8]; 256] {
+        let mut t = [[1i8; 8]; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut j = 0usize;
+            while j < 8 {
+                if i & (1 << j) != 0 {
+                    t[i][j] = -1;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        t
+    }
+    static SIGN_I8: [[i8; 8]; 256] = sign_i8();
+
+    /// IQ2_S superblocks against Q8_K activations, with the exact arithmetic
+    /// `ggml_vec_dot_iq2_s_q8_K` uses: the signed grid/activation products stay in
+    /// int32, each 8-element group is weighted by its `1 + 2*nibble` scale in
+    /// integer, and one `d * (sumi1 + sumi2)` multiply per superblock. Reproducing
+    /// that order (rather than a per-group f32 scale) is what makes the result
+    /// bit-identical to llama.cpp.
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq2s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ2S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 82);
-            let zero = vdup_n_s32(0);
-            let mut sum = 0.0f32;
-            let mut qp = qx.qs.as_ptr();
+            let zero = vdupq_n_s32(0);
+            let mut sumf = 0.0f32;
+            let qp0 = qx.qs.as_ptr();
             let dp = qx.d.as_ptr();
             for sb in 0..nsb {
                 let b = src.as_ptr().add(sb * 82);
-                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32();
+                let d = f16::from_le_bytes([*b, *b.add(1)]).to_f32() * *dp.add(sb * 8);
+                let qp = qp0.add(sb * 256);
+                let mut acc = zero;
                 for s in 0..8usize {
-                    for l in 0..4usize {
-                        let idx = *b.add(2 + 4 * s + l) as usize
-                            | (((*b.add(66 + s) as usize) << (8 - 2 * l)) & 0x300);
-                        let grid = IQ2S_GRID[idx].to_le_bytes();
-                        let sg = *b.add(34 + 4 * s + l);
-                        let mut w = [0i8; 8];
-                        for j in 0..8 {
-                            w[j] = (grid[j] as i8).wrapping_mul(if sg & (1 << j) != 0 {
-                                -1
-                            } else {
-                                1
-                            });
-                        }
-                        let base = d
-                            * (0.5
-                                + if l % 2 == 0 {
-                                    (*b.add(74 + s) & 0xF) as f32
-                                } else {
-                                    (*b.add(74 + s) >> 4) as f32
-                                })
-                            * 0.25
-                            * *dp.add(sb * 8 + s);
-                        sum += base * dot_grid8(&w, qp.add(8 * l), zero);
+                    let sc = *b.add(74 + s);
+                    for l2 in 0..2usize {
+                        let l = 2 * l2;
+                        // l = 0,1 share the low-nibble scale; l = 2,3 the high nibble.
+                        let sv = vdupq_n_s32(1 + 2 * if l2 == 0 { sc & 0xF } else { sc >> 4 } as i32);
+                        let w0 = {
+                            let idx = *b.add(2 + 4 * s + l) as usize
+                                | (((*b.add(66 + s) as usize) << (8 - 2 * l)) & 0x300);
+                            let grid = IQ2S_GRID[idx].to_le_bytes();
+                            let sg = *b.add(34 + 4 * s + l);
+                            vmul_s8(
+                                vreinterpret_s8_u8(vld1_u8(grid.as_ptr())),
+                                vld1_s8(SIGN_I8[sg as usize].as_ptr()),
+                            )
+                        };
+                        let w1 = {
+                            let idx = *b.add(2 + 4 * s + l + 1) as usize
+                                | (((*b.add(66 + s) as usize) << (6 - 2 * l)) & 0x300);
+                            let grid = IQ2S_GRID[idx].to_le_bytes();
+                            let sg = *b.add(34 + 4 * s + l + 1);
+                            vmul_s8(
+                                vreinterpret_s8_u8(vld1_u8(grid.as_ptr())),
+                                vld1_s8(SIGN_I8[sg as usize].as_ptr()),
+                            )
+                        };
+                        let p = vdotq_s32(
+                            zero,
+                            vcombine_s8(w0, w1),
+                            vld1q_s8(qp.add(32 * s + 8 * l)),
+                        );
+                        acc = vaddq_s32(acc, vmulq_s32(p, sv));
                     }
-                    qp = qp.add(32);
                 }
+                sumf += d * vaddvq_s32(acc) as f32;
             }
-            sum
+            0.125f32 * sumf
         }
     }
 
@@ -4072,10 +4107,13 @@ pub(crate) mod neon {
                 return;
             }
             let (src, _, qx) = sample_dot(GgmlType::Iq2S, 2);
-            let mut expected = 0.0f32;
+            // ggml_vec_dot_iq2_s_q8_K: integer group dots weighted by (1 + 2*nibble),
+            // one f32 multiply per superblock, then the 0.125 factor.
+            let mut sumf = 0.0f32;
             for sb in 0..qx.d.len() / 8 {
                 let b = &src[sb * 82..];
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+                let d = f16::from_le_bytes([b[0], b[1]]).to_f32() * qx.d[sb * 8];
+                let mut sumi = 0i32;
                 for s in 0..8usize {
                     for l in 0..4usize {
                         let idx = b[2 + 4 * s + l] as usize
@@ -4092,15 +4130,17 @@ pub(crate) mod neon {
                                 w as i32 * qx.qs[sb * 256 + s * 32 + 8 * l + j] as i32
                             })
                             .sum();
-                        let sc = if l % 2 == 0 {
+                        let sc = if l < 2 {
                             b[74 + s] & 0xF
                         } else {
                             b[74 + s] >> 4
                         };
-                        expected += d * (0.5 + sc as f32) * 0.25 * qx.d[sb * 8 + s] * dot as f32;
+                        sumi += dot * (1 + 2 * sc as i32);
                     }
                 }
+                sumf += d * sumi as f32;
             }
+            let expected = 0.125 * sumf;
             assert_close(GgmlType::Iq2S, dot_iq2s_q8(&src, &qx), expected);
         }
 
