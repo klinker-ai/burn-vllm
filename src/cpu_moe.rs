@@ -3346,6 +3346,16 @@ pub(crate) mod neon {
         }
     }
 
+    /// Expand one 8-value group: `dst[j] = g1[j] * sg[j]` for `j < 4` and
+    /// `dst[4 + j] = g2[j] * sg[4 + j]`, as wrapping i8 products.
+    #[inline]
+    unsafe fn mul_store8(dst: *mut i8, g1: u32, g2: u32, sg: u64) {
+        unsafe {
+            let g = vcreate_s8(u64::from(g1) | (u64::from(g2) << 32));
+            vst1_s8(dst, vmul_s8(g, vcreate_s8(sg)));
+        }
+    }
+
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq3s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ3S_GRID;
@@ -3367,13 +3377,10 @@ pub(crate) mod neon {
                     for l in 0..4usize {
                         let i1 = *qs.add(2 * l) as usize | ((qh << (8 - 2 * l)) & 256) as usize;
                         let i2 = *qs.add(2 * l + 1) as usize | ((qh << (7 - 2 * l)) & 256) as usize;
-                        let g1 = IQ3S_GRID[i1].to_le_bytes();
-                        let g2 = IQ3S_GRID[i2].to_le_bytes();
-                        let sg = SIGN_LUT[*signs.add(l) as usize].to_le_bytes();
-                        for j in 0..4 {
-                            w[8 * l + j] = (g1[j] as i8).wrapping_mul(sg[j] as i8);
-                            w[8 * l + 4 + j] = (g2[j] as i8).wrapping_mul(sg[j + 4] as i8);
-                        }
+                        let g1 = IQ3S_GRID[i1];
+                        let g2 = IQ3S_GRID[i2];
+                        let sg = SIGN_LUT[*signs.add(l) as usize];
+                        mul_store8(w.as_mut_ptr().add(8 * l), g1, g2, sg);
                     }
                     let sc = 1.0 + 2.0 * ((*b.add(106 + s / 2) >> (4 * (s % 2))) & 0xF) as f32;
                     sum += d * sc * *dp.add(sb * 8 + s) * dot_grid32(&w, qp, zero);
@@ -3407,15 +3414,11 @@ pub(crate) mod neon {
                     ]);
                     let mut w = [0i8; 32];
                     for l in 0..4usize {
-                        let g1 = IQ3XXS_GRID[*qs.add(2 * l) as usize].to_le_bytes();
-                        let g2 = IQ3XXS_GRID[*qs.add(2 * l + 1) as usize].to_le_bytes();
+                        let g1 = IQ3XXS_GRID[*qs.add(2 * l) as usize];
+                        let g2 = IQ3XXS_GRID[*qs.add(2 * l + 1) as usize];
                         let sg = SIGN_LUT
-                            [crate::quant::ksign(((aux >> (7 * l)) & 127) as usize) as usize]
-                            .to_le_bytes();
-                        for j in 0..4 {
-                            w[8 * l + j] = (g1[j] as i8).wrapping_mul(sg[j] as i8);
-                            w[8 * l + 4 + j] = (g2[j] as i8).wrapping_mul(sg[j + 4] as i8);
-                        }
+                            [crate::quant::ksign(((aux >> (7 * l)) & 127) as usize) as usize];
+                        mul_store8(w.as_mut_ptr().add(8 * l), g1, g2, sg);
                     }
                     let scale = d * (0.5 + (aux >> 28) as f32) * 0.5 * *dp.add(sb * 8 + s);
                     sum += scale * dot_grid32(&w, qp, zero);
@@ -4043,8 +4046,8 @@ pub(crate) mod neon {
                             b[2 + 8 * s + 2 * l] as usize | ((qh << (8 - 2 * l)) & 256) as usize;
                         let i2 = b[2 + 8 * s + 2 * l + 1] as usize
                             | ((qh << (7 - 2 * l)) & 256) as usize;
-                        let g1 = IQ3S_GRID[i1].to_le_bytes();
-                        let g2 = IQ3S_GRID[i2].to_le_bytes();
+                        let g1 = IQ3S_GRID[i1];
+                        let g2 = IQ3S_GRID[i2];
                         let sg = SIGN_LUT[b[74 + 4 * s + l] as usize].to_le_bytes();
                         for j in 0..4 {
                             w[8 * l + j] = (g1[j] as i8).wrapping_mul(sg[j] as i8);
