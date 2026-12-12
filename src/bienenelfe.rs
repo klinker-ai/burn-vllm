@@ -81,8 +81,10 @@ fn rope(x: &mut [f32], pos: usize, n_dims: usize, freq_base: f32) {
         let (sin, cos) = theta.sin_cos();
         let x0 = x[j];
         let x1 = x[j + half];
-        x[j] = x0 * cos - x1 * sin;
-        x[j + half] = x0 * sin + x1 * cos;
+        // ggml's rotate_pairs contracts to one fused multiply-add per output:
+        // dst0 = fma(-x1, sin, x0*cos), dst1 = fma(x0, sin, x1*cos).
+        x[j] = (-x1).mul_add(sin, x0 * cos);
+        x[j + half] = x0.mul_add(sin, x1 * cos);
         theta *= theta_scale;
     }
 }
