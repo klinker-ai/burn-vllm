@@ -91,10 +91,11 @@ fn rope(x: &mut [f32], pos: usize, n_dims: usize, freq_base: f32) {
 /// removes most of the difference a sequential f32 sum would introduce.
 #[inline]
 fn dot_f64(w: &[f32], x: &[f32]) -> f32 {
+    // The f32 x f32 product is exact in f64 (24+24 <= 53 significand bits),
+    // so the fused multiply-add rounds exactly like mul-then-add.
     w.iter()
         .zip(x)
-        .map(|(a, b)| (*a as f64) * (*b as f64))
-        .sum::<f64>() as f32
+        .fold(0.0f64, |acc, (a, b)| (*a as f64).mul_add(*b as f64, acc)) as f32
 }
 
 /// Four independent [`dot_f64`] chains against one activation, interleaved so
@@ -107,10 +108,10 @@ fn dot_f64x4(w: [&[f32]; 4], x: &[f32]) -> [f32; 4] {
     let mut a = [0.0f64; 4];
     for j in 0..n {
         let xv = x[j] as f64;
-        a[0] += w0[j] as f64 * xv;
-        a[1] += w1[j] as f64 * xv;
-        a[2] += w2[j] as f64 * xv;
-        a[3] += w3[j] as f64 * xv;
+        a[0] = (w0[j] as f64).mul_add(xv, a[0]);
+        a[1] = (w1[j] as f64).mul_add(xv, a[1]);
+        a[2] = (w2[j] as f64).mul_add(xv, a[2]);
+        a[3] = (w3[j] as f64).mul_add(xv, a[3]);
     }
     a.map(|v| v as f32)
 }
@@ -337,6 +338,87 @@ fn iq2s_expand(y: &mut [f32; 8], grid: u64, sg: u8, db: f32) {
     }
 }
 
+/// One row pair's f64x2 chain: lane 0 accumulates row `y0`, lane 1 row `y1`,
+/// each in the scalar chain's exact element order. Interleaving the two rows
+/// into the lanes halves the f64 instruction count.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn iq2s_pair_fma(
+    acc: &mut std::arch::aarch64::float64x2_t,
+    y0: &[f32; 8],
+    y1: &[f32; 8],
+    xb: &[f64],
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let y0l = vld1q_f32(y0.as_ptr());
+        let y0h = vld1q_f32(y0.as_ptr().add(4));
+        let y1l = vld1q_f32(y1.as_ptr());
+        let y1h = vld1q_f32(y1.as_ptr().add(4));
+        let z0 = vzip1q_f32(y0l, y1l);
+        let z1 = vzip2q_f32(y0l, y1l);
+        let z2 = vzip1q_f32(y0h, y1h);
+        let z3 = vzip2q_f32(y0h, y1h);
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_low_f32(z0)), vdupq_n_f64(xb[0]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_high_f32(z0)), vdupq_n_f64(xb[1]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_low_f32(z1)), vdupq_n_f64(xb[2]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_high_f32(z1)), vdupq_n_f64(xb[3]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_low_f32(z2)), vdupq_n_f64(xb[4]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_high_f32(z2)), vdupq_n_f64(xb[5]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_low_f32(z3)), vdupq_n_f64(xb[6]));
+        *acc = vfmaq_f64(*acc, vcvt_f64_f32(vget_high_f32(z3)), vdupq_n_f64(xb[7]));
+    }
+}
+
+/// Four-row version of [`iq2s_rows_dot_f64`] using the paired f64x2 chains.
+#[cfg(target_arch = "aarch64")]
+fn iq2s_rows4_dot_f64(rows: &[&[u8]; 4], xq: &[f64]) -> [f32; 4] {
+    use lm_loader::iq_grids::IQ2S_GRID;
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64; the lanes are constants.
+    unsafe {
+        let mut acc01 = vdupq_n_f64(0.0);
+        let mut acc23 = vdupq_n_f64(0.0);
+        let mut y = [[0.0f32; 8]; 4];
+        let nb = rows[0].len() / 82;
+        for blk in 0..nb {
+            let xb = &xq[blk * 256..(blk + 1) * 256];
+            for s in 0..8 {
+                let mut db = [[0.0f32; 2]; 4];
+                for (r, row) in rows.iter().enumerate() {
+                    let b = &row[blk * 82..(blk + 1) * 82];
+                    let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+                    db[r][0] = d * (0.5 + (b[74 + s] & 0xF) as f32) * 0.25;
+                    db[r][1] = d * (0.5 + (b[74 + s] >> 4) as f32) * 0.25;
+                }
+                for l in 0..4 {
+                    for (r, row) in rows.iter().enumerate() {
+                        let b = &row[blk * 82..(blk + 1) * 82];
+                        let idx = b[2 + 4 * s + l] as usize
+                            | (((b[66 + s] as usize) << (8 - 2 * l)) & 0x300);
+                        let sg = b[34 + 4 * s + l];
+                        iq2s_expand(&mut y[r], IQ2S_GRID[idx], sg, db[r][l / 2]);
+                    }
+                    let xg = &xb[32 * s + 8 * l..32 * s + 8 * l + 8];
+                    iq2s_pair_fma(&mut acc01, &y[0], &y[1], xg);
+                    iq2s_pair_fma(&mut acc23, &y[2], &y[3], xg);
+                }
+            }
+        }
+        [
+            vgetq_lane_f64::<0>(acc01) as f32,
+            vgetq_lane_f64::<1>(acc01) as f32,
+            vgetq_lane_f64::<0>(acc23) as f32,
+            vgetq_lane_f64::<1>(acc23) as f32,
+        ]
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn iq2s_rows4_dot_f64(rows: &[&[u8]; 4], xq: &[f64]) -> [f32; 4] {
+    iq2s_rows_dot_f64::<4>(rows, xq)
+}
+
 /// Fused IQ2_S dequant + exact f64 dot for `R` rows against one activation.
 ///
 /// Each row is dequantized exactly as `dequant` would and accumulated in f64
@@ -368,7 +450,8 @@ fn iq2s_rows_dot_f64<const R: usize>(rows: &[&[u8]; R], xq: &[f64]) -> [f32; R] 
                 for j in 0..8 {
                     let xv = xb[32 * s + 8 * l + j];
                     for r in 0..R {
-                        sum[r] += (y[r][j] as f64) * xv;
+                        // Exact product in f64, so fma rounds like mul-then-add.
+                        sum[r] = (y[r][j] as f64).mul_add(xv, sum[r]);
                     }
                 }
             }
@@ -522,7 +605,7 @@ mod rowpool {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
 
-    use super::{Act, MatSpec, SpecMeta, dot_f64, dot_f64x4, iq2s_rows_dot_f64};
+    use super::{Act, MatSpec, SpecMeta, dot_f64, dot_f64x4, iq2s_rows4_dot_f64, iq2s_rows_dot_f64};
     use lm_loader::GgmlType;
 
     /// Never exceed this many threads, however many CPUs the host reports.
@@ -627,7 +710,7 @@ mod rowpool {
                                     &s.raw[(row + 2) * m.rb..(row + 3) * m.rb],
                                     &s.raw[(row + 3) * m.rb..(row + 4) * m.rb],
                                 ];
-                                let vals = iq2s_rows_dot_f64::<4>(&rows, xq);
+                                let vals = iq2s_rows4_dot_f64(&rows, xq);
                                 for (i, &v) in vals.iter().enumerate() {
                                     unsafe { *base.add(ti * stride + row + i) = v };
                                 }
