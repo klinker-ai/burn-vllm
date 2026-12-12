@@ -41,6 +41,7 @@ const PROMPT_IDS: [u32; 5] = [325, 9255, 279, 6619, 735];
 struct Opts {
     model: PathBuf,
     out: Option<PathBuf>,
+    full_out: Option<PathBuf>,
     n_gen: usize,
     prompt_ids: Vec<u32>,
 }
@@ -50,6 +51,7 @@ impl Opts {
         let mut o = Self {
             model: PathBuf::from(DEFAULT_MODEL),
             out: None,
+            full_out: None,
             n_gen: 0,
             prompt_ids: PROMPT_IDS.to_vec(),
         };
@@ -59,6 +61,7 @@ impl Opts {
             match arg.as_str() {
                 "--model" => o.model = PathBuf::from(val()),
                 "--out" => o.out = Some(PathBuf::from(val())),
+                "--full-out" => o.full_out = Some(PathBuf::from(val())),
                 "--gen" => o.n_gen = val().parse().unwrap(),
                 "--prompt-ids" => {
                     o.prompt_ids = val()
@@ -152,7 +155,10 @@ fn main() {
 
     let mut entries = serde_json::Map::new();
     for (name, data) in trace.entries() {
-        let sum: f64 = data.iter().map(|&v| v as f64).sum();
+        let mut sum = 0.0f32;
+        for &v in data {
+            sum += v;
+        }
         entries.insert(
             name.to_owned(),
             serde_json::json!({
@@ -169,5 +175,22 @@ fn main() {
             println!("wrote {} ({} tensors)", path.display(), entries.len());
         }
         None => println!("{doc}"),
+    }
+    if let Some(path) = opts.full_out {
+        use std::io::Write;
+        let mut fh = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let mut count = 0usize;
+        for (name, data) in trace.entries() {
+            let bytes = name.as_bytes();
+            fh.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
+            fh.write_all(bytes).unwrap();
+            fh.write_all(&(data.len() as u32).to_le_bytes()).unwrap();
+            for &v in data {
+                fh.write_all(&v.to_le_bytes()).unwrap();
+            }
+            count += 1;
+        }
+        fh.flush().unwrap();
+        println!("wrote {} ({count} tensors)", path.display());
     }
 }
