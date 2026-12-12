@@ -828,6 +828,12 @@ impl Trace {
         }
     }
 
+    /// Whether anything is recorded: lets callers skip building the
+    /// intermediate buffers a trace would copy.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     fn rec(&mut self, name: &str, data: &[f32]) {
         if !self.enabled {
             return;
@@ -1310,27 +1316,17 @@ impl<'a> Model<'a> {
         let ne = cfg.n_experts;
         let ff = cfg.expert_ff;
         let sff = cfg.shared_expert_ff;
+        let tracing = trace.is_enabled();
 
         let bias = self.f32_vec(&format!("{b}exp_probs_b.bias"))?;
 
-        let mut logits_all = vec![0.0f32; ne * n];
-        let mut probs_all = vec![0.0f32; ne * n];
-        let mut biased_all = vec![0.0f32; ne * n];
-        let mut topk_all = vec![0.0f32; k * n];
-        let mut weights_all = vec![0.0f32; k * n];
-        let mut gate_all = vec![0.0f32; ff * k * n];
-        let mut up_all = vec![0.0f32; ff * k * n];
-        let mut swiglu_all = vec![0.0f32; ff * k * n];
-        let mut down_all = vec![0.0f32; hidden * k * n];
-        let mut weighted_all = vec![0.0f32; hidden * k * n];
-        let mut moe_out = vec![0.0f32; hidden * n];
-        let mut sgate_all = vec![0.0f32; sff * n];
-        let mut sup_all = vec![0.0f32; sff * n];
-        let mut sswiglu_all = vec![0.0f32; sff * n];
-        let mut shexp_out = vec![0.0f32; hidden * n];
-
         // Router for every token in one dispatch.
-        logits_all.copy_from_slice(&self.mat(&format!("{b}ffn_gate_inp.weight"), x, n)?);
+        let logits_all = self.mat(&format!("{b}ffn_gate_inp.weight"), x, n)?;
+        // Trace-only buffers: a decode with tracing off allocates none of them.
+        let mut probs_all = if tracing { vec![0.0f32; ne * n] } else { Vec::new() };
+        let mut biased_all = if tracing { vec![0.0f32; ne * n] } else { Vec::new() };
+        let mut topk_all = if tracing { vec![0.0f32; k * n] } else { Vec::new() };
+        let mut weights_all = if tracing { vec![0.0f32; k * n] } else { Vec::new() };
 
         // Per-token gating, selection and (expert, weight) list.
         let mut selected: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
@@ -1365,11 +1361,13 @@ impl<'a> Model<'a> {
                 }
             }
 
-            probs_all[t * ne..(t + 1) * ne].copy_from_slice(&probs);
-            biased_all[t * ne..(t + 1) * ne].copy_from_slice(&biased);
-            for (kk, &e) in top.iter().enumerate() {
-                topk_all[t * k + kk] = e as f32;
-                weights_all[t * k + kk] = weights[kk];
+            if tracing {
+                probs_all[t * ne..(t + 1) * ne].copy_from_slice(&probs);
+                biased_all[t * ne..(t + 1) * ne].copy_from_slice(&biased);
+                for (kk, &e) in top.iter().enumerate() {
+                    topk_all[t * k + kk] = e as f32;
+                    weights_all[t * k + kk] = weights[kk];
+                }
             }
             selected.push(top.iter().copied().zip(weights).collect());
         }
@@ -1414,16 +1412,10 @@ impl<'a> Model<'a> {
             let up = &gu[2 * i + 1];
             let mut act = vec![0.0f32; ff * slots.len()];
             for (c, &(t, kk)) in slots.iter().enumerate() {
-                let base = t * k + kk;
-                gate_all[base * ff..(base + 1) * ff]
-                    .copy_from_slice(&gate[c * ff..(c + 1) * ff]);
-                up_all[base * ff..(base + 1) * ff].copy_from_slice(&up[c * ff..(c + 1) * ff]);
                 for j in 0..ff {
                     act[c * ff + j] = silu(gate[c * ff + j]) * up[c * ff + j];
                 }
-                swiglu_all[base * ff..(base + 1) * ff]
-                    .copy_from_slice(&act[c * ff..(c + 1) * ff]);
-                place[base] = (i, c);
+                place[t * k + kk] = (i, c);
             }
             dact.push(act);
         }
@@ -1433,9 +1425,6 @@ impl<'a> Model<'a> {
         for ((sa, &g), &u) in sact.iter_mut().zip(sgate).zip(sup) {
             *sa = silu(g) * u;
         }
-        sgate_all.copy_from_slice(sgate);
-        sup_all.copy_from_slice(sup);
-        sswiglu_all.copy_from_slice(&sact);
 
         // Down projection of every used expert and of the shared expert: one dispatch.
         let mut down_specs = Vec::with_capacity(used.len() + 1);
@@ -1445,41 +1434,68 @@ impl<'a> Model<'a> {
         down_specs.push(self.spec(&format!("{b}ffn_down_shexp.weight"), &sact, n)?);
         let down = dispatch_specs(&down_specs)?;
 
-        // Accumulate the selected experts in top-k order, then the shared expert.
+        // Accumulate the selected experts in top-k order, then the shared one.
+        let mut moe_out = vec![0.0f32; hidden * n];
         for t in 0..n {
-            for kk in 0..k {
-                let base = t * k + kk;
-                let (si, c) = place[base];
-                let w = weights_all[base];
+            for (kk, sel) in selected[t].iter().enumerate() {
+                let (si, c) = place[t * k + kk];
+                let w = sel.1;
                 let d = &down[si][c * hidden..(c + 1) * hidden];
-                down_all[base * hidden..(base + 1) * hidden].copy_from_slice(d);
-                for i in 0..hidden {
-                    let wd = w * d[i];
-                    weighted_all[base * hidden + i] = wd;
-                    moe_out[t * hidden + i] += wd;
+                for (o, &v) in moe_out[t * hidden..(t + 1) * hidden].iter_mut().zip(d) {
+                    *o += w * v;
                 }
             }
-            shexp_out[t * hidden..(t + 1) * hidden]
-                .copy_from_slice(&down[used.len()][t * hidden..(t + 1) * hidden]);
         }
-        trace.rec(&format!("ffn_moe_logits-{il}"), &logits_all);
-        trace.rec(&format!("ffn_moe_probs-{il}"), &probs_all);
-        trace.rec(&format!("ffn_moe_logits_biased-{il}"), &biased_all);
-        trace.rec(&format!("ffn_moe_topk-{il}"), &topk_all);
-        trace.rec(&format!("ffn_moe_weights-{il}"), &weights_all);
-        trace.rec(&format!("ffn_moe_gate-{il}"), &gate_all);
-        trace.rec(&format!("ffn_moe_up-{il}"), &up_all);
-        trace.rec(&format!("ffn_moe_swiglu-{il}"), &swiglu_all);
-        trace.rec(&format!("ffn_moe_down-{il}"), &down_all);
-        trace.rec(&format!("ffn_moe_weighted-{il}"), &weighted_all);
-        trace.rec(&format!("ffn_moe_out-{il}"), &moe_out);
-        trace.rec(&format!("ffn_gate-{il}"), &sgate_all);
-        trace.rec(&format!("ffn_up-{il}"), &sup_all);
-        trace.rec(&format!("ffn_swiglu-{il}"), &sswiglu_all);
-        trace.rec(&format!("ffn_shexp_out-{il}"), &shexp_out);
+        if tracing {
+            let mut gate_all = vec![0.0f32; ff * k * n];
+            let mut up_all = vec![0.0f32; ff * k * n];
+            let mut swiglu_all = vec![0.0f32; ff * k * n];
+            let mut down_all = vec![0.0f32; hidden * k * n];
+            let mut weighted_all = vec![0.0f32; hidden * k * n];
+            let mut shexp_out = vec![0.0f32; hidden * n];
+            for t in 0..n {
+                for (kk, sel) in selected[t].iter().enumerate() {
+                    let base = t * k + kk;
+                    let (si, c) = place[base];
+                    let w = sel.1;
+                    gate_all[base * ff..(base + 1) * ff]
+                        .copy_from_slice(&gu[2 * si][c * ff..(c + 1) * ff]);
+                    up_all[base * ff..(base + 1) * ff]
+                        .copy_from_slice(&gu[2 * si + 1][c * ff..(c + 1) * ff]);
+                    swiglu_all[base * ff..(base + 1) * ff]
+                        .copy_from_slice(&dact[si][c * ff..(c + 1) * ff]);
+                    let d = &down[si][c * hidden..(c + 1) * hidden];
+                    down_all[base * hidden..(base + 1) * hidden].copy_from_slice(d);
+                    for i in 0..hidden {
+                        weighted_all[base * hidden + i] = w * d[i];
+                    }
+                }
+                shexp_out[t * hidden..(t + 1) * hidden]
+                    .copy_from_slice(&down[used.len()][t * hidden..(t + 1) * hidden]);
+            }
 
-        for (c, s) in moe_out.iter_mut().zip(&shexp_out) {
-            *c += s;
+            trace.rec(&format!("ffn_moe_logits-{il}"), &logits_all);
+            trace.rec(&format!("ffn_moe_probs-{il}"), &probs_all);
+            trace.rec(&format!("ffn_moe_logits_biased-{il}"), &biased_all);
+            trace.rec(&format!("ffn_moe_topk-{il}"), &topk_all);
+            trace.rec(&format!("ffn_moe_weights-{il}"), &weights_all);
+            trace.rec(&format!("ffn_moe_gate-{il}"), &gate_all);
+            trace.rec(&format!("ffn_moe_up-{il}"), &up_all);
+            trace.rec(&format!("ffn_moe_swiglu-{il}"), &swiglu_all);
+            trace.rec(&format!("ffn_moe_down-{il}"), &down_all);
+            trace.rec(&format!("ffn_moe_weighted-{il}"), &weighted_all);
+            trace.rec(&format!("ffn_moe_out-{il}"), &moe_out);
+            trace.rec(&format!("ffn_gate-{il}"), sgate);
+            trace.rec(&format!("ffn_up-{il}"), sup);
+            trace.rec(&format!("ffn_swiglu-{il}"), &sact);
+            trace.rec(&format!("ffn_shexp_out-{il}"), &shexp_out);
+            for (c, s) in moe_out.iter_mut().zip(&shexp_out) {
+                *c += s;
+            }
+        } else {
+            for (o, &v) in moe_out.iter_mut().zip(&down[used.len()]) {
+                *o += v;
+            }
         }
         Ok(moe_out)
     }
