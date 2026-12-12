@@ -537,27 +537,38 @@ mod rowpool {
                         }
                     }
                 }
-                Act::DotQ8 { qxs, xqs } => match m.dot {
-                    Some(kernel) => {
-                        for row in start..end {
-                            let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
-                            for (ti, qx) in qxs.iter().enumerate() {
+                Act::DotQ8 { qxs, xqs } => {
+                    for row in start..end {
+                        let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
+                        // Four tokens at a time, so the weight row is unpacked
+                        // once for the whole group.
+                        let mut ti = 0;
+                        while ti + 4 <= m.n {
+                            let q4 = [&qxs[ti], &qxs[ti + 1], &qxs[ti + 2], &qxs[ti + 3]];
+                            // SAFETY: the four destinations are this row's
+                            // disjoint output elements and the row is in bounds.
+                            unsafe {
+                                crate::cpu_moe::dot_q8_multi4(
+                                    s.ty,
+                                    row_raw,
+                                    &q4,
+                                    &s.x[ti * s.cols..(ti + 4) * s.cols],
+                                    base.add(ti * stride + row),
+                                    stride,
+                                );
+                            }
+                            ti += 4;
+                        }
+                        for (ti, qx) in qxs.iter().enumerate().skip(ti) {
+                            let v = match m.dot {
                                 // SAFETY: resolved only on a host with the kernel's features.
-                                let v = unsafe { kernel(row_raw, qx) };
-                                unsafe { *base.add(ti * stride + row) = v };
-                            }
+                                Some(kernel) => unsafe { kernel(row_raw, qx) },
+                                None => crate::cpu_moe::dot_q8(s.ty, row_raw, qx, &xqs[ti]),
+                            };
+                            unsafe { *base.add(ti * stride + row) = v };
                         }
                     }
-                    None => {
-                        for row in start..end {
-                            let row_raw = &s.raw[row * m.rb..(row + 1) * m.rb];
-                            for (ti, (qx, xq)) in qxs.iter().zip(xqs).enumerate() {
-                                let v = crate::cpu_moe::dot_q8(s.ty, row_raw, qx, xq);
-                                unsafe { *base.add(ti * stride + row) = v };
-                            }
-                        }
-                    }
-                },
+                }
                 Act::Exact { xqs } => {
                     if s.ty == GgmlType::Iq2S {
                         for (ti, xq) in xqs.iter().enumerate() {
