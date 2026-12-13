@@ -254,8 +254,12 @@ impl Gpu {
             1
         };
         let (threads, rows) = self.rows_cube();
-        let rpp = if w.fmt == 1 && maxm >= 2 && w.n >= 512 {
+        let rpp = if matches!(w.fmt, 1 | 2 | 11 | 12) && w.n >= 512 {
             4usize
+        } else if matches!(w.fmt, 3 | 6) && w.n >= 512 {
+            4usize
+        } else if matches!(w.fmt, 4 | 7 | 8 | 9 | 10) && w.n >= 512 {
+            2usize
         } else {
             1usize
         };
@@ -311,7 +315,13 @@ impl Gpu {
             1
         };
         let (threads, rows) = self.rows_cube();
-        let (gx, gy) = fold((gate.n as u32).div_ceil(rows));
+        let rpp =
+            if matches!(gate.fmt, 1 | 2 | 11 | 12 | 3 | 4 | 6 | 7 | 8 | 9 | 10) && gate.n >= 512 {
+                2usize
+            } else {
+                1usize
+            };
+        let (gx, gy) = fold((gate.n as u32).div_ceil(rows * rpp as u32));
         let gz = (m as u32).div_ceil(maxm as u32);
         let out = self.alloc(m * gate.n);
         unsafe {
@@ -332,6 +342,7 @@ impl Gpu {
                 m as u32,
                 gate.fmt,
                 maxm,
+                rpp,
             );
         }
         out

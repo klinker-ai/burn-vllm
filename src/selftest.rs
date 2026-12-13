@@ -560,13 +560,15 @@ fn native_4bit_f16_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
             let xb = gpu.upload_f32(&x);
             let out = gpu.alloc(m * rows);
             gpu.qmatmul(&w, &xb, m, &out, false);
-            check(&format!("{ty} qmatmul m={m}"), &gpu.read_f32(&out), &want, 1e-4)?;
+            check(
+                &format!("{ty} qmatmul m={m}"),
+                &gpu.read_f32(&out),
+                &want,
+                1e-4,
+            )?;
             if matches!(ty, GgmlType::Q4_0 | GgmlType::Iq4Nl) {
                 let got = gpu.linear_swiglu(&w, &w, &xb, m, 80);
-                let want_sw: Vec<f32> = want
-                    .iter()
-                    .map(|&v| v / (1.0 + (-v).exp()) * v)
-                    .collect();
+                let want_sw: Vec<f32> = want.iter().map(|&v| v / (1.0 + (-v).exp()) * v).collect();
                 check(
                     &format!("{ty} linear_swiglu m={m}"),
                     &gpu.read_f32(&got),
