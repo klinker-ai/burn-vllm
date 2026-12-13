@@ -2849,6 +2849,7 @@ mod tests {
             ty,
             offset: 0,
             nbytes: 0,
+            shard_idx: 0,
         }
     }
 
@@ -2980,6 +2981,7 @@ mod tests {
             ty: GgmlType::Q8_0,
             dims: vec![cols as u64, rows as u64],
             nbytes: raw.len(),
+            shard_idx: 0,
         };
         let with = Model::matvec_batched(&mk(), &raw, &refs);
         // SAFETY: only this test touches HY4_NO_PREFILL_TILE.
