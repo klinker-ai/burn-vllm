@@ -497,9 +497,9 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
     }
     // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
-    threads::CpuBudget::from_env()
-        .with_total(args.cpu_threads)
-        .init();
+    let user_pinned_moe = threads::CpuBudget::moe_env_set();
+    let cpu_budget = threads::CpuBudget::from_env().with_total(args.cpu_threads);
+    cpu_budget.init();
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
@@ -877,6 +877,9 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "cubecl")]
     {
+        if gguf.architecture().ok() == Some("qwen35moe") {
+            cpu_budget.tune_for_gpu_moe(user_pinned_moe);
+        }
         let gpu = gpu::Gpu::new(device(args.backend.as_deref())?);
         eprintln!("device: {} (plane {})", gpu.client.name(), gpu.plane);
         if mode == RunMode::Selftest {

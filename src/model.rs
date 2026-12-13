@@ -3068,18 +3068,36 @@ impl Model {
                 if n_miss > 0 {
                     self.gpu.flush();
                     let st = &self.moes[li].experts;
-                    let fetched: Vec<ExpertBytes<'_>> = (0..n_miss)
-                        .map(|i| {
-                            st.read_expert(
-                                li,
-                                miss_experts[i],
-                                &self.gguf,
-                                &self.ram_cache,
-                                self.drop_page_cache,
-                                &self.tier_counters,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let fetched: Vec<ExpertBytes<'_>> = if n_miss > 1 && self.gguf.is_streaming() {
+                        // Issue NVMe/disk preads for all missed experts concurrently.
+                        miss_experts[..n_miss]
+                            .par_iter()
+                            .map(|&e| {
+                                st.read_expert(
+                                    li,
+                                    e,
+                                    &self.gguf,
+                                    &self.ram_cache,
+                                    self.drop_page_cache,
+                                    &self.tier_counters,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        miss_experts[..n_miss]
+                            .iter()
+                            .map(|&e| {
+                                st.read_expert(
+                                    li,
+                                    e,
+                                    &self.gguf,
+                                    &self.ram_cache,
+                                    self.drop_page_cache,
+                                    &self.tier_counters,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
                     let mut jobs_arr = [CpuDecodeJob {
                         gate_raw: &[],
                         up_raw: &[],
