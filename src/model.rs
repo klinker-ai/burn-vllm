@@ -1193,47 +1193,49 @@ impl Model {
         let slots = if cfg.n_experts == 0 {
             0
         } else {
+            // Account for ~5% CubeCL persistent pool rounding across 3 * n_layers expert buffers.
+            let per_slot_budgeted = (expert_gpu_per_slot_all_layers * 21) / 20;
             let full_avail = effective_vram.saturating_sub(base_reserve);
             let tentative = choose_expert_slots(
                 full_avail,
-                expert_gpu_per_slot_all_layers,
+                per_slot_budgeted,
                 cfg.n_experts,
                 opts.expert_slots,
             );
             if tentative < cfg.n_experts && opts.expert_slots.is_none() {
                 let avail_with_stage = effective_vram.saturating_sub(base_reserve + stage_bytes);
-                choose_expert_slots(
-                    avail_with_stage,
-                    expert_gpu_per_slot_all_layers,
-                    cfg.n_experts,
-                    None,
-                )
+                choose_expert_slots(avail_with_stage, per_slot_budgeted, cfg.n_experts, None)
             } else {
                 tentative
             }
         };
         let avail_ram = host_available_ram();
-        let vram_expert_raw_bytes = if cfg.n_experts > 0 {
-            (expert_raw_bytes_all * slots as u64) / cfg.n_experts as u64
-        } else {
-            0
-        };
-        let ram_budget = if slots < cfg.n_experts {
-            plan_ram_expert_budget(
-                opts.ram_budget,
-                avail_ram,
-                expert_raw_bytes_all,
-                vram_expert_raw_bytes,
-            )
-        } else {
-            0
-        };
         let drop_page_cache = should_drop_page_cache(
             opts.drop_page_cache.unwrap_or(false),
             g.total_file_bytes(),
             avail_ram,
         );
         let drop_page_cache = opts.drop_page_cache.unwrap_or(drop_page_cache);
+        let vram_expert_raw_bytes = if cfg.n_experts > 0 {
+            (expert_raw_bytes_all * slots as u64) / cfg.n_experts as u64
+        } else {
+            0
+        };
+        // Only allocate a userspace RAM expert cache when actually streaming from disk
+        // (`pread` or `drop_page_cache`) or explicitly requested via `--ram-gb`; otherwise
+        // `mmap` serves zero-copy slices directly from the OS page cache without `memcpy`.
+        let needs_ram_cache = g.is_streaming() || drop_page_cache;
+        let ram_budget = if slots < cfg.n_experts {
+            plan_ram_expert_budget(
+                opts.ram_budget,
+                avail_ram,
+                expert_raw_bytes_all,
+                vram_expert_raw_bytes,
+                needs_ram_cache,
+            )
+        } else {
+            0
+        };
         if drop_page_cache || g.is_streaming() {
             g.advise_sequential();
         }
@@ -1256,6 +1258,19 @@ impl Model {
 
         let gpu_ref = &gpu;
         let mut session = g.session();
+        // Allocate `lm_head` (single largest contiguous weight, 1-2 GiB) before the many
+        // per-layer expert pools so CUDA pool fragmentation cannot OOM on the final upload.
+        let (out_norm, lm_head) =
+            gpu.client
+                .memory_persistent_allocation((), |_| -> Result<_> {
+                    let on = upload_f32(gpu_ref, &mut session, "output_norm.weight")?;
+                    let lh = if lm_head_resident {
+                        LmHead::Resident(upload_weight(gpu_ref, &mut session, head_name)?)
+                    } else {
+                        LmHead::Streamed(session.take_with_rank(head_name, 2)?.clone())
+                    };
+                    Ok((on, lh))
+                })?;
         let mut layers = Vec::with_capacity(cfg.n_layers);
         let mut moes = Vec::new();
         let mut denses = Vec::new();
@@ -1490,17 +1505,6 @@ impl Model {
                 }
                 Ok(())
             })?;
-        let (out_norm, lm_head) =
-            gpu.client
-                .memory_persistent_allocation((), |_| -> Result<_> {
-                    let on = upload_f32(gpu_ref, &mut session, "output_norm.weight")?;
-                    let lh = if lm_head_resident {
-                        LmHead::Resident(upload_weight(gpu_ref, &mut session, head_name)?)
-                    } else {
-                        LmHead::Streamed(session.take_with_rank(head_name, 2)?.clone())
-                    };
-                    Ok((on, lh))
-                })?;
         let embd = session.take_with_rank("token_embd.weight", 2)?.clone();
         session.finish()?;
         let mut attn_idx = Vec::with_capacity(cfg.n_layers + cfg.n_mtp);
@@ -1519,7 +1523,12 @@ impl Model {
         let radix = RadixTree::with_host_offload(8, opts.kv_host_offload_bytes);
         let gguf = Arc::new(gguf);
         let ram_cache = Arc::new(RamExpertCache::new(ram_budget));
-        let pf_threads = if cfg.n_experts > 0 && slots < cfg.n_experts {
+        // Only spawn background disk prefetchers when streaming from disk (or using a RAM cache);
+        // hot zero-copy `mmap` models avoid lookahead CPU work and redundant page copies.
+        let pf_threads = if cfg.n_experts > 0
+            && slots < cfg.n_experts
+            && (gguf.is_streaming() || drop_page_cache || ram_budget > 0)
+        {
             opts.prefetch_threads
         } else {
             0
