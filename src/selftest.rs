@@ -56,27 +56,24 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
             gpu.add_inplace(&small, &small2, 2048)
         });
     }
-    for (label, name) in [
-        ("qmatmul Q8_0 8192x2048 m=1", "blk.0.attn_qkv.weight"),
-        ("qmatmul Q8_0 2048x4096 m=1", "blk.0.ssm_out.weight"),
-        (
-            "qmatmul Q8_0 32x2048 m=1 (ssm_alpha)",
-            "blk.0.ssm_alpha.weight",
-        ),
-        (
-            "qmatmul F32 256x2048 m=1 (router)",
-            "blk.0.ffn_gate_inp.weight",
-        ),
-        (
-            "qmatmul Q8_0 512x2048 m=1 (shexp)",
-            "blk.0.ffn_up_shexp.weight",
-        ),
-        ("qmatmul Q8_0 248320x2048 m=1", "output.weight"),
+    for (name, tag) in [
+        ("blk.0.attn_qkv.weight", "attn_qkv"),
+        ("blk.0.ssm_out.weight", "ssm_out"),
+        ("blk.0.ssm_alpha.weight", "ssm_alpha"),
+        ("blk.0.ffn_gate_inp.weight", "router"),
+        ("blk.0.ffn_up_shexp.weight", "shexp_up"),
+        ("blk.0.ffn_gate.weight", "ffn_gate"),
+        ("blk.0.ffn_down.weight", "ffn_down"),
+        ("output.weight", "output"),
     ] {
-        if !selected(label) {
+        // Dense and MoE checkpoints differ in which of these exist; skip what is absent.
+        let Ok(t) = g.tensor(name) else {
+            continue;
+        };
+        let label = format!("qmatmul {} {}x{} ({tag}) m=1", t.ty, t.dims[1], t.dims[0]);
+        if !selected(&label) {
             continue;
         }
-        let t = g.tensor(name)?;
         let w = qweight(
             gpu,
             t.ty,
@@ -86,18 +83,25 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         );
         let x = gpu.upload_f32(&rng.vec(w.k));
         let out = gpu.alloc(w.n);
-        let us = time(label, 50, &mut || gpu.qmatmul(&w, &x, 1, &out, false));
+        let us = time(&label, 50, &mut || gpu.qmatmul(&w, &x, 1, &out, false));
         println!("{:<40} {:>9.1} GB/s", "", w.bytes() as f64 / us / 1e3);
-        // Native dot on the same mmap'd rows, for A/B against the device kernel.
+        // Native dot on the same mmap'd rows, for A/B against the device kernel (cap to 4096 rows
+        // so large vocab/FFN projections keep --bench fast).
         let raw = g.bytes(t);
         let rb = t.ty.row_bytes(w.k)?;
         let xn = rng.vec(w.k);
-        time(&format!("  cpu_moe::dot {label} m=1"), 200, &mut || {
-            let sum: f32 = (0..w.n)
-                .map(|r| cpu_moe::dot(t.ty, &raw[r * rb..(r + 1) * rb], &xn))
-                .sum();
-            std::hint::black_box(sum);
-        });
+        let cpu_rows = w.n.min(4096);
+        let cpu_iters = if cpu_rows <= 512 { 100 } else { 10 };
+        time(
+            &format!("  cpu_moe::dot {label} ({cpu_rows}r)"),
+            cpu_iters,
+            &mut || {
+                let sum: f32 = (0..cpu_rows)
+                    .map(|r| cpu_moe::dot(t.ty, &raw[r * rb..(r + 1) * rb], &xn))
+                    .sum();
+                std::hint::black_box(sum);
+            },
+        );
         // Prefill crossover between the streamed kernel and dequant + tiled GEMM.
         if w.n < 100_000 {
             for m in [32usize, 128] {
@@ -115,17 +119,47 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
             }
         }
     }
+    // Dense FFN: the fused gate + up + SwiGLU kernel on one activation row.
+    if let (Ok(gt), Ok(ut)) = (
+        g.tensor("blk.0.ffn_gate.weight"),
+        g.tensor("blk.0.ffn_up.weight"),
+    ) {
+        let (k, n) = (gt.dims[0] as usize, gt.dims[1] as usize);
+        let label = format!("linear_swiglu {} {}x{} (ffn) m=1", gt.ty, n, k);
+        if selected(&label) {
+            let gw = qweight(gpu, gt.ty, g.bytes(gt), n, k);
+            let uw = qweight(gpu, ut.ty, g.bytes(ut), n, k);
+            let x = gpu.upload_f32(&rng.vec(k));
+            // `gemm_min_m` above any batch keeps the fused streamed kernel.
+            let us = time(&label, 50, &mut || {
+                drop(gpu.linear_swiglu(&gw, &uw, &x, 1, usize::MAX));
+            });
+            println!(
+                "{:<40} {:>9.1} GB/s",
+                "",
+                (gw.bytes() + uw.bytes()) as f64 / us / 1e3
+            );
+        }
+    }
     if filtered() {
         // A targeted bench run only measures the selected qmatmul cases above.
         return Ok(());
     }
-    let h = gpu.upload_f32(&rng.vec(2048));
-    let nw = gpu.upload_f32(&rng.vec(2048));
-    time("rmsnorm 2048", 200, &mut || {
-        drop(gpu.rmsnorm(&h, &nw, 1, 2048, 1e-6))
+    // Mixer shapes follow the loaded checkpoint when it is a qwen35 model.
+    let (hidden, nh, nkv, hd, nk, nv, dk) = lm_loader::Qwen35Config::from_gguf(g)
+        .map(|c| {
+            (
+                c.hidden, c.n_heads, c.n_kv, c.head_dim, c.ssm_nk, c.ssm_nv, c.ssm_dk,
+            )
+        })
+        .unwrap_or((2048, 16, 2, 256, 16, 32, 128));
+    let h = gpu.upload_f32(&rng.vec(hidden));
+    let nw = gpu.upload_f32(&rng.vec(hidden));
+    time(&format!("rmsnorm {hidden}"), 200, &mut || {
+        drop(gpu.rmsnorm(&h, &nw, 1, hidden, 1e-6))
     });
     {
-        let (nk, nv, dk) = (16usize, 32usize, 128usize);
+        let (nk, nv, dk) = (nk, nv, dk);
         let c = 2 * nk * dk + nv * dk;
         let conv = gpu.upload_f32(&rng.vec(c));
         let st = gpu.zeros(3 * c);
@@ -144,7 +178,7 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         });
     }
     {
-        let (nh, nkv, hd, ctx) = (16usize, 2usize, 256usize, 1024usize);
+        let ctx = 1024usize;
         let kc = gpu.upload_f32(&rng.vec(ctx * nkv * hd));
         let vc = gpu.upload_f32(&rng.vec(ctx * nkv * hd));
         let q = gpu.upload_f32(&rng.vec(nh * hd));
@@ -154,6 +188,21 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
                 drop(gpu.attention(&q, &qg, &kc, &vc, 1, nh, nkv, hd, pos))
             });
         }
+    }
+    time("sync only", 100, &mut || gpu.sync());
+    let big = gpu.alloc(8 << 20);
+    for mb in [1usize, 4, 16, 32] {
+        let words = mb << 18;
+        let data = vec![7u32; words];
+        let us = time(&format!("write {mb} MiB (synced)"), 10, &mut || {
+            gpu.write_at(&big, 0, data.clone());
+            gpu.sync();
+        });
+        println!("{:<40} {:>9.1} GB/s", "", (words * 4) as f64 / us / 1e3);
+    }
+    // The rest measures the routed-expert paths and needs an MoE checkpoint.
+    if g.tensor("blk.0.ffn_gate_exps.weight").is_err() {
+        return Ok(());
     }
     {
         // 8 single-pair tiles over resident experts 0..8 of layer 0.
@@ -296,17 +345,6 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         );
         let bytes: usize = ts.iter().map(|t| t.nbytes / 256).sum::<usize>() * batch;
         println!("{:<40} {:>9.1} GB/s", "", bytes as f64 / us / 1e3);
-    }
-    time("sync only", 100, &mut || gpu.sync());
-    let big = gpu.alloc(8 << 20);
-    for mb in [1usize, 4, 16, 32] {
-        let words = mb << 18;
-        let data = vec![7u32; words];
-        let us = time(&format!("write {mb} MiB (synced)"), 10, &mut || {
-            gpu.write_at(&big, 0, data.clone());
-            gpu.sync();
-        });
-        println!("{:<40} {:>9.1} GB/s", "", (words * 4) as f64 / us / 1e3);
     }
     Ok(())
 }
