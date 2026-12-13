@@ -38,6 +38,7 @@ mod sampler;
 mod selftest;
 mod server;
 mod threads;
+mod tier;
 mod tokenizer;
 mod vec;
 
