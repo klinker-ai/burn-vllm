@@ -433,7 +433,11 @@ mod rowpool {
         std::env::var("BURN_CPU_THREADS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .or_else(|| std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse().ok()))
+            .or_else(|| {
+                std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
             .unwrap_or(8)
             .clamp(1, MAX_THREADS)
@@ -1483,11 +1487,7 @@ impl<'a> Model<'a> {
         let ik_name = format!("{b}indexer.k_proj.weight");
         let ratio = cfg.compress_ratio(li);
         let use_qsa = cfg.indexer_kpool > 0 && ratio > 0;
-        let mut items: Vec<(&str, &[f32])> = vec![
-            (&q_name, x),
-            (&k_name, x),
-            (&v_name, x),
-        ];
+        let mut items: Vec<(&str, &[f32])> = vec![(&q_name, x), (&k_name, x), (&v_name, x)];
         if use_qsa {
             items.push((&iq_name, x));
             items.push((&ik_name, x));

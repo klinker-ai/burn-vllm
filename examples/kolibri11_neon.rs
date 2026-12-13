@@ -313,7 +313,7 @@ fn main() {
                     let scalar_qx = cpu_moe::dot_scalar(ty, row, &xq);
                     #[cfg(target_arch = "aarch64")]
                     {
-                        let direct = cpu_moe::neon_dot_q8(ty, row, &qx)
+                        let direct = cpu_moe::neon_dot_q8(ty, row, &qx, &x)
                             .unwrap_or_else(|| panic!("{ty:?}: no NEON kernel"));
                         assert_eq!(
                             direct.to_bits(),

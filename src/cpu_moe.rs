@@ -247,7 +247,8 @@ pub(crate) unsafe fn neon_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 }
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX) -> Option<f32> {
+pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> Option<f32> {
+    let _ = x;
     match ty {
         GgmlType::Mxfp4 => neon::dot_mxfp4_q8(src, qx),
         GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
@@ -274,7 +275,7 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     debug_assert_eq!(x.len() % be, 0);
     let mut sum = 0.0f32;
     match ty {
-        GgmlType::Iq1S | GgmlType::Iq1M => {
+        GgmlType::Iq1S | GgmlType::Iq1M | GgmlType::Iq4Xs => {
             let mut w = vec![0.0f32; be];
             for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(_bb)) {
                 crate::quant::dequant(ty, b, &mut w).expect("validated row");
@@ -1695,6 +1696,8 @@ mod neon {
 
     /// `kvalues_iq4nl` from ggml (also `KVALUES_IQ4NL` in the model-loader crate).
     const IQ4NL_VALUES: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
 
     #[target_feature(enable = "dotprod")]
     unsafe fn dot_iq4xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
@@ -3139,5 +3142,26 @@ pub fn quantize_scalar(x: &[f32], qs: &mut [i8], d: &mut [f32], bsum: &mut [f32]
         for (o, &v) in qs[bi * 32..(bi + 1) * 32].iter_mut().zip(xc.iter()) {
             *o = (v * inv).round().clamp(-127.0, 127.0) as i8;
         }
+    }
+}
+
+pub fn dot_q8_multi(
+    ty: GgmlType,
+    src: &[u8],
+    qxs: &[QuantX],
+    xs: &[f32],
+    out: &mut [f32],
+    stride: usize,
+) {
+    let n = qxs.len();
+    #[cfg(target_arch = "aarch64")]
+    if ty == GgmlType::Iq4Xs && neon::dotprod_available() {
+        // SAFETY: the runtime check above confirmed DotProd support.
+        unsafe { neon::dot_iq4xs_q8_multi(src, qxs, out, stride) };
+        return;
+    }
+    let cols = xs.len() / n.max(1);
+    for ti in 0..n {
+        out[ti * stride] = dot_q8(ty, src, &qxs[ti], &xs[ti * cols..(ti + 1) * cols]);
     }
 }
