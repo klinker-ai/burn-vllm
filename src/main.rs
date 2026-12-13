@@ -26,6 +26,7 @@ mod model;
 mod nemochonk;
 mod olala;
 mod olmicro;
+mod prefetch;
 mod q8k;
 mod quant;
 mod qwen35;
