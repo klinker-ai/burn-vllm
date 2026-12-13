@@ -1,5 +1,6 @@
 mod cpu_moe;
 mod embed;
+mod fused;
 mod generate;
 mod gpu;
 mod imageproc;
@@ -9,6 +10,7 @@ mod kernels;
 mod kolibri;
 mod model;
 mod olala;
+mod olmicro;
 mod q8k;
 mod quant;
 mod radix;
