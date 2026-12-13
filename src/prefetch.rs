@@ -54,25 +54,19 @@ impl RouterLookahead {
         let h = self.hidden;
         let x = &x[..h];
         let mut scores: Vec<(f32, usize)> = Vec::with_capacity(self.n_experts);
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
         for e in 0..self.n_experts {
             let w = &w_all[e * h..(e + 1) * h];
-            let mut s0 = 0.0f32;
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            let mut s3 = 0.0f32;
-            let mut d = 0usize;
-            while d + 4 <= h {
-                s0 += w[d] * x[d];
-                s1 += w[d + 1] * x[d + 1];
-                s2 += w[d + 2] * x[d + 2];
-                s3 += w[d + 3] * x[d + 3];
-                d += 4;
-            }
-            let mut s = (s0 + s1) + (s2 + s3);
-            while d < h {
-                s += w[d] * x[d];
-                d += 1;
-            }
+            #[cfg(target_arch = "x86_64")]
+            let s = if use_avx2 {
+                // SAFETY: runtime check confirmed AVX2 + FMA; slices have identical length `h`.
+                unsafe { dot_f32_avx2(w, x) }
+            } else {
+                dot_f32_scalar(w, x)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let s = dot_f32_scalar(w, x);
             scores.push((s, e));
         }
         scores.select_nth_unstable_by(k - 1, |a, b| {
@@ -81,6 +75,62 @@ impl RouterLookahead {
         scores.truncate(k);
         scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         scores.into_iter().map(|(_, e)| e).collect()
+    }
+}
+
+#[inline]
+fn dot_f32_scalar(w: &[f32], x: &[f32]) -> f32 {
+    let h = w.len();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut d = 0usize;
+    while d + 4 <= h {
+        s0 += w[d] * x[d];
+        s1 += w[d + 1] * x[d + 1];
+        s2 += w[d + 2] * x[d + 2];
+        s3 += w[d + 3] * x[d + 3];
+        d += 4;
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    while d < h {
+        s += w[d] * x[d];
+        d += 1;
+    }
+    s
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(w: &[f32], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let h = w.len();
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut d = 0usize;
+        while d + 16 <= h {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(d)), _mm256_loadu_ps(xp.add(d)), a0);
+            a1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(wp.add(d + 8)),
+                _mm256_loadu_ps(xp.add(d + 8)),
+                a1,
+            );
+            d += 16;
+        }
+        let sum = _mm256_add_ps(a0, a1);
+        let hi = _mm256_extractf128_ps(sum, 1);
+        let lo = _mm256_castps256_ps128(sum);
+        let s4 = _mm_add_ps(lo, hi);
+        let sh = _mm_movehl_ps(s4, s4);
+        let s2 = _mm_add_ps(s4, sh);
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        let mut total = _mm_cvtss_f32(s1);
+        while d < h {
+            total += *wp.add(d) * *xp.add(d);
+            d += 1;
+        }
+        total
     }
 }
 
