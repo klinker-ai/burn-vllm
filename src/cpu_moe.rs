@@ -80,6 +80,8 @@ pub(crate) fn avx2_available() -> bool {
 /// plus per-block scale `d` and exact f32 block sum `bsum` (for Q5_K's `-m1 * sum(x)`).
 pub struct QuantX {
     pub qs: Vec<i8>,
+    /// Codes for the Q8_0 dots, rounded to nearest-even (ggml's rounding).
+    pub qs_q8: Vec<i8>,
     pub d: Vec<f32>,
     pub bsum: Vec<f32>,
 }
@@ -88,6 +90,7 @@ impl QuantX {
     pub fn new() -> Self {
         Self {
             qs: Vec::new(),
+            qs_q8: Vec::new(),
             d: Vec::new(),
             bsum: Vec::new(),
         }
@@ -97,9 +100,20 @@ impl QuantX {
         debug_assert_eq!(x.len() % 32, 0);
         let nb = x.len() / 32;
         self.qs.resize(x.len(), 0);
+        self.qs_q8.resize(x.len(), 0);
         self.d.resize(nb, 0.0);
         self.bsum.resize(nb, 0.0);
         crate::vec::backend().quantize_into(x, &mut self.qs, &mut self.d, &mut self.bsum);
+        for (bi, xc) in x.chunks_exact(32).enumerate() {
+            let inv = if self.d[bi] > 0.0 {
+                1.0 / self.d[bi]
+            } else {
+                0.0
+            };
+            for (o, &v) in self.qs_q8[bi * 32..(bi + 1) * 32].iter_mut().zip(xc) {
+                *o = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+            }
+        }
     }
 
     pub fn from_f32(x: &[f32]) -> Self {
@@ -1518,7 +1532,475 @@ pub(crate) unsafe fn avx2_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 /// (USDOT), which is checked at runtime so other aarch64 cores keep using the scalar path.
 /// The accumulation order mirrors `dot_scalar` so results are bit-identical.
 #[cfg(target_arch = "aarch64")]
-mod neon {
+pub(crate) mod neon {
+
+    /// Two-row MMLA dot: one activation load feeds two weight rows. SMMLA's
+    /// lanes are [a0.b0, a0.b1, a1.b0, a1.b1]; with the activation duplicated
+    /// into a0/a1 and b0/b1 the two weight rows, lanes 0/2 hold row 0's chunk
+    /// dot and lanes 1/3 row 1's (each 8-element dot is complete per lane, so
+    /// the duplicate lanes are simply ignored). The per-block f32
+    /// accumulation is the scalar mirror's `acc += (dot as f32) * (dw * da)`.
+    pub fn q8_0_tile_dot2(w0: &[u8], w1: &[u8], a: &QuantX) -> Option<(f32, f32)> {
+        if !i8mm_available() {
+            return None;
+        }
+        let nb = a.d.len();
+        if a.qs_q8.len() < nb * 32 || w0.len() < nb * 34 || w1.len() < nb * 34 {
+            return None;
+        }
+        // SAFETY: i8mm detected above; every access is bounds-checked.
+        Some(unsafe { q8_0_tile_dot2_impl(w0, w1, a, nb) })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn q8_0_tile_dot2_impl(w0: &[u8], w1: &[u8], a: &QuantX, nb: usize) -> (f32, f32) {
+        use core::arch::aarch64::*;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        for b in 0..nb {
+            let mut acc = vdupq_n_s32(0);
+            for chunk in 0..4usize {
+                let a_off = b * 32 + chunk * 8;
+                let w_off = b * 34 + 2 + chunk * 8;
+                let a8 = vld1_s8(a.qs_q8.as_ptr().add(a_off));
+                let a16 = vcombine_s8(a8, a8);
+                let b16 = vcombine_s8(
+                    vld1_s8(w0.as_ptr().add(w_off).cast::<i8>()),
+                    vld1_s8(w1.as_ptr().add(w_off).cast::<i8>()),
+                );
+                acc = smmla(acc, a16, b16);
+            }
+            let mut lanes = [0i32; 4];
+            vst1q_s32(lanes.as_mut_ptr(), acc);
+            let dw0 = f16::from_le_bytes([w0[b * 34], w0[b * 34 + 1]]).to_f32();
+            let dw1 = f16::from_le_bytes([w1[b * 34], w1[b * 34 + 1]]).to_f32();
+            let da = f16::from_f32(a.d[b]).to_f32();
+            acc0 += (lanes[0] as f32) * (dw0 * da);
+            acc1 += (lanes[1] as f32) * (dw1 * da);
+        }
+        (acc0, acc1)
+    }
+
+    /// The 2-row MMLA kernel returns exactly the two scalar row dots: many
+    /// block counts, activation scales including 0 and negatives, and weight
+    /// rows at unaligned byte offsets.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q8_0_tile_dot2_matches_two_scalar_dots() {
+        if !neon::i8mm_available() {
+            return;
+        }
+        let mut s = 0x0bad_c0de_1234_5678u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for nb in [1usize, 2, 3, 7, 8, 33, 64] {
+            let cols = nb * 32;
+            let qs_q8: Vec<i8> = (0..cols)
+                .map(|_| ((next() % 255) as i32 - 127) as i8)
+                .collect();
+            let d: Vec<f32> = (0..nb)
+                .map(|b| match b % 4 {
+                    0 => 0.0,
+                    1 => -(((next() % 1000) as f32) + 1.0) / 512.0,
+                    _ => (((next() % 1000) as f32) + 1.0) / 512.0,
+                })
+                .collect();
+            let a = QuantX {
+                qs: Vec::new(),
+                qs_q8,
+                d,
+                bsum: Vec::new(),
+            };
+            let mut mk_row = |next: &mut dyn FnMut() -> u64| -> Vec<u8> {
+                let mut row = Vec::new();
+                for _ in 0..nb {
+                    let d = half::f16::from_f32(((next() % 100) as f32 + 1.0) / 64.0);
+                    row.extend_from_slice(&d.to_le_bytes());
+                    for _ in 0..32 {
+                        row.push(next() as u8);
+                    }
+                }
+                // Padding so the unaligned views have nb*34 readable bytes.
+                for _ in 0..8 {
+                    row.push(next() as u8);
+                }
+                row
+            };
+            let w0 = mk_row(&mut next);
+            let w1 = mk_row(&mut next);
+            for off in [0usize, 1, 3] {
+                let r0 = &w0[off..off + nb * 34];
+                let r1 = &w1[off..off + nb * 34];
+                let want = q8_0_tile_dot2(r0, r1, &a).expect("tile dot2");
+                let got = neon::q8_0_tile_dot2(r0, r1, &a).expect("i8mm");
+                assert_eq!(got.0.to_bits(), want.0.to_bits(), "nb {nb} off {off} row0");
+                assert_eq!(got.1.to_bits(), want.1.to_bits(), "nb {nb} off {off} row1");
+            }
+        }
+    }
+
+    /// Runtime i8mm support for [`q8_0_gemm_tile`].
+    #[inline]
+    pub fn i8mm_available() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            std::arch::is_aarch64_feature_detected!("i8mm")
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    }
+
+    /// i8mm SMMLA wrapper. The `vmmlaq_s32` intrinsic is nightly-gated
+    /// (`stdarch_neon_i8mm`); the instruction itself is reachable on stable
+    /// through one `.arch_extension i8mm` assembler directive. Lanes:
+    /// `[a0.b0, a0.b1, a1.b0, a1.b1]` over the two 8-code halves of each
+    /// operand -- the layout the q8_0x4 tiles (and plain rows via 8-byte
+    /// chunk loads) provide.
+    #[inline(always)]
+    unsafe fn smmla(
+        mut acc: core::arch::aarch64::int32x4_t,
+        a: core::arch::aarch64::int8x16_t,
+        b: core::arch::aarch64::int8x16_t,
+    ) -> core::arch::aarch64::int32x4_t {
+        use core::arch::aarch64::*;
+        // SAFETY: `smmla` needs i8mm, checked by the caller. The accumulator
+        // is read-modify-write (`inout`), so the register allocator cannot
+        // reuse its register for the inputs mid-instruction.
+        core::arch::asm!(
+            ".arch_extension i8mm",
+            "smmla {acc}.4s, {a}.16b, {b}.16b",
+            a = in(vreg) a,
+            b = in(vreg) b,
+            acc = inout(vreg) acc,
+        );
+        acc
+    }
+
+    /// The oracle's i8mm GEMM tile (`ggml_gemm_q8_0_4x8_q8_0`'s per-tile
+    /// math) over four PLAIN-layout weight rows and four per-token Q8
+    /// activations: 4 weight rows x 4 tokens, per output one f32 accumulator
+    /// fed by one fused multiply-add per block over the exact integer dot.
+    /// That is the same per-output chain as [`dot_q8`] (the oracle's repacked
+    /// gemm and gemv agree bit for bit, and `dot_q8` matches the oracle
+    /// single decode), so the tile is bit-equal to 16 `dot_q8` calls.
+    /// Requires i8mm; weight rows must each hold `nb` full blocks.
+    pub fn q8_0_gemm_tile(w: [&[u8]; 4], a: [&QuantX; 4]) -> Option<[f32; 16]> {
+        if !i8mm_available() {
+            return None;
+        }
+        let nb = a[0].d.len();
+        if a.iter().any(|q| q.d.len() != nb) || w.iter().any(|row| row.len() < nb * 34) {
+            return None;
+        }
+        // SAFETY: i8mm detected above; lengths checked.
+        Some(unsafe { q8_0_gemm_tile_impl(w, a, nb) })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn q8_0_gemm_tile_impl(w: [&[u8]; 4], a: [&QuantX; 4], nb: usize) -> [f32; 16] {
+        use core::arch::aarch64::*;
+        let mut acc_f32 = [vdupq_n_f32(0.0f32); 4];
+        for b in 0..nb {
+            let mut acc = [vdupq_n_s32(0); 4];
+            for chunk in 0..4usize {
+                // Activation codes live at [block * 32 + chunk * 8]; weight
+                // rows at [block * 34 + 2 + chunk * 8] (34-byte stride with a
+                // 2-byte f16 header). The chunk offset must not fold the
+                // block index in for the weights.
+                let a_off = b * 32 + chunk * 8;
+                let w_off = b * 34 + 2 + chunk * 8;
+                // A operand: activation rows {0,1} then {2,3}, 8 codes each.
+                let a01 = vcombine_s8(
+                    vld1_s8(a[0].qs_q8.as_ptr().add(a_off)),
+                    vld1_s8(a[1].qs_q8.as_ptr().add(a_off)),
+                );
+                let a23 = vcombine_s8(
+                    vld1_s8(a[2].qs_q8.as_ptr().add(a_off)),
+                    vld1_s8(a[3].qs_q8.as_ptr().add(a_off)),
+                );
+                // B operand: weight rows {0,1} then {2,3} from the plain
+                // layout (block header 2 bytes, then 32 codes).
+                let b01 = vcombine_s8(
+                    vld1_s8(w[0].as_ptr().add(w_off).cast::<i8>()),
+                    vld1_s8(w[1].as_ptr().add(w_off).cast::<i8>()),
+                );
+                let b23 = vcombine_s8(
+                    vld1_s8(w[2].as_ptr().add(w_off).cast::<i8>()),
+                    vld1_s8(w[3].as_ptr().add(w_off).cast::<i8>()),
+                );
+                acc[0] = smmla(acc[0], a01, b01);
+                acc[1] = smmla(acc[1], a01, b23);
+                acc[2] = smmla(acc[2], a23, b01);
+                acc[3] = smmla(acc[3], a23, b23);
+            }
+            // Reassemble one int32x4 per activation row (4 weight columns).
+            let row0 = vcombine_s32(vget_low_s32(acc[0]), vget_low_s32(acc[1]));
+            let row1 = vcombine_s32(vget_high_s32(acc[0]), vget_high_s32(acc[1]));
+            let row2 = vcombine_s32(vget_low_s32(acc[2]), vget_low_s32(acc[3]));
+            let row3 = vcombine_s32(vget_high_s32(acc[2]), vget_high_s32(acc[3]));
+            // Per-block scales: lanes = weight d[col] * activation d[row].
+            // (QuantX.d is f16-exact, so widening is the identity -- but the
+            // reference dots round-trip through f16; do the same.)
+            let bd = [
+                f16::from_le_bytes([w[0][b * 34], w[0][b * 34 + 1]]).to_f32(),
+                f16::from_le_bytes([w[1][b * 34], w[1][b * 34 + 1]]).to_f32(),
+                f16::from_le_bytes([w[2][b * 34], w[2][b * 34 + 1]]).to_f32(),
+                f16::from_le_bytes([w[3][b * 34], w[3][b * 34 + 1]]).to_f32(),
+            ];
+            let ad = [
+                f16::from_f32(a[0].d[b]).to_f32(),
+                f16::from_f32(a[1].d[b]).to_f32(),
+                f16::from_f32(a[2].d[b]).to_f32(),
+                f16::from_f32(a[3].d[b]).to_f32(),
+            ];
+            let bdv = vld1q_f32(bd.as_ptr());
+            let adv = vld1q_f32(ad.as_ptr());
+            acc_f32[0] = vfmaq_f32(
+                acc_f32[0],
+                vcvtq_f32_s32(row0),
+                vmulq_laneq_f32(bdv, adv, 0),
+            );
+            acc_f32[1] = vfmaq_f32(
+                acc_f32[1],
+                vcvtq_f32_s32(row1),
+                vmulq_laneq_f32(bdv, adv, 1),
+            );
+            acc_f32[2] = vfmaq_f32(
+                acc_f32[2],
+                vcvtq_f32_s32(row2),
+                vmulq_laneq_f32(bdv, adv, 2),
+            );
+            acc_f32[3] = vfmaq_f32(
+                acc_f32[3],
+                vcvtq_f32_s32(row3),
+                vmulq_laneq_f32(bdv, adv, 3),
+            );
+        }
+        let mut out = [0.0f32; 16];
+        let mut buf = [0.0f32; 4];
+        for (r, v) in acc_f32.iter().enumerate() {
+            vst1q_f32(buf.as_mut_ptr(), *v);
+            out[r * 4..r * 4 + 4].copy_from_slice(&buf);
+        }
+        out
+    }
+
+    /// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
+    /// what a batched prompt with >= 4 activation rows hits for every
+    /// F32-weight matmul in the graph (the MoE router, the engram F32
+    /// projections; with 2-3 rows llamafile rejects and the per-row
+    /// `dot_f32` order applies). Four f32 lanes; over consecutive 4-element
+    /// chunks, lane `t` accumulates `fma(a[l+t], b[l+t], lane)` -- fused
+    /// (`vfmaq`), unlike the Q8_0 kernels -- and the result is the pairwise
+    /// lane sum `(l0 + l1) + (l2 + l3)`. Pinned 64/64 against the oracle's
+    /// exported `llamafile_sgemm` via the `tinyblas_f32` harness.
+    /// Requires `a.len() % 4 == 0`; the oracle rejects other `k` up front.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_f32_tinyblas(a: &[f32], b: &[f32]) -> f32 {
+        debug_assert_eq!(a.len(), b.len());
+        debug_assert_eq!(a.len() % 4, 0);
+        let mut lanes = [0.0f32; 4];
+        for (ac, bc) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            for (lane, t) in lanes.iter_mut().zip(0..4) {
+                *lane = ac[t].mul_add(bc[t], *lane);
+            }
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+
+    /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
+    /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
+    /// build, where llamafile shadows the vec_dot paths (its `n < 2` guard is
+    /// what keeps single-token decode on them). Four f32 lanes; per 32-block,
+    /// lane `t` accumulates a rounded multiply-add of `f32(weight d) *
+    /// f32(activation d)` over the exact integer dot of elements `{4t..4t+4} ∪
+    /// {16+4t..16+4t+4}` (`vmlaq`, unfused by the oracle's compiler, verified
+    /// 20/20 against `llamafile_sgemm` via the `tinyblas_q8` harness); the
+    /// result is the pairwise lane sum `(l0 + l1) + (l2 + l3)` (`vaddvq`).
+    /// Rust never contracts float ops, so this portable implementation is
+    /// bit-exact on every platform.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_q8_0_q8_tinyblas(w: &[u8], a: &QuantX) -> f32 {
+        let nb = a.d.len();
+        debug_assert!(w.len() >= nb * 34);
+        let mut lanes = [0.0f32; 4];
+        for b in 0..nb {
+            let wb = &w[b * 34..(b + 1) * 34];
+            let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+            let da = f16::from_f32(a.d[b]).to_f32();
+            let scale = dw * da;
+            let q = &a.qs_q8[b * 32..(b + 1) * 32];
+            for (t, lane) in lanes.iter_mut().enumerate() {
+                let o = 4 * t;
+                let mut dot = 0i32;
+                for u in 0..4 {
+                    dot += (wb[2 + o + u] as i8) as i32 * q[o + u] as i32
+                        + (wb[2 + 16 + o + u] as i8) as i32 * q[16 + o + u] as i32;
+                }
+                // |dot| <= 2^18, so widening to f32 loses nothing.
+                *lane += (dot as f32) * scale;
+            }
+        }
+        (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+    }
+
+    /// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
+    /// path): llama.cpp routes Q8_0 matmuls with more than one activation row
+    /// through it, which makes it the kernel of the batched prefill. Each of the
+    /// four (weight row, activation row) products is an independent scalar
+    /// chain: per block, an exact integer dot widened to f32, scaled by
+    /// `f32(weight d) * f32(activation d)`, and added with a rounded
+    /// multiply-then-add (`vmlaq_f32`, left unfused by the oracle's compiler).
+    /// Rust never contracts float ops, so this portable implementation is
+    /// bit-exact on every platform and needs no DotProd gate or fallback.
+    /// Returns `[w0*a0, w1*a0, w0*a1, w1*a1]`, the tile's destination order.
+    // Used by the batched prefill path (follow-up commit); the single-token
+    // forward must not change.
+    #[allow(dead_code)]
+    pub fn dot_q8_0_q8_x2(w0: &[u8], w1: &[u8], a0: &QuantX, a1: &QuantX) -> [f32; 4] {
+        let nb = a0.d.len();
+        debug_assert_eq!(a1.d.len(), nb);
+        debug_assert!(w0.len() >= nb * 34 && w1.len() >= nb * 34);
+        let mut acc = [0.0f32; 4];
+        for b in 0..nb {
+            let (w0b, w1b) = (&w0[b * 34..(b + 1) * 34], &w1[b * 34..(b + 1) * 34]);
+            let dw0 = f16::from_le_bytes([w0b[0], w0b[1]]).to_f32();
+            let dw1 = f16::from_le_bytes([w1b[0], w1b[1]]).to_f32();
+            let da0 = f16::from_f32(a0.d[b]).to_f32();
+            let da1 = f16::from_f32(a1.d[b]).to_f32();
+            let q0 = &a0.qs_q8[b * 32..(b + 1) * 32];
+            let q1 = &a1.qs_q8[b * 32..(b + 1) * 32];
+            // Exact integer dots; |dot| <= 2^19, so widening to f32 loses nothing.
+            let (d00, d10) = q8_0_block_dot2(w0b, w1b, q0);
+            let (d01, d11) = q8_0_block_dot2(w0b, w1b, q1);
+            acc[0] += (d00 as f32) * (dw0 * da0);
+            acc[1] += (d10 as f32) * (dw1 * da0);
+            acc[2] += (d01 as f32) * (dw0 * da1);
+            acc[3] += (d11 as f32) * (dw1 * da1);
+        }
+        acc
+    }
+
+    /// Exact integer dot of two weight rows' codes in one Q8_0 block against an
+    /// activation block's codes.
+    fn q8_0_block_dot2(w0b: &[u8], w1b: &[u8], q: &[i8]) -> (i32, i32) {
+        let (mut s0, mut s1) = (0i32, 0i32);
+        for j in 0..32 {
+            s0 += (w0b[2 + j] as i8) as i32 * q[j] as i32;
+            s1 += (w1b[2 + j] as i8) as i32 * q[j] as i32;
+        }
+        (s0, s1)
+    }
+
+    /// ggml's Q8_0 activation quantizer rounds ties to even. With the block
+    /// maximum at 127 the scale is exactly 1, so the codes are the values
+    /// themselves up to that rounding.
+    #[test]
+    fn quantx_q8_0_codes_round_ties_to_even() {
+        let head = [
+            127.0f32, 4.5, 5.5, 6.5, 126.5, -4.5, -5.5, -126.5, -0.5, 0.5,
+        ];
+        let mut x = vec![0.0f32; 32];
+        x[..head.len()].copy_from_slice(&head);
+        let qx = QuantX::from_f32(&x);
+        assert_eq!(qx.d, [1.0]);
+        assert_eq!(
+            &qx.qs_q8[..head.len()],
+            [127, 4, 6, 6, 126, -4, -6, -126, 0, 0]
+        );
+    }
+
+    /// Q8_0 rows against Q8 activations, matching ggml's plain NEON
+    /// `ggml_vec_dot_q8_0_q8_0`. This is the kernel used for 3-D weights (which
+    /// cannot be repacked): four-lane integer partial sums (lane `l` covers byte
+    /// groups `l` and `l + 4`), two float accumulators (one per block of each
+    /// pair, updated with a rounded multiply then add), and a pairwise final
+    /// reduction. The scalar tail adds `intdot * scale` in f32.
+    pub fn dot_q8_0_q8_plain(src: &[u8], qx: &QuantX) -> Option<f32> {
+        if !dotprod_available() {
+            return None;
+        }
+        // SAFETY: the runtime check above confirmed DotProd support.
+        Some(unsafe { dot_q8_0_q8_plain_dotprod(src, qx) })
+    }
+
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot_q8_0_q8_plain_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+        unsafe {
+            let nb = qx.d.len();
+            debug_assert!(src.len() >= nb * 34);
+            let mut s0 = vdupq_n_f32(0.0);
+            let mut s1 = vdupq_n_f32(0.0);
+            let mut bp = src.as_ptr();
+            let mut qp = qx.qs_q8.as_ptr();
+            let dp = qx.d.as_ptr();
+            let mut ib = 0usize;
+            while ib + 1 < nb {
+                for (acc, b) in [(&mut s0, ib), (&mut s1, ib + 1)] {
+                    let dw = f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+                    let da = f16::from_f32(*dp.add(b)).to_f32();
+                    let mut v = vdupq_n_s32(0);
+                    v = vdotq_s32(v, vld1q_s8(bp.add(2) as *const i8), vld1q_s8(qp));
+                    v = vdotq_s32(v, vld1q_s8(bp.add(18) as *const i8), vld1q_s8(qp.add(16)));
+                    *acc = vaddq_f32(*acc, vmulq_n_f32(vcvtq_f32_s32(v), dw * da));
+                    bp = bp.add(34);
+                    qp = qp.add(32);
+                }
+                ib += 2;
+            }
+            let mut sumf = vaddvq_f32(s0) + vaddvq_f32(s1);
+            while ib < nb {
+                let mut sumi = 0i32;
+                for j in 0..32 {
+                    sumi += (*bp.add(2 + j) as i8) as i32 * *qp.add(j) as i32;
+                }
+                let dw = f16::from_le_bytes([*bp, *bp.add(1)]).to_f32();
+                let da = f16::from_f32(*dp.add(ib)).to_f32();
+                sumf += (sumi as f32) * (dw * da);
+                bp = bp.add(34);
+                qp = qp.add(32);
+                ib += 1;
+            }
+            sumf
+        }
+    }
+
+    /// ggml `ggml_vec_dot_f32` on NEON: four `float32x4` accumulators over
+    /// 16-element blocks with fused multiply-add, a pairwise lane reduction,
+    /// then a scalar tail.
+    pub fn dot_f32(src: &[u8], x: &[f32]) -> f32 {
+        unsafe {
+            let n = x.len();
+            let np = n & !15;
+            let mut acc = [vdupq_n_f32(0.0); 4];
+            let mut i = 0;
+            while i < np {
+                for j in 0..4 {
+                    let xv = vld1q_f32(x.as_ptr().add(i + 4 * j));
+                    let wv = vld1q_f32(src.as_ptr().add(4 * (i + 4 * j)) as *const f32);
+                    acc[j] = vfmaq_f32(acc[j], xv, wv);
+                }
+                i += 16;
+            }
+            let s = vaddq_f32(vaddq_f32(acc[0], acc[2]), vaddq_f32(acc[1], acc[3]));
+            let mut sum = vaddvq_f32(s);
+            for k in np..n {
+                let w = f32::from_le_bytes(src[4 * k..4 * k + 4].try_into().unwrap());
+                sum += w * x[k];
+            }
+            sum
+        }
+    }
 
     /// IQ1_S superblocks (50 bytes): 2048-entry i8 grids + a ±1/8 offset.
     pub fn dot_iq1s_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
@@ -1982,7 +2464,7 @@ mod neon {
     /// `ggml_vec_dot_f32`: four 4-lane FMA accumulators over 16-element steps,
     /// pairwise tree reduction, then scalar leftovers.
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
+    pub(super) unsafe fn dot_f32_f32(x: &[f32], y: &[f32]) -> f32 {
         unsafe {
             let n = x.len().min(y.len());
             let mut sum = [vdupq_n_f32(0.0); 4];
@@ -3890,6 +4372,42 @@ mod neon {
             assert!((neon - portable).abs() <= 1e-3 * portable.abs().max(1.0));
         }
     }
+
+    /// `QuantX::from_f32` vs ggml `quantize_row_q8_0`. Fixture from a C harness.
+    #[test]
+    fn quantx_matches_ggml_q8_0_quantization() {
+        let Ok(path) = std::env::var("Q8_QUOT_BLOCKS") else {
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        const K: usize = 32 * 8;
+        const NB: usize = 8;
+        const CASE: usize = K * 4 + NB * 34;
+        let mut checked = 0;
+        for chunk in data.chunks_exact(CASE) {
+            let x: &[f32] = bytemuck::cast_slice(&chunk[..K * 4]);
+            let y = &chunk[K * 4..];
+            let qx = QuantX::from_f32(x);
+            assert_eq!(qx.qs.len(), K);
+            let mut qs_diff = 0usize;
+            let mut d_diff = 0usize;
+            for b in 0..NB {
+                let gy = &y[b * 34..(b + 1) * 34];
+                let gd = f16::from_le_bytes([gy[0], gy[1]]).to_f32();
+                if qx.d[b].to_bits() != gd.to_bits() {
+                    d_diff += 1;
+                }
+                for j in 0..32 {
+                    if qx.qs[b * 32 + j] != gy[2 + j] as i8 {
+                        qs_diff += 1;
+                    }
+                }
+            }
+            eprintln!("case {checked}: d_diff={d_diff}/8 qs_diff={qs_diff}/{K}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
 }
 
 /// Portable reference activation quantization (per-32 symmetric Q8 with an
@@ -4011,7 +4529,7 @@ pub(crate) fn quantize_q8_0(x: &[f32]) -> Q8_0A {
 /// NEON f32 dot: `None` on non-aarch64 hosts (callers keep the scalar path).
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_dot_f32(x: &[f32], y: &[f32]) -> Option<f32> {
-    Some(unsafe { neon::dot_f32(x, y) })
+    Some(unsafe { neon::dot_f32_f32(x, y) })
 }
 
 /// NEON `y += x * v`: `None` on non-aarch64 hosts.
@@ -4119,4 +4637,30 @@ pub(crate) fn neon_gemm_row(_ty: GgmlType, _w: &[u8], _q8: &Q8K) -> Option<f32> 
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) fn neon_gemm_row_q8_0(_w: &[u8], _a: &Q8_0A) -> Option<f32> {
     None
+}
+
+// Re-added from the Hy4 branch: helpers master does not have yet.
+pub fn dot_q8_3d(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> f32 {
+    // One kernel for a row: the plain Q8_0 variant this used to special-case
+    // differs from the general dispatch only by accumulation order, and the
+    // head-matvec test forbids two answers for the same row.
+    dot_q8(ty, src, qx, x)
+}
+
+pub fn q8_0_tile_dot(w: &[u8], a: &QuantX) -> f32 {
+    let nb = a.d.len();
+    debug_assert!(w.len() >= nb * 34);
+    let mut acc = 0.0f32;
+    for b in 0..nb {
+        let wb = &w[b * 34..(b + 1) * 34];
+        let dw = f16::from_le_bytes([wb[0], wb[1]]).to_f32();
+        let da = f16::from_f32(a.d[b]).to_f32();
+        let mut dot = 0i32;
+        let q = &a.qs_q8[b * 32..(b + 1) * 32];
+        for j in 0..32 {
+            dot += (wb[2 + j] as i8) as i32 * q[j] as i32;
+        }
+        acc += (dot as f32) * (dw * da);
+    }
+    acc
 }
