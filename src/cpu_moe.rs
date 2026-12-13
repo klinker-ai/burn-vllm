@@ -105,7 +105,11 @@ impl QuantX {
         self.bsum.resize(nb, 0.0);
         crate::vec::backend().quantize_into(x, &mut self.qs, &mut self.d, &mut self.bsum);
         for (bi, xc) in x.chunks_exact(32).enumerate() {
-            let inv = if self.d[bi] > 0.0 { 1.0 / self.d[bi] } else { 0.0 };
+            let inv = if self.d[bi] > 0.0 {
+                1.0 / self.d[bi]
+            } else {
+                0.0
+            };
             for (o, &v) in self.qs_q8[bi * 32..(bi + 1) * 32].iter_mut().zip(xc) {
                 *o = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
             }
@@ -1628,7 +1632,6 @@ pub(crate) mod neon {
         }
     }
 
-
     /// Runtime i8mm support for [`q8_0_gemm_tile`].
     #[inline]
     pub fn i8mm_available() -> bool {
@@ -1777,8 +1780,6 @@ pub(crate) mod neon {
         out
     }
 
-
-
     /// One output of llama.cpp's float tinyBLAS (`llamafile_sgemm` F32xF32) --
     /// what a batched prompt with >= 4 activation rows hits for every
     /// F32-weight matmul in the graph (the MoE router, the engram F32
@@ -1803,8 +1804,6 @@ pub(crate) mod neon {
         }
         (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
     }
-
-
 
     /// One output of llama.cpp's tinyBLAS_Q0_ARM Q8_0xQ8_0 matmul -- the kernel
     /// behind every batched (>= 2 activation rows) Q8_0 matmul in the oracle
@@ -1843,7 +1842,6 @@ pub(crate) mod neon {
         }
         (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
     }
-
 
     /// The 2x2 MMLA tile of the oracle's `ggml_vec_dot_q8_0_q8_0` (its nrc = 2
     /// path): llama.cpp routes Q8_0 matmuls with more than one activation row
@@ -1893,7 +1891,6 @@ pub(crate) mod neon {
         (s0, s1)
     }
 
-
     /// ggml's Q8_0 activation quantizer rounds ties to even. With the block
     /// maximum at 127 the scale is exactly 1, so the codes are the values
     /// themselves up to that rounding.
@@ -1911,7 +1908,6 @@ pub(crate) mod neon {
             [127, 4, 6, 6, 126, -4, -6, -126, 0, 0]
         );
     }
-
 
     /// Q8_0 rows against Q8 activations, matching ggml's plain NEON
     /// `ggml_vec_dot_q8_0_q8_0`. This is the kernel used for 3-D weights (which
@@ -1968,7 +1964,6 @@ pub(crate) mod neon {
         }
     }
 
-
     /// ggml `ggml_vec_dot_f32` on NEON: four `float32x4` accumulators over
     /// 16-element blocks with fused multiply-add, a pairwise lane reduction,
     /// then a scalar tail.
@@ -1995,8 +1990,6 @@ pub(crate) mod neon {
             sum
         }
     }
-
-
 
     use super::*;
     use std::arch::aarch64::*;
