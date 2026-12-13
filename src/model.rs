@@ -95,6 +95,8 @@ pub fn reject_kolibri_1_1(g: &Gguf) -> Result<()> {
 enum GdnProj {
     /// Concatenated `[qkv | z | alpha | beta]` projection in a single weight matrix.
     Fused(QWeight),
+    /// Hybrid-quant GDN: `qkv` has a different quant format, but `[z | alpha | beta]` fuse.
+    SemiFused { qkv: QWeight, zab: QWeight },
     Split {
         qkv: QWeight,
         z: QWeight,
@@ -213,6 +215,8 @@ struct GdnW {
 enum AttnProj {
     /// Concatenated `[q | k | v]` projection in a single weight matrix.
     Fused(QWeight),
+    /// Hybrid-quant Attention: `v` has a different quant format, but `[q | k]` fuse.
+    SemiFused { qk: QWeight, v: QWeight },
     Split {
         q: QWeight,
         k: QWeight,
@@ -1295,17 +1299,25 @@ impl Model {
                         let vn = blk(i, "attn_v.weight");
                         let on = blk(i, "attn_output.weight");
                         let w = if keep_resident {
-                            let proj = match try_upload_concat_weights(
+                            let proj = if let Some(fused) = try_upload_concat_weights(
                                 gpu_ref,
                                 &mut session,
                                 &[&qn, &kn, &vn],
                             )? {
-                                Some(fused) => AttnProj::Fused(fused),
-                                None => AttnProj::Split {
+                                AttnProj::Fused(fused)
+                            } else if let Some(qk) =
+                                try_upload_concat_weights(gpu_ref, &mut session, &[&qn, &kn])?
+                            {
+                                AttnProj::SemiFused {
+                                    qk,
+                                    v: upload_weight(gpu_ref, &mut session, &vn)?,
+                                }
+                            } else {
+                                AttnProj::Split {
                                     q: upload_weight(gpu_ref, &mut session, &qn)?,
                                     k: upload_weight(gpu_ref, &mut session, &kn)?,
                                     v: upload_weight(gpu_ref, &mut session, &vn)?,
-                                },
+                                }
                             };
                             AttnWeights::Resident {
                                 proj,
@@ -1339,18 +1351,28 @@ impl Model {
                         let bn = blk(i, "ssm_beta.weight");
                         let on = blk(i, "ssm_out.weight");
                         let w = if keep_resident {
-                            let proj = match try_upload_concat_weights(
+                            let proj = if let Some(fused) = try_upload_concat_weights(
                                 gpu_ref,
                                 &mut session,
                                 &[&qkvn, &zn, &an, &bn],
                             )? {
-                                Some(fused) => GdnProj::Fused(fused),
-                                None => GdnProj::Split {
+                                GdnProj::Fused(fused)
+                            } else if let Some(zab) = try_upload_concat_weights(
+                                gpu_ref,
+                                &mut session,
+                                &[&zn, &an, &bn],
+                            )? {
+                                GdnProj::SemiFused {
+                                    qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
+                                    zab,
+                                }
+                            } else {
+                                GdnProj::Split {
                                     qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
                                     z: upload_weight(gpu_ref, &mut session, &zn)?,
                                     alpha: upload_weight(gpu_ref, &mut session, &an)?,
                                     beta: upload_weight(gpu_ref, &mut session, &bn)?,
-                                },
+                                }
                             };
                             GdnWeights::Resident {
                                 proj,
@@ -1574,7 +1596,7 @@ impl Model {
             tier_counters: TierCounters::default(),
             // Measured crossover (`--bench`, RTX 5050): qmatmul is ~18 us per token on
             // 8192x2048 Q8_0, dequant + GEMM ~1.3 ms flat.
-            gemm_min_m: 80,
+            gemm_min_m: 160,
             clock: 0,
             stats: Stats::default(),
             prof: Prof::new(),
@@ -2198,6 +2220,66 @@ impl Model {
                 );
                 (q, qkv, stride)
             }
+            AttnProj::SemiFused { qk: wqk, v: wv } => {
+                let qk = gpu.linear(wqk, h, t, gm);
+                let v = gpu.linear(wv, h, t, gm);
+                let qg_w = c.n_heads * 2 * c.head_dim;
+                let kv_w = c.n_kv * c.head_dim;
+                let stride = qg_w + kv_w;
+                let q = match self.kv_pool.quant {
+                    KvQuant::F16 => gpu.attn_prep_paged_strided(
+                        &qk,
+                        stride,
+                        &qk,
+                        stride,
+                        qg_w,
+                        &v,
+                        kv_w,
+                        0,
+                        q_norm,
+                        k_norm,
+                        kp,
+                        vp,
+                        &st.page_table_buf,
+                        t,
+                        c.n_heads,
+                        c.n_kv,
+                        c.head_dim,
+                        pos,
+                        KV_PAGE_SIZE,
+                        c.rope_dim,
+                        c.rope_theta,
+                        c.eps,
+                    ),
+                    KvQuant::Q8 => gpu.attn_prep_paged_q8_strided(
+                        &qk,
+                        stride,
+                        &qk,
+                        stride,
+                        qg_w,
+                        &v,
+                        kv_w,
+                        0,
+                        q_norm,
+                        k_norm,
+                        kp,
+                        vp,
+                        ks,
+                        vs,
+                        &st.page_table_buf,
+                        t,
+                        c.n_heads,
+                        c.n_kv,
+                        c.head_dim,
+                        pos,
+                        KV_PAGE_SIZE,
+                        c.rope_dim,
+                        c.rope_theta,
+                        c.eps,
+                    ),
+                };
+                (q, qk, stride)
+            }
             AttnProj::Split {
                 q: wq,
                 k: wk,
@@ -2311,6 +2393,42 @@ impl Model {
                             &all,
                             stride,
                             cdim,
+                            &w.ssm_a,
+                            &w.dt_bias,
+                            &w.norm,
+                            state_ssm,
+                            ssm_snap.as_ref().map(|b| (b, snap_cnt)),
+                            t,
+                            c.ssm_nk,
+                            c.ssm_nv,
+                            c.ssm_dk,
+                            c.eps,
+                        )
+                    }
+                    GdnProj::SemiFused { qkv, zab } => {
+                        let qkv = gpu.linear(qkv, &h, t, gm);
+                        let zab = gpu.linear(zab, &h, t, gm);
+                        let z_dim = c.ssm_nv * c.ssm_dk;
+                        let stride = z_dim + 2 * c.ssm_nv;
+                        let conv = gpu.gdn_conv(
+                            &qkv,
+                            &w.conv_w,
+                            state_conv,
+                            conv_snap.as_ref().map(|b| (b, snap_cnt)),
+                            c.conv_dim(),
+                            t,
+                        );
+                        gpu.gdn_recurrent_strided(
+                            &conv,
+                            &zab,
+                            stride,
+                            z_dim,
+                            &zab,
+                            stride,
+                            z_dim + c.ssm_nv,
+                            &zab,
+                            stride,
+                            0,
                             &w.ssm_a,
                             &w.dt_bias,
                             &w.norm,
@@ -2937,9 +3055,6 @@ impl Model {
             let h2_host: &[f32] =
                 bytemuck::cast_slice(&pack_host[2 * npairs..2 * npairs + t * hidden]);
 
-            // Predict and prefetch layer `li + 1`'s missed experts while layer `li` executes.
-            self.prefetch_next_layer(li, h2_host);
-
             // 2. Partition routed pairs into VRAM-resident hits (GPU) and misses (CPU).
             if t == 1 {
                 let mut hit_desc = [0u32; MOE_MAXM * MOE_DESC];
@@ -2988,10 +3103,11 @@ impl Model {
                     self.run_experts(li, &desc_buf, hit_tiles, 1, h2, &act, &y);
                 }
 
-                // 4. Compute missed experts on CPU (streaming from RAM cache / disk) while
-                //    GPU runs shared + hit experts.
+                // 4. Overlap next-layer router lookahead + CPU missed-expert compute with the
+                //    already-enqueued GPU shared + hit experts.
                 if n_miss > 0 {
                     self.gpu.flush();
+                    self.prefetch_next_layer(li, h2_host);
                     let st = &self.moes[li].experts;
                     let fetched: Vec<ExpertBytes<'_>> = (0..n_miss)
                         .map(|i| {
@@ -3064,6 +3180,7 @@ impl Model {
                         ne + 1,
                         ne,
                     );
+                    self.prefetch_next_layer(li, h2_host);
                 }
                 return Ok(());
             }
