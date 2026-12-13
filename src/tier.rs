@@ -64,17 +64,17 @@ pub fn gpu_expert_slice_bytes(ty: GgmlType, per_numel: usize) -> usize {
     (w0 + w1) * 4
 }
 
-/// Adaptive VRAM reserve (in bytes) scaled to total card VRAM, matching PolyStrata's
-/// `low_vram_rules.hpp` so 4–12 GiB cards keep more slots for experts without starving scratch.
+/// Adaptive VRAM reserve (in bytes) for CUDA/wgpu driver context, CubeCL slab fragmentation,
+/// JIT kernel code, and transient prefill/decode activation buffers.
 pub fn auto_vram_reserve(total_vram_bytes: u64) -> u64 {
     if total_vram_bytes <= (5 * GIB + 512 * MIB) {
-        256 * MIB
-    } else if total_vram_bytes <= (8 * GIB + 512 * MIB) {
-        384 * MIB
-    } else if total_vram_bytes <= (12 * GIB + 512 * MIB) {
-        512 * MIB
-    } else {
         640 * MIB
+    } else if total_vram_bytes <= (8 * GIB + 512 * MIB) {
+        1280 * MIB
+    } else if total_vram_bytes <= (12 * GIB + 512 * MIB) {
+        1536 * MIB
+    } else {
+        2048 * MIB
     }
 }
 
@@ -414,9 +414,13 @@ pub fn plan_ram_expert_budget(
     available_ram: Option<u64>,
     total_expert_bytes: u64,
     vram_expert_bytes: u64,
+    needs_ram_cache: bool,
 ) -> usize {
     let complement = total_expert_bytes.saturating_sub(vram_expert_bytes);
     if complement == 0 {
+        return 0;
+    }
+    if requested.is_none() && !needs_ram_cache {
         return 0;
     }
     let raw = match requested {
@@ -566,31 +570,60 @@ struct CacheEntry {
     prefetched: bool,
 }
 
+const RAM_CACHE_SHARDS: usize = 16;
+
 struct RamCacheInner {
     entries: HashMap<(usize, usize), CacheEntry>,
+    order: std::collections::VecDeque<(u64, (usize, usize))>,
     used_bytes: usize,
     clock: u64,
     evictions: u64,
 }
 
-/// Thread-safe, byte-bounded host-RAM LRU cache for non-VRAM experts (Tier 1).
-/// Shared across all MoE layers and safe for concurrent access from compute and I/O threads.
+/// Sharded, byte-bounded host-RAM O(1)-LRU cache for non-VRAM experts (Tier 1).
+/// Sharding by layer avoids lock contention between layer `li` decode reads and layer `li+1`
+/// background prefetch inserts, and evicted blobs are dropped outside the mutex.
 pub struct RamExpertCache {
     budget_bytes: usize,
-    inner: Mutex<RamCacheInner>,
+    shard_budget: usize,
+    shards: Vec<Mutex<RamCacheInner>>,
 }
 
 impl RamExpertCache {
     pub fn new(budget_bytes: usize) -> Self {
+        let n_shards = if budget_bytes == 0 {
+            0
+        } else if budget_bytes < 64 * MIB as usize {
+            1
+        } else {
+            RAM_CACHE_SHARDS
+        };
+        let shard_budget = if n_shards > 0 {
+            budget_bytes / n_shards
+        } else {
+            0
+        };
+        let shards = (0..n_shards)
+            .map(|_| {
+                Mutex::new(RamCacheInner {
+                    entries: HashMap::new(),
+                    order: std::collections::VecDeque::new(),
+                    used_bytes: 0,
+                    clock: 0,
+                    evictions: 0,
+                })
+            })
+            .collect();
         Self {
             budget_bytes,
-            inner: Mutex::new(RamCacheInner {
-                entries: HashMap::new(),
-                used_bytes: 0,
-                clock: 0,
-                evictions: 0,
-            }),
+            shard_budget,
+            shards,
         }
+    }
+
+    #[inline]
+    fn shard(&self, layer: usize) -> &Mutex<RamCacheInner> {
+        &self.shards[layer % self.shards.len()]
     }
 
     pub fn budget_bytes(&self) -> usize {
@@ -598,22 +631,35 @@ impl RamExpertCache {
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.inner.lock().unwrap().used_bytes
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap().used_bytes)
+            .sum()
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().entries.len()
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap().entries.len())
+            .sum()
     }
 
     pub fn evictions(&self) -> u64 {
-        self.inner.lock().unwrap().evictions
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap().evictions)
+            .sum()
     }
 
     pub fn contains(&self, layer: usize, expert: usize) -> bool {
         if self.budget_bytes == 0 {
             return false;
         }
-        self.inner.lock().unwrap().entries.contains_key(&(layer, expert))
+        self.shard(layer)
+            .lock()
+            .unwrap()
+            .entries
+            .contains_key(&(layer, expert))
     }
 
     /// Look up `(layer, expert)` in RAM cache. Returns `(blob, was_prefetch_hit)` on hit.
@@ -621,53 +667,62 @@ impl RamExpertCache {
         if self.budget_bytes == 0 {
             return None;
         }
-        let mut g = self.inner.lock().unwrap();
-        g.clock += 1;
-        let now = g.clock;
-        let entry = g.entries.get_mut(&(layer, expert))?;
-        entry.last_used = now;
-        let was_pf = entry.prefetched;
-        entry.prefetched = false;
-        Some((Arc::clone(&entry.blob), was_pf))
+        let mut g = self.shard(layer).lock().unwrap();
+        let now = g.clock + 1;
+        let (blob, was_pf) = {
+            let entry = g.entries.get_mut(&(layer, expert))?;
+            entry.last_used = now;
+            let pf = entry.prefetched;
+            entry.prefetched = false;
+            (Arc::clone(&entry.blob), pf)
+        };
+        g.clock = now;
+        g.order.push_back((now, (layer, expert)));
+        Some((blob, was_pf))
     }
 
-    /// Insert `blob` into the RAM cache, evicting LRU entries as needed to stay within
-    /// `budget_bytes`. Returns `false` if `budget_bytes == 0` or `blob` exceeds the budget.
+    /// Insert `blob` into the RAM cache, evicting LRU entries in O(1) amortized time to stay
+    /// within the shard budget. Evicted blobs are dropped outside the lock.
     pub fn insert(&self, layer: usize, expert: usize, blob: Arc<ExpertBlob>, prefetched: bool) -> bool {
         let size = blob.byte_len();
-        if self.budget_bytes == 0 || size > self.budget_bytes {
+        if self.budget_bytes == 0 || size > self.shard_budget {
             return false;
         }
-        let mut g = self.inner.lock().unwrap();
-        g.clock += 1;
-        let now = g.clock;
-        if let Some(existing) = g.entries.get_mut(&(layer, expert)) {
-            existing.last_used = now;
-            return true;
-        }
-        while g.used_bytes + size > self.budget_bytes {
-            let victim = g
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(&k, _)| k);
-            let Some(vk) = victim else {
-                break;
-            };
-            if let Some(removed) = g.entries.remove(&vk) {
-                g.used_bytes = g.used_bytes.saturating_sub(removed.blob.byte_len());
-                g.evictions += 1;
+        let mut to_drop: Vec<Arc<ExpertBlob>> = Vec::new();
+        {
+            let mut g = self.shard(layer).lock().unwrap();
+            let now = g.clock + 1;
+            let key = (layer, expert);
+            if let Some(existing) = g.entries.get_mut(&key) {
+                existing.last_used = now;
+                g.clock = now;
+                g.order.push_back((now, key));
+                return true;
             }
+            while g.used_bytes + size > self.shard_budget {
+                let Some((ts, vk)) = g.order.pop_front() else {
+                    break;
+                };
+                let is_live = g.entries.get(&vk).is_some_and(|e| e.last_used == ts);
+                if is_live && let Some(removed) = g.entries.remove(&vk) {
+                    g.used_bytes = g.used_bytes.saturating_sub(removed.blob.byte_len());
+                    g.evictions += 1;
+                    to_drop.push(removed.blob);
+                }
+            }
+            g.clock = now;
+            g.used_bytes += size;
+            g.entries.insert(
+                key,
+                CacheEntry {
+                    blob,
+                    last_used: now,
+                    prefetched,
+                },
+            );
+            g.order.push_back((now, key));
         }
-        g.used_bytes += size;
-        g.entries.insert(
-            (layer, expert),
-            CacheEntry {
-                blob,
-                last_used: now,
-                prefetched,
-            },
-        );
+        drop(to_drop);
         true
     }
 
@@ -756,10 +811,10 @@ Buffers:          512000 kB
 
     #[test]
     fn low_vram_rules_allow_zero_slots_and_scale_reserve() {
-        assert_eq!(auto_vram_reserve(4 * GIB), 256 * MIB);
-        assert_eq!(auto_vram_reserve(8 * GIB), 384 * MIB);
-        assert_eq!(auto_vram_reserve(12 * GIB), 512 * MIB);
-        assert_eq!(auto_vram_reserve(24 * GIB), 640 * MIB);
+        assert_eq!(auto_vram_reserve(4 * GIB), 640 * MIB);
+        assert_eq!(auto_vram_reserve(8 * GIB), 1280 * MIB);
+        assert_eq!(auto_vram_reserve(12 * GIB), 1536 * MIB);
+        assert_eq!(auto_vram_reserve(24 * GIB), 2048 * MIB);
 
         // Tight VRAM lands cleanly on 0 slots instead of forcing topk slots and OOMing.
         assert_eq!(choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, None), 0);
@@ -790,9 +845,10 @@ Buffers:          512000 kB
         assert!(resolve_disk_streaming(DiskIoMode::Pread, 1 * GIB, Some(64 * GIB)));
         assert!(!resolve_disk_streaming(DiskIoMode::Mmap, 100 * GIB, Some(16 * GIB)));
 
-        // RAM budget leaves headroom and respects explicit 0.
-        assert_eq!(plan_ram_expert_budget(Some(0), Some(32 * GIB), 30 * GIB, 2 * GIB), 0);
-        let auto = plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB);
+        // RAM budget leaves headroom, respects explicit 0, and stays 0 on zero-copy mmap.
+        assert_eq!(plan_ram_expert_budget(Some(0), Some(32 * GIB), 30 * GIB, 2 * GIB, true), 0);
+        assert_eq!(plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, false), 0);
+        let auto = plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, true);
         assert!(auto > 0 && auto <= (28 * GIB) as usize);
     }
 
