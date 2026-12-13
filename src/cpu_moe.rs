@@ -4933,7 +4933,6 @@ pub fn q8_0_tile_dot(w: &[u8], a: &QuantX) -> f32 {
 }
 
 // Re-added from the merged branch: items missing from this side.
-#[cfg(target_arch = "aarch64")]
 /// The single-row DotProd kernel for `ty`, resolved once. `None` means the
 /// caller must keep using [`dot_q8`]'s portable dispatch.
 pub(crate) fn row_dot_kernel(ty: GgmlType) -> Option<unsafe fn(&[u8], &QuantX) -> f32> {
