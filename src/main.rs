@@ -24,6 +24,7 @@ mod mc_eval;
 mod model;
 mod olala;
 mod olmicro;
+mod prefetch;
 mod q8k;
 mod quant;
 mod qwen35;
