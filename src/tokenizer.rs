@@ -220,7 +220,6 @@ impl Tokenizer {
             is_special,
             byte_to_char,
             char_to_byte,
-            pre: Regex::new(pre_pattern)?,
             pre: pre_regexes,
             ignore_merges,
             eos,
