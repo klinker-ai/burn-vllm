@@ -467,6 +467,7 @@ pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
         }
     }
     if !filtered() {
+        native_4bit_f16_test(gpu, &mut rng)?;
         slot_write_test(gpu)?;
         if g.tensor("blk.0.ffn_gate_exps.weight").is_ok() {
             moe_test(gpu, g, &mut rng)?;
@@ -484,6 +485,63 @@ pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
 
 /// Partial writes into a slot pool must leave every other slot intact (wgpu copies the
 /// whole bound range of the destination handle).
+/// Synthetic GPU kernel parity tests for native Q4_0, IQ4_NL, and F16 dequant, qmatmul,
+/// and fused linear_swiglu.
+fn native_4bit_f16_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
+    let (rows, k) = (130usize, 512usize);
+    for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::F16] {
+        let (be, bb) = ty.block();
+        let nb = (rows * k) / be;
+        let mut raw = vec![0u8; nb * bb];
+        for i in 0..raw.len() {
+            raw[i] = ((rng.f() * 0.5 + 0.5) * 255.0) as u8;
+            // Keep f16 scales/values finite and well-scaled (non-NaN/Inf).
+            if matches!(ty, GgmlType::Q4_0 | GgmlType::Iq4Nl) {
+                if i % bb == 1 {
+                    let s = half::f16::from_f32(rng.f() * 0.25).to_le_bytes();
+                    raw[i - 1] = s[0];
+                    raw[i] = s[1];
+                }
+            } else if i % 2 == 1 {
+                let s = half::f16::from_f32(rng.f()).to_le_bytes();
+                raw[i - 1] = s[0];
+                raw[i] = s[1];
+            }
+        }
+        let mut wf = vec![0f32; rows * k];
+        quant::dequant(ty, &raw, &mut wf)?;
+        let w = qweight(gpu, ty, &raw, rows, k);
+        check(
+            &format!("{ty} dequant"),
+            &gpu.read_f32(&gpu.dequant(&w)),
+            &wf,
+            1e-6,
+        )?;
+        for m in [1usize, 3] {
+            let x = rng.vec(m * k);
+            let want = cpu_matmul(&wf, &x, rows, k, m);
+            let xb = gpu.upload_f32(&x);
+            let out = gpu.alloc(m * rows);
+            gpu.qmatmul(&w, &xb, m, &out, false);
+            check(&format!("{ty} qmatmul m={m}"), &gpu.read_f32(&out), &want, 1e-4)?;
+            if matches!(ty, GgmlType::Q4_0 | GgmlType::Iq4Nl) {
+                let got = gpu.linear_swiglu(&w, &w, &xb, m, 80);
+                let want_sw: Vec<f32> = want
+                    .iter()
+                    .map(|&v| v / (1.0 + (-v).exp()) * v)
+                    .collect();
+                check(
+                    &format!("{ty} linear_swiglu m={m}"),
+                    &gpu.read_f32(&got),
+                    &want_sw,
+                    1e-4,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn slot_write_test(gpu: &Gpu) -> Result<()> {
     let (per, slots) = (1usize << 12, 6usize);
     let pool = gpu.alloc(per * slots);
@@ -567,7 +625,7 @@ fn moe_test(gpu: &Gpu, g: &Gguf, rng: &mut Rng) -> Result<()> {
             let f = quant::gpu_fmt(ty);
             let numel = inter * hidden;
             let w0p = quant::fmt::w0_words(f, numel);
-            let w1p = if matches!(f, quant::fmt::Q8_0 | quant::fmt::MXFP4) {
+            let w1p = if quant::fmt::has_per_block_w1(f) {
                 quant::fmt::w1_words(f, numel)
             } else {
                 0

@@ -56,7 +56,7 @@ pub fn gpu_tensor_bytes(ty: GgmlType, numel: usize) -> usize {
 pub fn gpu_expert_slice_bytes(ty: GgmlType, per_numel: usize) -> usize {
     let f = quant::gpu_fmt(ty);
     let w0 = fmt::w0_words(f, per_numel);
-    let w1 = if matches!(f, fmt::Q8_0 | fmt::MXFP4) {
+    let w1 = if fmt::has_per_block_w1(f) {
         fmt::w1_words(f, per_numel)
     } else {
         0
@@ -826,11 +826,14 @@ Buffers:          512000 kB
 
     #[test]
     fn gpu_tensor_bytes_accounts_for_f32_expansion() {
-        // IQ4_NL expands to F32 on GPU (4 bytes/elem), much larger than ~0.56 bytes/elem on disk.
-        assert_eq!(gpu_tensor_bytes(GgmlType::Iq4Nl, 1024), 1024 * 4 + 4);
-        // MXFP4 stays compact on GPU (4 words w0 + 1/4 word w1 per 32 elems).
-        let mxfp4 = gpu_tensor_bytes(GgmlType::Mxfp4, 1024);
-        assert!(mxfp4 < 1024);
+        // Formats without a native GPU kernel (e.g. Q5_1) expand to F32 on GPU (4 bytes/elem).
+        assert_eq!(gpu_tensor_bytes(GgmlType::Q5_1, 1024), 1024 * 4 + 4);
+        // Native 4-bit GPU formats (MXFP4, Q4_0, IQ4_NL) stay compact (~0.56 bytes/elem).
+        assert!(gpu_tensor_bytes(GgmlType::Mxfp4, 1024) < 1024);
+        assert!(gpu_tensor_bytes(GgmlType::Q4_0, 1024) < 1024);
+        assert!(gpu_tensor_bytes(GgmlType::Iq4Nl, 1024) < 1024);
+        // Native F16 stays 2 bytes/elem instead of expanding to F32.
+        assert_eq!(gpu_tensor_bytes(GgmlType::F16, 1024), 1024 * 2 + 4);
     }
 
     #[test]
