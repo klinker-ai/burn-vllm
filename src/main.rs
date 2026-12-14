@@ -770,6 +770,11 @@ fn main() -> Result<()> {
                 "bienenelfe1: {dispatches} pool dispatches in {pool_secs:.2}s of {secs:.2}s ({share:.0}%), {:.2}s serial",
                 (secs - pool_secs).max(0.0)
             );
+            for (name, part) in bienenelfe::serial_stats() {
+                if part > 0.0 {
+                    eprintln!("bienenelfe1:   {name:<16} {part:7.2}s");
+                }
+            }
         }
         return Ok(());
     }

@@ -724,6 +724,7 @@ fn prepare_act(ty: GgmlType, x: &[f32], cols: usize, n: usize) -> Act {
     if ty == GgmlType::F32 {
         return Act::F32;
     }
+    let _tq = SectionGuard(SEC_QUANT, mark());
     let mode = std::env::var("BIENENELFE_DOT").unwrap_or_default();
     if mode == "q8_32" {
         let qxs: Vec<QuantX> = (0..n)
@@ -1221,6 +1222,72 @@ pub fn pool_stats() -> (u64, f64) {
     rowpool::stats()
 }
 
+/// Serial sections of the forward, broken down by `BURN_POOL_STATS`.
+const SERIAL_SECTIONS: [&str; 7] = [
+    "norms",
+    "rope",
+    "kv push",
+    "attention",
+    "activation quant",
+    "moe regroup",
+    "moe staging",
+];
+static SERIAL_NANOS: [std::sync::atomic::AtomicU64; SERIAL_SECTIONS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SERIAL_SECTIONS.len()];
+const SEC_NORMS: usize = 0;
+const SEC_ROPE: usize = 1;
+const SEC_KV_PUSH: usize = 2;
+const SEC_ATTN: usize = 3;
+const SEC_QUANT: usize = 4;
+#[allow(dead_code)]
+const SEC_MOE_REGROUP: usize = 5;
+#[allow(dead_code)]
+const SEC_MOE_STAGE: usize = 6;
+
+fn serial_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("BURN_POOL_STATS").is_some())
+}
+
+/// Start a section timer, or `None` when the stats are off.
+#[must_use]
+fn mark() -> Option<std::time::Instant> {
+    serial_stats_enabled().then(std::time::Instant::now)
+}
+
+/// Add a section's elapsed time to its total.
+fn end(section: usize, t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        SERIAL_NANOS[section].fetch_add(
+            t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// Adds a section's elapsed time on drop, so early returns are counted too.
+struct SectionGuard(usize, Option<std::time::Instant>);
+
+impl Drop for SectionGuard {
+    fn drop(&mut self) {
+        end(self.0, self.1);
+    }
+}
+
+/// `(section name, seconds)` for every serial section since process start.
+pub fn serial_stats() -> Vec<(&'static str, f64)> {
+    SERIAL_SECTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                *name,
+                SERIAL_NANOS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1.0e9,
+            )
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Trace
 // ---------------------------------------------------------------------------
@@ -1476,6 +1543,7 @@ impl<'a> Model<'a> {
         let an = self.f32_vec(&format!("{b}attn_norm.weight"))?;
         let mut norm_all = vec![0.0f32; hidden * n];
         let mut attn_norm = vec![0.0f32; hidden * n];
+        let tnorms = mark();
         for t in 0..n {
             let off = t * hidden;
             let r = rms_norm_unweighted(&x[off..off + hidden], eps);
@@ -1484,6 +1552,7 @@ impl<'a> Model<'a> {
                 attn_norm[off + i] = r[i] * an[i];
             }
         }
+        end(SEC_NORMS, tnorms);
         trace.rec(&format!("norm-{il}"), &norm_all);
         trace.rec(&format!("attn_norm-{il}"), &attn_norm);
 
@@ -1511,6 +1580,7 @@ impl<'a> Model<'a> {
         let mut qn = vec![0.0f32; q_dim * n];
         let mut k_norm = vec![0.0f32; kv_dim * n];
         let mut kn = vec![0.0f32; kv_dim * n];
+        let tnorms = mark();
         for t in 0..n {
             for h in 0..n_heads {
                 let off = t * q_dim + h * hd;
@@ -1529,6 +1599,7 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        end(SEC_NORMS, tnorms);
         trace.rec(&format!("norm-{il}"), &q_norm);
         trace.rec(&format!("norm-{il}"), &k_norm);
 
@@ -1540,6 +1611,7 @@ impl<'a> Model<'a> {
         let mut qr = qn.clone();
         let mut kr = kn.clone();
         if swa {
+            let trope = mark();
             let half = cfg.rope_dim / 2;
             let mut trig = vec![(0.0f32, 0.0f32); n * half];
             for t in 0..n {
@@ -1559,6 +1631,7 @@ impl<'a> Model<'a> {
                     rope_apply(&mut kr[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd], tr);
                 }
             }
+            end(SEC_ROPE, trope);
         }
         // For NoPE layers the weighted norm tensor itself is named Qcur_rope.
         trace.rec(&format!("Qcur_rope-{il}"), &qr);
@@ -1569,6 +1642,7 @@ impl<'a> Model<'a> {
         // patterns so the attention dot sees exactly the reference's values.
         let window = cfg.sliding_window;
         let slot = &mut st.kv[il];
+        let tkv = mark();
         for t in 0..n {
             let mut krow = vec![0u16; kv_dim];
             f32_to_f16_bits(&kr[t * kv_dim..(t + 1) * kv_dim], &mut krow);
@@ -1577,10 +1651,12 @@ impl<'a> Model<'a> {
             f32_to_f16_bits(&v[t * v_dim..(t + 1) * v_dim], &mut vrow);
             slot.values.push_back(vrow);
         }
+        end(SEC_KV_PUSH, tkv);
         let base_abs = (p0 + n) - slot.keys.len();
         // Attention for this batch sees the whole cache; trim the sliding window
         // only afterwards so early tokens in the batch still see their window.
         let kqv = {
+            let tattn = mark();
             use rayon::prelude::*;
             let slot = &*slot;
             let mut out = vec![0.0f32; q_dim * n];
@@ -1631,6 +1707,7 @@ impl<'a> Model<'a> {
                     row[h * vd..(h + 1) * vd].copy_from_slice(&vkq);
                 }
             });
+            end(SEC_ATTN, tattn);
             out
         };
         if swa {
@@ -1648,6 +1725,7 @@ impl<'a> Model<'a> {
         let apn = self.f32_vec(&format!("{b}post_attention_norm.weight"))?;
         let mut norm_all = vec![0.0f32; hidden * n];
         let mut attn_post = vec![0.0f32; hidden * n];
+        let tnorms = mark();
         for t in 0..n {
             let off = t * hidden;
             let r = rms_norm_unweighted(&attn_out[off..off + hidden], eps);
@@ -1657,6 +1735,7 @@ impl<'a> Model<'a> {
             }
         }
         trace.rec(&format!("norm-{il}"), &norm_all);
+        end(SEC_NORMS, tnorms);
         trace.rec(&format!("attn_post_norm-{il}"), &attn_post);
 
         // The last layer only keeps the output rows (llama.cpp `inp_out_ids`).
@@ -1679,6 +1758,7 @@ impl<'a> Model<'a> {
         let ffn_w = self.f32_vec(&format!("{b}ffn_norm.weight"))?;
         let mut norm_all = vec![0.0f32; hidden * keep];
         let mut ffn_norm = vec![0.0f32; hidden * keep];
+        let tnorms = mark();
         for t in 0..keep {
             let off = t * hidden;
             let r = rms_norm_unweighted(&ffn_inp[off..off + hidden], eps);
@@ -1688,6 +1768,7 @@ impl<'a> Model<'a> {
             }
         }
         trace.rec(&format!("norm-{il}"), &norm_all);
+        end(SEC_NORMS, tnorms);
         trace.rec(&format!("ffn_norm-{il}"), &ffn_norm);
 
         // --- routed MoE + shared expert -----------------------------------------
@@ -1697,6 +1778,7 @@ impl<'a> Model<'a> {
         // --- FFN post-norm and residual ----------------------------------------
         let pfn = self.f32_vec(&format!("{b}post_ffw_norm.weight"))?;
         let mut norm_all = vec![0.0f32; hidden * keep];
+        let tnorms = mark();
         for t in 0..keep {
             let off = t * hidden;
             let r = rms_norm_unweighted(&cur[off..off + hidden], eps);
@@ -1705,6 +1787,7 @@ impl<'a> Model<'a> {
                 cur[off + i] = r[i] * pfn[i];
             }
         }
+        end(SEC_NORMS, tnorms);
         trace.rec(&format!("norm-{il}"), &norm_all);
         for t in 0..keep {
             let off = t * hidden;
@@ -1755,6 +1838,7 @@ impl<'a> Model<'a> {
         };
 
         // Per-token gating, selection and (expert, weight) list.
+        let tgroup = mark();
         let mut selected: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n);
         for t in 0..n {
             let logits = &logits_all[t * ne..(t + 1) * ne];
@@ -1818,6 +1902,7 @@ impl<'a> Model<'a> {
             })
             .collect();
 
+        end(SEC_MOE_REGROUP, tgroup);
         // gate/up of every used expert and of the shared expert: one dispatch.
         let mut gu_specs = Vec::with_capacity(2 * used.len() + 2);
         for (i, &e) in used.iter().enumerate() {
@@ -1830,6 +1915,7 @@ impl<'a> Model<'a> {
 
         // SwiGLU per (expert, token) and for the shared expert, remembering
         // where each (token, slot) landed for the down pass.
+        let tact = mark();
         let mut dact: Vec<Vec<f32>> = Vec::with_capacity(used.len());
         let mut place = vec![(0usize, 0usize); n * k];
         for (i, &e) in used.iter().enumerate() {
@@ -1852,6 +1938,7 @@ impl<'a> Model<'a> {
             *sa = silu(g) * u;
         }
 
+        end(SEC_MOE_STAGE, tact);
         // Down projection of every used expert and of the shared expert: one dispatch.
         let mut down_specs = Vec::with_capacity(used.len() + 1);
         for (i, &e) in used.iter().enumerate() {
@@ -1861,6 +1948,7 @@ impl<'a> Model<'a> {
         let down = dispatch_specs(&down_specs)?;
 
         // Accumulate the selected experts in top-k order, then the shared one.
+        let tacc = mark();
         let mut moe_out = vec![0.0f32; hidden * n];
         for t in 0..n {
             for (kk, sel) in selected[t].iter().enumerate() {
@@ -1872,6 +1960,7 @@ impl<'a> Model<'a> {
                 }
             }
         }
+        end(SEC_MOE_STAGE, tacc);
         if tracing {
             let mut gate_all = vec![0.0f32; ff * k * n];
             let mut up_all = vec![0.0f32; ff * k * n];
