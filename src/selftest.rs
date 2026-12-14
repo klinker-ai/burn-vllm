@@ -70,12 +70,7 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         let Ok(t) = g.tensor(name) else {
             continue;
         };
-        let label = format!(
-            "qmatmul {} {}x{} ({tag}) m=1",
-            t.ty,
-            t.dims[1],
-            t.dims[0]
-        );
+        let label = format!("qmatmul {} {}x{} ({tag}) m=1", t.ty, t.dims[1], t.dims[0]);
         if !selected(&label) {
             continue;
         }
@@ -152,7 +147,11 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
     }
     // Mixer shapes follow the loaded checkpoint when it is a qwen35 model.
     let (hidden, nh, nkv, hd, nk, nv, dk) = lm_loader::Qwen35Config::from_gguf(g)
-        .map(|c| (c.hidden, c.n_heads, c.n_kv, c.head_dim, c.ssm_nk, c.ssm_nv, c.ssm_dk))
+        .map(|c| {
+            (
+                c.hidden, c.n_heads, c.n_kv, c.head_dim, c.ssm_nk, c.ssm_nv, c.ssm_dk,
+            )
+        })
         .unwrap_or((2048, 16, 2, 256, 16, 32, 128));
     let h = gpu.upload_f32(&rng.vec(hidden));
     let nw = gpu.upload_f32(&rng.vec(hidden));
@@ -562,13 +561,15 @@ fn native_4bit_f16_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
             let xb = gpu.upload_f32(&x);
             let out = gpu.alloc(m * rows);
             gpu.qmatmul(&w, &xb, m, &out, false);
-            check(&format!("{ty} qmatmul m={m}"), &gpu.read_f32(&out), &want, 1e-4)?;
+            check(
+                &format!("{ty} qmatmul m={m}"),
+                &gpu.read_f32(&out),
+                &want,
+                1e-4,
+            )?;
             if matches!(ty, GgmlType::Q4_0 | GgmlType::Iq4Nl) {
                 let got = gpu.linear_swiglu(&w, &w, &xb, m, 80);
-                let want_sw: Vec<f32> = want
-                    .iter()
-                    .map(|&v| v / (1.0 + (-v).exp()) * v)
-                    .collect();
+                let want_sw: Vec<f32> = want.iter().map(|&v| v / (1.0 + (-v).exp()) * v).collect();
                 check(
                     &format!("{ty} linear_swiglu m={m}"),
                     &gpu.read_f32(&got),
@@ -1402,8 +1403,12 @@ fn radix_test(gpu: &Gpu) -> Result<()> {
     // Also verify host-RAM Radix KV offload + restore round-trip on a tiny 2-page VRAM pool.
     let mut tiny_pool = KvPool::new_with_quant(gpu, 1, 2, 2, 256, KvQuant::Q8);
     let mut off_radix = RadixTree::with_host_offload(4, 16 << 20);
-    let pa = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
-    let pb = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
+    let pa = tiny_pool
+        .alloc_page_with_offload(gpu, &mut off_radix)
+        .unwrap();
+    let pb = tiny_pool
+        .alloc_page_with_offload(gpu, &mut off_radix)
+        .unwrap();
     let prefix: Vec<u32> = (1000..1032).collect();
     off_radix.insert_prefix(
         &prefix,
@@ -1414,8 +1419,12 @@ fn radix_test(gpu: &Gpu) -> Result<()> {
     tiny_pool.unpin(pa);
     tiny_pool.unpin(pb);
     // Allocating 2 fresh pages forces offloading `prefix` to host RAM.
-    let pc = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
-    let pd = tiny_pool.alloc_page_with_offload(gpu, &mut off_radix).unwrap();
+    let pc = tiny_pool
+        .alloc_page_with_offload(gpu, &mut off_radix)
+        .unwrap();
+    let pd = tiny_pool
+        .alloc_page_with_offload(gpu, &mut off_radix)
+        .unwrap();
     ensure!(off_radix.host_offloads == 1, "expected host offload");
     tiny_pool.unpin(pc);
     tiny_pool.unpin(pd);
@@ -1423,7 +1432,10 @@ fn radix_test(gpu: &Gpu) -> Result<()> {
     let mut q = prefix.clone();
     q.push(42);
     let m = off_radix.match_prefix_with_restore(&q, &mut tiny_pool, gpu, true, true);
-    ensure!(m.matched_tokens == 32 && off_radix.host_restores == 1, "expected host restore");
+    ensure!(
+        m.matched_tokens == 32 && off_radix.host_restores == 1,
+        "expected host restore"
+    );
     for p in m.pages {
         tiny_pool.unpin(p);
     }

@@ -218,14 +218,24 @@ mod os_hints {
         }
         // SAFETY: `fd` is an open file descriptor owned by `file`.
         unsafe {
-            let _ = posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, POSIX_FADV_WILLNEED);
+            let _ = posix_fadvise(
+                file.as_raw_fd(),
+                offset as i64,
+                len as i64,
+                POSIX_FADV_WILLNEED,
+            );
         }
     }
 
     pub fn fadvise_dontneed(file: &File, offset: usize, len: usize) {
         // SAFETY: `fd` is an open file descriptor owned by `file`. `len == 0` means to EOF.
         unsafe {
-            let _ = posix_fadvise(file.as_raw_fd(), offset as i64, len as i64, POSIX_FADV_DONTNEED);
+            let _ = posix_fadvise(
+                file.as_raw_fd(),
+                offset as i64,
+                len as i64,
+                POSIX_FADV_DONTNEED,
+            );
         }
     }
 
@@ -284,10 +294,16 @@ fn read_exact_at_file(file: &File, offset: usize, dst: &mut [u8]) -> std::io::Re
 }
 
 enum ShardBacking {
-    Mmap { mmap: Mmap, file: Arc<File> },
+    Mmap {
+        mmap: Mmap,
+        file: Arc<File>,
+    },
     /// Pure file-descriptor streaming (no `mmap`): reads tensor ranges via lock-free `pread`
     /// without mapping the whole model into virtual address space.
-    File { file: Arc<File>, len: usize },
+    File {
+        file: Arc<File>,
+        len: usize,
+    },
     Owned(Vec<u8>),
 }
 
@@ -385,7 +401,9 @@ fn discover_shard_paths(path: &Path, split_count: u64) -> Option<Vec<PathBuf>> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut paths = Vec::with_capacity(split_count as usize);
     for k in 1..=split_count {
-        let candidate = dir.join(format!("{prefix}-{k:0idx_w$}-of-{split_count:0cnt_w$}.gguf"));
+        let candidate = dir.join(format!(
+            "{prefix}-{k:0idx_w$}-of-{split_count:0cnt_w$}.gguf"
+        ));
         if !candidate.is_file() {
             return None;
         }
@@ -1246,9 +1264,9 @@ impl Gguf {
     /// Raw encoded bytes for `info` (requires mmap or owned backing; use [`Self::read_tensor_bytes`]
     /// or [`Self::read_range_into`] when opened via [`Self::open_streaming`]).
     pub fn bytes(&self, info: &TensorInfo) -> &[u8] {
-        let slice = self.shards[info.shard_idx]
-            .as_slice()
-            .expect("Gguf::bytes called on a file-streamed GGUF; use read_tensor_bytes/read_range_into");
+        let slice = self.shards[info.shard_idx].as_slice().expect(
+            "Gguf::bytes called on a file-streamed GGUF; use read_tensor_bytes/read_range_into",
+        );
         &slice[info.offset..info.offset + info.nbytes]
     }
 
@@ -1356,13 +1374,13 @@ impl Gguf {
 
     /// Dequantize tensor `info` into a `Vec<f32>`.
     pub fn dequant_tensor(&self, info: &TensorInfo) -> std::result::Result<Vec<f32>, LayoutError> {
-        let raw = self.read_tensor_all(info).map_err(|_| {
-            LayoutError::BufferLengthMismatch {
+        let raw = self
+            .read_tensor_all(info)
+            .map_err(|_| LayoutError::BufferLengthMismatch {
                 ty: info.ty,
                 expected_bytes: info.nbytes,
                 actual_bytes: 0,
-            }
-        })?;
+            })?;
         dequant_to_vec(info.ty, &raw, info.numel() as usize)
     }
 
@@ -2054,10 +2072,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "burn_vllm_sharded_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("burn_vllm_sharded_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p1 = dir.join("model-00001-of-00002.gguf");
         let p2 = dir.join("model-00002-of-00002.gguf");
@@ -2108,7 +2124,10 @@ mod tests {
             let mut slice_buf = [0u8; 8];
             g.read_range_into(tb, 4, &mut slice_buf).unwrap();
             assert_eq!(&slice_buf, &b_bytes[4..12]);
-            assert_eq!(g.read_tensor_bytes(tb, 8, 8).unwrap().as_ref(), &b_bytes[8..16]);
+            assert_eq!(
+                g.read_tensor_bytes(tb, 8, 8).unwrap().as_ref(),
+                &b_bytes[8..16]
+            );
 
             // Out-of-bounds slice read must return TensorOutOfBounds.
             assert!(matches!(
@@ -2125,7 +2144,10 @@ mod tests {
 
         let gs = Gguf::open_streaming(&p1).unwrap();
         assert!(gs.is_streaming());
-        assert!(gs.bytes_slice(gs.tensor("blk.0.a.weight").unwrap()).is_none());
+        assert!(
+            gs.bytes_slice(gs.tensor("blk.0.a.weight").unwrap())
+                .is_none()
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

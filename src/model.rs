@@ -212,7 +212,10 @@ enum AttnProj {
     /// Concatenated `[q | k | v]` projection in a single weight matrix.
     Fused(QWeight),
     /// Hybrid-quant Attention: `v` has a different quant format, but `[q | k]` fuse.
-    SemiFused { qk: QWeight, v: QWeight },
+    SemiFused {
+        qk: QWeight,
+        v: QWeight,
+    },
     Split {
         q: QWeight,
         k: QWeight,
@@ -1153,9 +1156,13 @@ impl Model {
         } else {
             total_vram
         };
-        let kv_quant =
-            opts.kv_quant
-                .resolve(effective_vram, n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim);
+        let kv_quant = opts.kv_quant.resolve(
+            effective_vram,
+            n_attn_layers,
+            num_pages,
+            cfg.n_kv,
+            cfg.head_dim,
+        );
         let kv_bytes =
             KvPool::bytes_for(n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim, kv_quant);
         // Speculative decoding keeps per-token GDN state snapshots for rollback.
@@ -1292,11 +1299,9 @@ impl Model {
                         let vn = blk(i, "attn_v.weight");
                         let on = blk(i, "attn_output.weight");
                         let w = if keep_resident {
-                            let proj = if let Some(fused) = try_upload_concat_weights(
-                                gpu_ref,
-                                &mut session,
-                                &[&qn, &kn, &vn],
-                            )? {
+                            let proj = if let Some(fused) =
+                                try_upload_concat_weights(gpu_ref, &mut session, &[&qn, &kn, &vn])?
+                            {
                                 AttnProj::Fused(fused)
                             } else if let Some(qk) =
                                 try_upload_concat_weights(gpu_ref, &mut session, &[&qn, &kn])?
@@ -1350,11 +1355,9 @@ impl Model {
                                 &[&qkvn, &zn, &an, &bn],
                             )? {
                                 GdnProj::Fused(fused)
-                            } else if let Some(zab) = try_upload_concat_weights(
-                                gpu_ref,
-                                &mut session,
-                                &[&zn, &an, &bn],
-                            )? {
+                            } else if let Some(zab) =
+                                try_upload_concat_weights(gpu_ref, &mut session, &[&zn, &an, &bn])?
+                            {
                                 GdnProj::SemiFused {
                                     qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
                                     zab,
@@ -1540,8 +1543,14 @@ impl Model {
                 attn_idx.push(None);
             }
         }
-        let kv_pool =
-            KvPool::new_with_quant(&gpu, n_attn_layers, num_pages, cfg.n_kv, cfg.head_dim, kv_quant);
+        let kv_pool = KvPool::new_with_quant(
+            &gpu,
+            n_attn_layers,
+            num_pages,
+            cfg.n_kv,
+            cfg.head_dim,
+            kv_quant,
+        );
         let radix = RadixTree::with_host_offload(8, opts.kv_host_offload_bytes);
         let gguf = Arc::new(gguf);
         let ram_cache = Arc::new(RamExpertCache::new(ram_budget));
@@ -1928,9 +1937,7 @@ impl Model {
                             self.gpu.linear_acc(&d.down, &a, t, &x, gm);
                         }
                         DenseSlot::Streamed(_) => {
-                            let d = prep_dense
-                                .expect("prepared dense layer")
-                                .upload(&self.gpu);
+                            let d = prep_dense.expect("prepared dense layer").upload(&self.gpu);
                             let a = self.gpu.linear_swiglu(&d.gate, &d.up, &h2, t, gm);
                             self.gpu.linear_acc(&d.down, &a, t, &x, gm);
                         }
@@ -1979,7 +1986,10 @@ impl Model {
 
     /// Build a [`StreamLayerSpec`] if layer `li` has any disk-streamed dense weights,
     /// and spawn a background thread to read + repack them while the GPU runs `li - 1`.
-    fn spawn_layer_prep(&self, li: usize) -> Option<std::thread::JoinHandle<Result<PreparedLayer>>> {
+    fn spawn_layer_prep(
+        &self,
+        li: usize,
+    ) -> Option<std::thread::JoinHandle<Result<PreparedLayer>>> {
         let mixer = match &self.layers[li].mixer {
             Mixer::Attn(AttnW {
                 w: AttnWeights::Streamed { q, k, v, o },
@@ -2789,7 +2799,8 @@ impl Model {
         order.sort_unstable_by(|&a, &b| {
             let fa = st.freq[st.expert_in[a] as usize];
             let fb = st.freq[st.expert_in[b] as usize];
-            fa.total_cmp(&fb).then_with(|| st.stamp[a].cmp(&st.stamp[b]))
+            fa.total_cmp(&fb)
+                .then_with(|| st.stamp[a].cmp(&st.stamp[b]))
         });
         let evictable = st.slots.saturating_sub(policy.pin_top_slots);
         if evictable == 0 {
@@ -3347,11 +3358,7 @@ impl Model {
         }
 
         if !miss_experts.is_empty() {
-            let stage_slots = self
-                .prefill_stage
-                .as_ref()
-                .map_or(0, |s| s.slots)
-                .max(1);
+            let stage_slots = self.prefill_stage.as_ref().map_or(0, |s| s.slots).max(1);
             let rounds: Vec<&[usize]> = miss_experts.chunks(stage_slots).collect();
             let repack_round = |round: &[usize]| -> Result<Vec<(usize, [quant::Packed; 3])>> {
                 let st = &self.moes[li].experts;

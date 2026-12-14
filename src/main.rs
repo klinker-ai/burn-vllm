@@ -1090,10 +1090,7 @@ mod tests {
             cli(false, false, Some(addr)).run_mode(),
             RunMode::Serve(addr)
         );
-        assert_eq!(
-            cli(false, false, None).run_mode(),
-            RunMode::Generate
-        );
+        assert_eq!(cli(false, false, None).run_mode(), RunMode::Generate);
     }
 
     #[test]

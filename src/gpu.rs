@@ -328,13 +328,12 @@ impl Gpu {
             1
         };
         let (threads, rows) = self.rows_cube();
-        let rpp = if matches!(gate.fmt, 1 | 2 | 11 | 12 | 3 | 4 | 6 | 7 | 8 | 9 | 10)
-            && gate.n >= 512
-        {
-            2usize
-        } else {
-            1usize
-        };
+        let rpp =
+            if matches!(gate.fmt, 1 | 2 | 11 | 12 | 3 | 4 | 6 | 7 | 8 | 9 | 10) && gate.n >= 512 {
+                2usize
+            } else {
+                1usize
+            };
         let (gx, gy) = fold((gate.n as u32).div_ceil(rows * rpp as u32));
         let gz = (m as u32).div_ceil(maxm as u32);
         let out = self.alloc(m * gate.n);

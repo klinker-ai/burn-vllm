@@ -136,8 +136,7 @@ pub fn plan_dense_residency(
         };
         let mut budget = vram_for_dense.saturating_sub(lm_cost);
         // Reserve one transient layer slot unless all layers will fit resident.
-        let need_stream_scratch =
-            cap_layers < n_layers || all_layers_sum > budget;
+        let need_stream_scratch = cap_layers < n_layers || all_layers_sum > budget;
         if need_stream_scratch {
             budget = budget.saturating_sub(max_layer);
         }
@@ -683,7 +682,13 @@ impl RamExpertCache {
 
     /// Insert `blob` into the RAM cache, evicting LRU entries in O(1) amortized time to stay
     /// within the shard budget. Evicted blobs are dropped outside the lock.
-    pub fn insert(&self, layer: usize, expert: usize, blob: Arc<ExpertBlob>, prefetched: bool) -> bool {
+    pub fn insert(
+        &self,
+        layer: usize,
+        expert: usize,
+        blob: Arc<ExpertBlob>,
+        prefetched: bool,
+    ) -> bool {
         let size = blob.byte_len();
         if self.budget_bytes == 0 || size > self.shard_budget {
             return false;
@@ -795,7 +800,10 @@ MemFree:         2048000 kB
 MemAvailable:   24576000 kB
 Buffers:          512000 kB
 ";
-        assert_eq!(parse_meminfo_bytes(sample, "MemAvailable"), 24_576_000 * 1024);
+        assert_eq!(
+            parse_meminfo_bytes(sample, "MemAvailable"),
+            24_576_000 * 1024
+        );
         assert_eq!(parse_meminfo_bytes(sample, "MemFree"), 2_048_000 * 1024);
         assert_eq!(parse_meminfo_bytes(sample, "MissingKey"), 0);
 
@@ -817,8 +825,14 @@ Buffers:          512000 kB
         assert_eq!(auto_vram_reserve(24 * GIB), 2048 * MIB);
 
         // Tight VRAM lands cleanly on 0 slots instead of forcing topk slots and OOMing.
-        assert_eq!(choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, None), 0);
-        assert_eq!(choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, Some(0)), 0);
+        assert_eq!(
+            choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, None),
+            0
+        );
+        assert_eq!(
+            choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, Some(0)),
+            0
+        );
         assert_eq!(choose_expert_slots(1000, 100, 256, None), 10);
         assert_eq!(choose_expert_slots(1000, 100, 256, Some(300)), 256);
 
@@ -834,20 +848,42 @@ Buffers:          512000 kB
     #[test]
     fn disk_streaming_and_ram_budget_decisions() {
         // 35 GiB model on 28 GiB available RAM -> auto selects pread + page-cache drop.
-        assert!(resolve_disk_streaming(DiskIoMode::Auto, 35 * GIB, Some(28 * GIB)));
+        assert!(resolve_disk_streaming(
+            DiskIoMode::Auto,
+            35 * GIB,
+            Some(28 * GIB)
+        ));
         assert!(should_drop_page_cache(false, 35 * GIB, Some(28 * GIB)));
 
         // 6 GiB model on 28 GiB available RAM -> auto keeps mmap, no drop.
-        assert!(!resolve_disk_streaming(DiskIoMode::Auto, 6 * GIB, Some(28 * GIB)));
+        assert!(!resolve_disk_streaming(
+            DiskIoMode::Auto,
+            6 * GIB,
+            Some(28 * GIB)
+        ));
         assert!(!should_drop_page_cache(false, 6 * GIB, Some(28 * GIB)));
 
         // Explicit overrides always win.
-        assert!(resolve_disk_streaming(DiskIoMode::Pread, 1 * GIB, Some(64 * GIB)));
-        assert!(!resolve_disk_streaming(DiskIoMode::Mmap, 100 * GIB, Some(16 * GIB)));
+        assert!(resolve_disk_streaming(
+            DiskIoMode::Pread,
+            1 * GIB,
+            Some(64 * GIB)
+        ));
+        assert!(!resolve_disk_streaming(
+            DiskIoMode::Mmap,
+            100 * GIB,
+            Some(16 * GIB)
+        ));
 
         // RAM budget leaves headroom, respects explicit 0, and stays 0 on zero-copy mmap.
-        assert_eq!(plan_ram_expert_budget(Some(0), Some(32 * GIB), 30 * GIB, 2 * GIB, true), 0);
-        assert_eq!(plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, false), 0);
+        assert_eq!(
+            plan_ram_expert_budget(Some(0), Some(32 * GIB), 30 * GIB, 2 * GIB, true),
+            0
+        );
+        assert_eq!(
+            plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, false),
+            0
+        );
         let auto = plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, true);
         assert!(auto > 0 && auto <= (28 * GIB) as usize);
     }
@@ -909,7 +945,8 @@ Buffers:          512000 kB
         assert!(full.lm_head_resident);
 
         // Explicit --gpu-layers 0 streams every layer.
-        let zero = plan_dense_residency(4 * GIB as usize, &small, 500 * MIB as usize, Some(0), true);
+        let zero =
+            plan_dense_residency(4 * GIB as usize, &small, 500 * MIB as usize, Some(0), true);
         assert_eq!(zero.resident_layers, 0);
         assert!(!zero.lm_head_resident);
     }

@@ -881,7 +881,10 @@ impl RadixTree {
                 break;
             }
             let use_n = take.min(rem);
-            let is_host = matches!(self.nodes[nid].as_ref().map(|n| &n.pages), Some(NodePages::Host(_)));
+            let is_host = matches!(
+                self.nodes[nid].as_ref().map(|n| &n.pages),
+                Some(NodePages::Host(_))
+            );
             if is_host {
                 let Some(gpu) = gpu else {
                     restored_ok = false;

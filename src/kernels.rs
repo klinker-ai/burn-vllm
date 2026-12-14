@@ -20,8 +20,8 @@ pub fn f16_to_f32(h: u32) -> f32 {
     let exp_man = h & 0x7FFF;
     let shifted = exp_man << 13;
     let normal = f32::reinterpret(sign | (shifted + 0x3800_0000));
-    let sub = f32::reinterpret(sign | (0x3880_0000 + shifted))
-        - f32::reinterpret(sign | 0x3880_0000);
+    let sub =
+        f32::reinterpret(sign | (0x3880_0000 + shifted)) - f32::reinterpret(sign | 0x3880_0000);
     select(exp_man < 0x0400, sub, normal)
 }
 
@@ -747,7 +747,11 @@ fn row_dot_kquant_rows(
     let kb = k / 32;
     let units = kb * 2;
     if comptime!(maxm == 1 && (fmt == 3 || fmt == 6)) {
-        let words = if comptime!(fmt == 3) { 44usize } else { 36usize };
+        let words = if comptime!(fmt == 3) {
+            44usize
+        } else {
+            36usize
+        };
         let row_sb = kb / 8;
         let mut u = lane;
         while u < units {
@@ -1000,7 +1004,8 @@ pub fn qmatmul(
             );
         }
     } else if comptime!(
-        rpp > 1 && (fmt == 3 || fmt == 4 || fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 || fmt == 10)
+        rpp > 1
+            && (fmt == 3 || fmt == 4 || fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 || fmt == 10)
     ) {
         if row0 < n {
             row_dot_kquant_rows(w0, w1, xv, row0, n, k, &xrow, &mut acc, fmt, maxm, rpp);

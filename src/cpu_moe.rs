@@ -507,9 +507,10 @@ mod avx2 {
 
             let mut bi = 0usize;
             while bi + 2 <= nb {
-                let d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([*p, *p.add(1)]) as i32,
-                )));
+                let d0 =
+                    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                        u16::from_le_bytes([*p, *p.add(1)]) as i32,
+                    )));
                 let raw0 = _mm_loadu_si128(p.add(2) as *const __m128i);
                 let lo0 = _mm_and_si128(raw0, mask_lo);
                 let hi0 = _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo);
@@ -519,9 +520,10 @@ mod avx2 {
                 acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * *dp.add(bi)), dot0, acc0);
 
                 let p1 = p.add(18);
-                let d1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([*p1, *p1.add(1)]) as i32,
-                )));
+                let d1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    *p1,
+                    *p1.add(1),
+                ]) as i32)));
                 let raw1 = _mm_loadu_si128(p1.add(2) as *const __m128i);
                 let lo1 = _mm_and_si128(raw1, mask_lo);
                 let hi1 = _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo);
@@ -535,9 +537,10 @@ mod avx2 {
                 bi += 2;
             }
             if bi < nb {
-                let d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([*p, *p.add(1)]) as i32,
-                )));
+                let d0 =
+                    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                        u16::from_le_bytes([*p, *p.add(1)]) as i32,
+                    )));
                 let raw0 = _mm_loadu_si128(p.add(2) as *const __m128i);
                 let lo0 = _mm_and_si128(raw0, mask_lo);
                 let hi0 = _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo);
@@ -557,8 +560,8 @@ mod avx2 {
         unsafe {
             let nb = qx.d.len();
             let lut = _mm256_setr_epi8(
-                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113, -127,
+                -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
             );
             let mask_lo = _mm_set1_epi8(0x0f);
             let ones = _mm256_set1_epi16(1);
@@ -570,9 +573,10 @@ mod avx2 {
 
             let mut bi = 0usize;
             while bi + 2 <= nb {
-                let d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([*p, *p.add(1)]) as i32,
-                )));
+                let d0 =
+                    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                        u16::from_le_bytes([*p, *p.add(1)]) as i32,
+                    )));
                 let raw0 = _mm_loadu_si128(p.add(2) as *const __m128i);
                 let lo0 = _mm_and_si128(raw0, mask_lo);
                 let hi0 = _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo);
@@ -582,9 +586,10 @@ mod avx2 {
                 acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * *dp.add(bi)), dot0, acc0);
 
                 let p1 = p.add(18);
-                let d1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([*p1, *p1.add(1)]) as i32,
-                )));
+                let d1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([
+                    *p1,
+                    *p1.add(1),
+                ]) as i32)));
                 let raw1 = _mm_loadu_si128(p1.add(2) as *const __m128i);
                 let lo1 = _mm_and_si128(raw1, mask_lo);
                 let hi1 = _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo);
@@ -598,9 +603,10 @@ mod avx2 {
                 bi += 2;
             }
             if bi < nb {
-                let d0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                    u16::from_le_bytes([*p, *p.add(1)]) as i32,
-                )));
+                let d0 =
+                    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                        u16::from_le_bytes([*p, *p.add(1)]) as i32,
+                    )));
                 let raw0 = _mm_loadu_si128(p.add(2) as *const __m128i);
                 let lo0 = _mm_and_si128(raw0, mask_lo);
                 let hi0 = _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo);
@@ -4804,8 +4810,10 @@ mod fourbit_tests {
         for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl] {
             let mut raw = vec![0u8; nb * 18];
             for bi in 0..nb {
-                let s = half::f16::from_f32(0.05 * (bi as f32 + 1.0) * if bi % 2 == 0 { 1.0 } else { -1.0 })
-                    .to_le_bytes();
+                let s = half::f16::from_f32(
+                    0.05 * (bi as f32 + 1.0) * if bi % 2 == 0 { 1.0 } else { -1.0 },
+                )
+                .to_le_bytes();
                 raw[bi * 18] = s[0];
                 raw[bi * 18 + 1] = s[1];
                 for j in 0..16 {
