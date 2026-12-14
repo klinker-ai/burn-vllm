@@ -55,7 +55,8 @@ impl RouterLookahead {
         let x = &x[..h];
         let mut scores: Vec<(f32, usize)> = Vec::with_capacity(self.n_experts);
         #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        let use_avx2 =
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
         for e in 0..self.n_experts {
             let w = &w_all[e * h..(e + 1) * h];
             #[cfg(target_arch = "x86_64")]
@@ -361,9 +362,7 @@ impl DiskPrefetcher {
                 .fetch_add(skipped, Ordering::Relaxed);
         }
         if pushed > 0 {
-            self.counters
-                .submitted
-                .fetch_add(pushed, Ordering::Relaxed);
+            self.counters.submitted.fetch_add(pushed, Ordering::Relaxed);
             if pushed == 1 {
                 cv.notify_one();
             } else {
@@ -580,9 +579,21 @@ mod tests {
         let mut q = QueueState {
             demand: VecDeque::new(),
             speculative: VecDeque::from([
-                IoTask { layer: 0, expert: 1, epoch: 1 },
-                IoTask { layer: 1, expert: 2, epoch: 1 },
-                IoTask { layer: 3, expert: 0, epoch: 1 },
+                IoTask {
+                    layer: 0,
+                    expert: 1,
+                    epoch: 1,
+                },
+                IoTask {
+                    layer: 1,
+                    expert: 2,
+                    epoch: 1,
+                },
+                IoTask {
+                    layer: 3,
+                    expert: 0,
+                    epoch: 1,
+                },
             ]),
             in_flight: HashSet::from([(0, 1), (1, 2), (3, 0)]),
             min_layer: 0,

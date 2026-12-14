@@ -56,7 +56,7 @@ pub fn gpu_tensor_bytes(ty: GgmlType, numel: usize) -> usize {
 pub fn gpu_expert_slice_bytes(ty: GgmlType, per_numel: usize) -> usize {
     let f = quant::gpu_fmt(ty);
     let w0 = fmt::w0_words(f, per_numel);
-    let w1 = if matches!(f, fmt::Q8_0 | fmt::MXFP4) {
+    let w1 = if fmt::has_per_block_w1(f) {
         fmt::w1_words(f, per_numel)
     } else {
         0
@@ -136,8 +136,7 @@ pub fn plan_dense_residency(
         };
         let mut budget = vram_for_dense.saturating_sub(lm_cost);
         // Reserve one transient layer slot unless all layers will fit resident.
-        let need_stream_scratch =
-            cap_layers < n_layers || all_layers_sum > budget;
+        let need_stream_scratch = cap_layers < n_layers || all_layers_sum > budget;
         if need_stream_scratch {
             budget = budget.saturating_sub(max_layer);
         }
@@ -683,7 +682,13 @@ impl RamExpertCache {
 
     /// Insert `blob` into the RAM cache, evicting LRU entries in O(1) amortized time to stay
     /// within the shard budget. Evicted blobs are dropped outside the lock.
-    pub fn insert(&self, layer: usize, expert: usize, blob: Arc<ExpertBlob>, prefetched: bool) -> bool {
+    pub fn insert(
+        &self,
+        layer: usize,
+        expert: usize,
+        blob: Arc<ExpertBlob>,
+        prefetched: bool,
+    ) -> bool {
         let size = blob.byte_len();
         if self.budget_bytes == 0 || size > self.shard_budget {
             return false;
@@ -795,7 +800,10 @@ MemFree:         2048000 kB
 MemAvailable:   24576000 kB
 Buffers:          512000 kB
 ";
-        assert_eq!(parse_meminfo_bytes(sample, "MemAvailable"), 24_576_000 * 1024);
+        assert_eq!(
+            parse_meminfo_bytes(sample, "MemAvailable"),
+            24_576_000 * 1024
+        );
         assert_eq!(parse_meminfo_bytes(sample, "MemFree"), 2_048_000 * 1024);
         assert_eq!(parse_meminfo_bytes(sample, "MissingKey"), 0);
 
@@ -817,8 +825,14 @@ Buffers:          512000 kB
         assert_eq!(auto_vram_reserve(24 * GIB), 2048 * MIB);
 
         // Tight VRAM lands cleanly on 0 slots instead of forcing topk slots and OOMing.
-        assert_eq!(choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, None), 0);
-        assert_eq!(choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, Some(0)), 0);
+        assert_eq!(
+            choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, None),
+            0
+        );
+        assert_eq!(
+            choose_expert_slots(100 * MIB as usize, 200 * MIB as usize, 256, Some(0)),
+            0
+        );
         assert_eq!(choose_expert_slots(1000, 100, 256, None), 10);
         assert_eq!(choose_expert_slots(1000, 100, 256, Some(300)), 256);
 
@@ -834,20 +848,42 @@ Buffers:          512000 kB
     #[test]
     fn disk_streaming_and_ram_budget_decisions() {
         // 35 GiB model on 28 GiB available RAM -> auto selects pread + page-cache drop.
-        assert!(resolve_disk_streaming(DiskIoMode::Auto, 35 * GIB, Some(28 * GIB)));
+        assert!(resolve_disk_streaming(
+            DiskIoMode::Auto,
+            35 * GIB,
+            Some(28 * GIB)
+        ));
         assert!(should_drop_page_cache(false, 35 * GIB, Some(28 * GIB)));
 
         // 6 GiB model on 28 GiB available RAM -> auto keeps mmap, no drop.
-        assert!(!resolve_disk_streaming(DiskIoMode::Auto, 6 * GIB, Some(28 * GIB)));
+        assert!(!resolve_disk_streaming(
+            DiskIoMode::Auto,
+            6 * GIB,
+            Some(28 * GIB)
+        ));
         assert!(!should_drop_page_cache(false, 6 * GIB, Some(28 * GIB)));
 
         // Explicit overrides always win.
-        assert!(resolve_disk_streaming(DiskIoMode::Pread, 1 * GIB, Some(64 * GIB)));
-        assert!(!resolve_disk_streaming(DiskIoMode::Mmap, 100 * GIB, Some(16 * GIB)));
+        assert!(resolve_disk_streaming(
+            DiskIoMode::Pread,
+            1 * GIB,
+            Some(64 * GIB)
+        ));
+        assert!(!resolve_disk_streaming(
+            DiskIoMode::Mmap,
+            100 * GIB,
+            Some(16 * GIB)
+        ));
 
         // RAM budget leaves headroom, respects explicit 0, and stays 0 on zero-copy mmap.
-        assert_eq!(plan_ram_expert_budget(Some(0), Some(32 * GIB), 30 * GIB, 2 * GIB, true), 0);
-        assert_eq!(plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, false), 0);
+        assert_eq!(
+            plan_ram_expert_budget(Some(0), Some(32 * GIB), 30 * GIB, 2 * GIB, true),
+            0
+        );
+        assert_eq!(
+            plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, false),
+            0
+        );
         let auto = plan_ram_expert_budget(None, Some(32 * GIB), 40 * GIB, 4 * GIB, true);
         assert!(auto > 0 && auto <= (28 * GIB) as usize);
     }
@@ -882,11 +918,14 @@ Buffers:          512000 kB
 
     #[test]
     fn gpu_tensor_bytes_accounts_for_f32_expansion() {
-        // IQ4_NL expands to F32 on GPU (4 bytes/elem), much larger than ~0.56 bytes/elem on disk.
-        assert_eq!(gpu_tensor_bytes(GgmlType::Iq4Nl, 1024), 1024 * 4 + 4);
-        // MXFP4 stays compact on GPU (4 words w0 + 1/4 word w1 per 32 elems).
-        let mxfp4 = gpu_tensor_bytes(GgmlType::Mxfp4, 1024);
-        assert!(mxfp4 < 1024);
+        // Formats without a native GPU kernel (e.g. Q5_1) expand to F32 on GPU (4 bytes/elem).
+        assert_eq!(gpu_tensor_bytes(GgmlType::Q5_1, 1024), 1024 * 4 + 4);
+        // Native 4-bit GPU formats (MXFP4, Q4_0, IQ4_NL) stay compact (~0.56 bytes/elem).
+        assert!(gpu_tensor_bytes(GgmlType::Mxfp4, 1024) < 1024);
+        assert!(gpu_tensor_bytes(GgmlType::Q4_0, 1024) < 1024);
+        assert!(gpu_tensor_bytes(GgmlType::Iq4Nl, 1024) < 1024);
+        // Native F16 stays 2 bytes/elem instead of expanding to F32.
+        assert_eq!(gpu_tensor_bytes(GgmlType::F16, 1024), 1024 * 2 + 4);
     }
 
     #[test]
@@ -906,7 +945,8 @@ Buffers:          512000 kB
         assert!(full.lm_head_resident);
 
         // Explicit --gpu-layers 0 streams every layer.
-        let zero = plan_dense_residency(4 * GIB as usize, &small, 500 * MIB as usize, Some(0), true);
+        let zero =
+            plan_dense_residency(4 * GIB as usize, &small, 500 * MIB as usize, Some(0), true);
         assert_eq!(zero.resident_layers, 0);
         assert!(!zero.lm_head_resident);
     }
