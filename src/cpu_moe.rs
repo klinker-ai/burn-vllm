@@ -1577,9 +1577,12 @@ pub(crate) mod neon {
                     let scale = d * (0.5 + (aux >> 28) as f32) * 0.5;
                     for ti in 0..NT {
                         let sc = scale * *dp[ti].add(sb * 8 + s);
-                        let d0 = vaddvq_s32(vdotq_s32(zero, wa, vld1q_s8(qp[ti])));
-                        let d1 = vaddvq_s32(vdotq_s32(zero, wb, vld1q_s8(qp[ti].add(16))));
-                        sum[ti] += sc * (d0 + d1) as f32;
+                        let p = vdotq_s32(
+                            vdotq_s32(zero, wa, vld1q_s8(qp[ti])),
+                            wb,
+                            vld1q_s8(qp[ti].add(16)),
+                        );
+                        sum[ti] += sc * vaddvq_s32(p) as f32;
                         qp[ti] = qp[ti].add(32);
                     }
                 }
@@ -1691,7 +1694,15 @@ pub(crate) mod neon {
                         d * (1.0 + 2.0 * ((*b.add(106 + s / 2) >> (4 * (s % 2))) & 0xF) as f32);
                     for ti in 0..NT {
                         let sc = scale * *dp[ti].add(sb * 8 + s);
-                        sum[ti] += sc * dot_grid32(&w, qp[ti], zero);
+                        // One horizontal reduction per section: the two 16-byte
+                        // dots chain in int32, and the lane sum of their sum is
+                        // the same integer as adding the two lane sums.
+                        let p = vdotq_s32(
+                            vdotq_s32(zero, vld1q_s8(w.as_ptr()), vld1q_s8(qp[ti])),
+                            vld1q_s8(w.as_ptr().add(16)),
+                            vld1q_s8(qp[ti].add(16)),
+                        );
+                        sum[ti] += sc * vaddvq_s32(p) as f32;
                         qp[ti] = qp[ti].add(32);
                     }
                 }
