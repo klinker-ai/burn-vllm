@@ -353,31 +353,46 @@ fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
     Ok(())
 }
 
-/// The CPU server sees a model through this adapter: prefill a chunk, then decode a token.
-struct Qwen4Cpu<'a>(&'a qwen4::Model<'a>);
+/// The CPU server sees a model through this adapter: a constructor plus the
+/// prefill and decode entry points, so every native CPU model can be served.
+struct CpuAdapter<M, S> {
+    model: M,
+    new_state: fn(&M) -> S,
+    prefill: fn(&M, &mut S, &[u32]) -> Result<Vec<f32>>,
+    decode: fn(&M, &mut S, u32) -> Result<Vec<f32>>,
+}
 
-impl server::CpuRunner for Qwen4Cpu<'_> {
-    type State = qwen4::State;
+impl<M: Send, S> server::CpuRunner for CpuAdapter<M, S> {
+    type State = S;
 
-    fn new_state(&self) -> qwen4::State {
-        qwen4::State::new(self.0.config())
+    fn new_state(&self) -> S {
+        (self.new_state)(&self.model)
     }
 
-    fn prefill(&self, st: &mut qwen4::State, chunk: &[u32]) -> Result<Vec<f32>> {
-        self.0.forward(st, chunk)
+    fn prefill(&self, st: &mut S, chunk: &[u32]) -> Result<Vec<f32>> {
+        (self.prefill)(&self.model, st, chunk)
     }
 
-    fn decode(&self, st: &mut qwen4::State, token: u32) -> Result<Vec<f32>> {
-        self.0.forward(st, &[token])
+    fn decode(&self, st: &mut S, token: u32) -> Result<Vec<f32>> {
+        (self.decode)(&self.model, st, token)
     }
 }
 
-/// A `--serve` request must never be silently ignored by a CLI-only dispatch.
-fn no_serve(args: &Cli) -> Result<()> {
-    if args.serve.is_some() {
-        bail!("--serve is not supported for this model on the CPU path");
+/// Default server options for a CPU model.
+fn cpu_options(args: &Cli, addr: std::net::SocketAddr, name: &str) -> server::Options {
+    server::Options {
+        addr,
+        model_name: name.into(),
+        think: !args.no_think,
+        ctx: args.ctx,
+        base: generate::Params {
+            max_new: args.n,
+            chunk: args.chunk,
+            sampling: args.sampling(),
+            spec_k: 0,
+            stop: Vec::new(),
+        },
     }
-    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -408,7 +423,6 @@ fn main() -> Result<()> {
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
-        no_serve(&args)?;
         let cfg = olala::OlalaConfig::from_gguf(&gguf)?;
         eprintln!("{}", cfg.summary());
         olala::validate(&gguf)?;
@@ -433,6 +447,25 @@ fn main() -> Result<()> {
             eprintln!("olala prompt ids: {prompt:?}");
         }
         let model = olala::model::Model::new(&gguf)?;
+        if let Some(addr) = args.serve {
+            let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+            return server::serve_cpu(
+                CpuAdapter {
+                    model,
+                    new_state: |m: &olala::model::Model| olala::state::OlalaState::new(m.config()),
+                    prefill: |m, st, chunk| {
+                        let mut l = Vec::new();
+                        for &t in chunk {
+                            l = m.forward(st, t)?;
+                        }
+                        Ok(l)
+                    },
+                    decode: |m, st, t| m.forward(st, t),
+                },
+                tok,
+                cpu_options(&args, addr, "burn-vllm-olala"),
+            );
+        }
         let mut st = olala::state::OlalaState::new(model.config());
         let started = Instant::now();
         let mut logits = Vec::new();
@@ -471,7 +504,6 @@ fn main() -> Result<()> {
         .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Hy4-flash CPU forward (P2): greedy decode with explicit prompt IDs.
     if gguf.architecture()? == "hy_v4_flash" {
-        no_serve(&args)?;
         let cfg = hy4::Config::from_gguf(&gguf)?;
         eprintln!("{}", cfg.summary());
         hy4::validate(&gguf)?;
@@ -494,6 +526,19 @@ fn main() -> Result<()> {
             None
         };
         let model = hy4_model::Model::new(&gguf, cfg, shard2)?;
+        if let Some(addr) = args.serve {
+            let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+            return server::serve_cpu(
+                CpuAdapter {
+                    model,
+                    new_state: |m: &hy4_model::Model| hy4_model::State::new(m.config()),
+                    prefill: |m, st, chunk| m.forward_prompt_batch(st, chunk),
+                    decode: |m, st, t| m.forward(st, t),
+                },
+                tok,
+                cpu_options(&args, addr, "burn-vllm-hy4"),
+            );
+        }
         let mut st = hy4_model::State::new(model.config());
         // Batched prompt prefill is opt-in: the default path is unchanged.
         // With HY4_FA_EXACT the oracle's own arithmetic is reproduced, and
@@ -556,7 +601,6 @@ fn main() -> Result<()> {
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {
-        no_serve(&args)?;
         if let Some(path) = args.mc_eval.as_deref() {
             return mc_eval::run(&gguf, path, args.mc_limit);
         }
@@ -577,6 +621,19 @@ fn main() -> Result<()> {
             eprintln!("inkling2 prompt ids: {prompt:?}");
         }
         let model = inkling2::Model::new(&gguf)?;
+        if let Some(addr) = args.serve {
+            let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+            return server::serve_cpu(
+                CpuAdapter {
+                    model,
+                    new_state: |m: &inkling2::Model<'_>| inkling2::State::new(m.config()),
+                    prefill: |m, st, chunk| Ok(m.forward_batch(st, chunk)?.pop().unwrap()),
+                    decode: |m, st, t| m.forward(st, t),
+                },
+                tok,
+                cpu_options(&args, addr, "burn-vllm-inkling2"),
+            );
+        }
         let mut st = inkling2::State::new(model.config());
         eprintln!(
             "inkling2: {} layers, {} experts, {} head dim, prompt {} tokens",
@@ -625,21 +682,14 @@ fn main() -> Result<()> {
         let model = qwen4::Model::new(&gguf)?;
         if let Some(addr) = args.serve {
             return server::serve_cpu(
-                Qwen4Cpu(&model),
-                tok,
-                server::Options {
-                    addr,
-                    model_name: "burn-vllm-qwen4exp".into(),
-                    think: !args.no_think,
-                    ctx: args.ctx,
-                    base: generate::Params {
-                        max_new: args.n,
-                        chunk: args.chunk,
-                        sampling: args.sampling(),
-                        spec_k: 0,
-                        stop: Vec::new(),
-                    },
+                CpuAdapter {
+                    model,
+                    new_state: |m: &qwen4::Model<'_>| qwen4::State::new(m.config()),
+                    prefill: |m, st, chunk| m.forward(st, chunk),
+                    decode: |m, st, token| m.forward(st, &[token]),
                 },
+                tok,
+                cpu_options(&args, addr, "burn-vllm-qwen4exp"),
             );
         }
         let mut st = qwen4::State::new(model.config());
@@ -670,13 +720,31 @@ fn main() -> Result<()> {
     }
 
     if gguf.meta_str("general.architecture")? == "kolibri1" {
-        no_serve(&args)?;
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
         let prompt = tok.encode(&args.prompts[0])?;
         if std::env::var_os("INKLING2_DEBUG").is_some() {
             eprintln!("kolibri1 prompt ids: {prompt:?}");
         }
         let model = kolibri::Model::new(&gguf)?;
+        if let Some(addr) = args.serve {
+            let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+            return server::serve_cpu(
+                CpuAdapter {
+                    model,
+                    new_state: |m: &kolibri::Model<'_>| kolibri::State::new(m.config()),
+                    prefill: |m, st, chunk| {
+                        let mut l = Vec::new();
+                        for &t in chunk {
+                            l = m.forward(st, t)?;
+                        }
+                        Ok(l)
+                    },
+                    decode: |m, st, t| m.forward(st, t),
+                },
+                tok,
+                cpu_options(&args, addr, "burn-vllm-kolibri"),
+            );
+        }
         let mut st = kolibri::State::new(model.config());
         eprintln!(
             "kolibri1: {} layers, {} experts, prompt {} tokens",
