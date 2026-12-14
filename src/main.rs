@@ -470,8 +470,13 @@ fn main() -> Result<()> {
         let mut st = olala::state::OlalaState::new(model.config());
         let started = Instant::now();
         let mut logits = Vec::new();
-        for &t in &prompt {
-            logits = olala_install(|| model.forward(&mut st, t))?;
+        for (i, &t) in prompt.iter().enumerate() {
+            // Only the last prompt token's logits are read.
+            if i + 1 == prompt.len() {
+                logits = olala_install(|| model.forward(&mut st, t))?;
+            } else {
+                olala_install(|| model.forward_hidden(&mut st, t))?;
+            }
         }
         eprintln!(
             "olala: prefill {} tokens in {:.2}s ({:.2} tok/s)",

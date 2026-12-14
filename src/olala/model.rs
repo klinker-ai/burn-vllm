@@ -78,9 +78,10 @@ impl<'a> Model<'a> {
         self.forward_dump(state, token, self.dump_dir.as_deref())
     }
 
-    /// Like [`Model::forward`], but with an explicit dump directory. The oracle
-    /// dumps hold the first two tokens of a sequence; later tokens are ignored.
-    pub fn forward_dump(
+    /// One token through the trunk: mixer, MoE and the residual block chain.
+    /// Returns the final hidden state; the vocabulary projection is the
+    /// caller's.
+    fn step_inner(
         &self,
         state: &mut OlalaState,
         token: u32,
@@ -166,10 +167,28 @@ impl<'a> Model<'a> {
         debug_assert_eq!(v_slot, state.v.len());
 
         self.dump_hidden(dump_dir, pos, "final_hidden.bin", &x)?;
-        let logits = self.output_head(&x)?;
         state.pos = pos + 1;
         state.tokens.push(token);
-        Ok(logits)
+        Ok(x)
+    }
+
+    /// Like [`Model::forward`], but with an explicit dump directory. The oracle
+    /// dumps hold the first two tokens of a sequence; later tokens are ignored.
+    pub fn forward_dump(
+        &self,
+        state: &mut OlalaState,
+        token: u32,
+        dump_dir: Option<&Path>,
+    ) -> Result<Vec<f32>> {
+        let x = self.step_inner(state, token, dump_dir)?;
+        self.output_head(&x)
+    }
+
+    /// One token through the trunk without the vocabulary projection. Prefill
+    /// only reads the last token's logits, and the head is as expensive as the
+    /// rest of the token.
+    pub fn forward_hidden(&self, state: &mut OlalaState, token: u32) -> Result<()> {
+        self.step_inner(state, token, None).map(|_| ())
     }
 
     /// `output.weight @ x`, with one reusable dequant buffer. Numerically
