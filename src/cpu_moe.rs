@@ -1564,18 +1564,22 @@ pub(crate) mod neon {
                         *b.add(68 + 4 * s),
                         *b.add(69 + 4 * s),
                     ]);
-                    let mut w = [0i8; 32];
+                    let mut wv = [vdup_n_s8(0); 4];
                     for l in 0..4usize {
                         let g1 = IQ3XXS_GRID[*qs.add(2 * l) as usize];
                         let g2 = IQ3XXS_GRID[*qs.add(2 * l + 1) as usize];
                         let sg = SIGN_LUT
                             [crate::quant::ksign(((aux >> (7 * l)) & 127) as usize) as usize];
-                        mul_store8(w.as_mut_ptr().add(8 * l), g1, g2, sg);
+                        wv[l] = unpack8(g1, g2, sg);
                     }
+                    let wa = vcombine_s8(wv[0], wv[1]);
+                    let wb = vcombine_s8(wv[2], wv[3]);
                     let scale = d * (0.5 + (aux >> 28) as f32) * 0.5;
                     for ti in 0..NT {
                         let sc = scale * *dp[ti].add(sb * 8 + s);
-                        sum[ti] += sc * dot_grid32(&w, qp[ti], zero);
+                        let d0 = vaddvq_s32(vdotq_s32(zero, wa, vld1q_s8(qp[ti])));
+                        let d1 = vaddvq_s32(vdotq_s32(zero, wb, vld1q_s8(qp[ti].add(16))));
+                        sum[ti] += sc * (d0 + d1) as f32;
                         qp[ti] = qp[ti].add(32);
                     }
                 }
@@ -3591,11 +3595,18 @@ pub(crate) mod neon {
     /// Expand one 8-value group: `dst[j] = g1[j] * sg[j]` for `j < 4` and
     /// `dst[4 + j] = g2[j] * sg[4 + j]`, as wrapping i8 products.
     #[inline]
-    unsafe fn mul_store8(dst: *mut i8, g1: u32, g2: u32, sg: u64) {
+    #[inline]
+    unsafe fn unpack8(g1: u32, g2: u32, sg: u64) -> int8x8_t {
         unsafe {
-            let g = vcreate_s8(u64::from(g1) | (u64::from(g2) << 32));
-            vst1_s8(dst, vmul_s8(g, vcreate_s8(sg)));
+            vmul_s8(
+                vcreate_s8(u64::from(g1) | (u64::from(g2) << 32)),
+                vcreate_s8(sg),
+            )
         }
+    }
+
+    unsafe fn mul_store8(dst: *mut i8, g1: u32, g2: u32, sg: u64) {
+        unsafe { vst1_s8(dst, unpack8(g1, g2, sg)) }
     }
 
     #[target_feature(enable = "dotprod")]
