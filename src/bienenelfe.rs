@@ -958,6 +958,23 @@ mod rowpool {
                         // Four tokens at a time, so the weight row is unpacked
                         // once for the whole group.
                         let mut ti = 0;
+                        while ti + 16 <= m.n {
+                            let q16: [&crate::cpu_moe::QuantX; 16] =
+                                std::array::from_fn(|i| &qxs[ti + i]);
+                            // SAFETY: the sixteen destinations are this row's
+                            // disjoint output elements and the row is in bounds.
+                            unsafe {
+                                crate::cpu_moe::dot_q8_multi16(
+                                    s.ty,
+                                    row_raw,
+                                    &q16,
+                                    &s.x[ti * s.cols..(ti + 16) * s.cols],
+                                    base.add(ti * stride + row),
+                                    stride,
+                                );
+                            }
+                            ti += 16;
+                        }
                         while ti + 8 <= m.n {
                             let q8: [&crate::cpu_moe::QuantX; 8] =
                                 std::array::from_fn(|i| &qxs[ti + i]);

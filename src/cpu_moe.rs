@@ -5110,3 +5110,42 @@ pub unsafe fn dot_q8_multi8(
         dot_q8_multi4(ty, src, &hi, &xs[4 * cols..], out.add(4 * stride), stride);
     }
 }
+
+/// Sixteen-token version of [`dot_q8_multi8`]: one unpack for sixteen
+/// activations. Types without a 16-token kernel fall back to two 8-token calls.
+///
+/// # Safety
+/// `out.add(ti * stride)` must be valid and writable for every `ti`, and the
+/// sixteen locations must be disjoint.
+pub unsafe fn dot_q8_multi16(
+    ty: GgmlType,
+    src: &[u8],
+    qxs: &[&QuantX; 16],
+    xs: &[f32],
+    out: *mut f32,
+    stride: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if neon::dotprod_available() {
+        match ty {
+            // IQ2_S is fastest at 8 tokens (16 costs 10%), so it uses the
+            // two-8 fallback below.
+            GgmlType::Iq3Xxs => {
+                unsafe { neon::dot_iq3xxs_q8_multi::<16>(src, qxs, out, stride) };
+                return;
+            }
+            GgmlType::Iq3S => {
+                unsafe { neon::dot_iq3s_q8_multi::<16>(src, qxs, out, stride) };
+                return;
+            }
+            _ => {}
+        }
+    }
+    let cols = xs.len() / 16;
+    let lo: [&QuantX; 8] = std::array::from_fn(|i| qxs[i]);
+    let hi: [&QuantX; 8] = std::array::from_fn(|i| qxs[i + 8]);
+    unsafe {
+        dot_q8_multi8(ty, src, &lo, &xs[..8 * cols], out, stride);
+        dot_q8_multi8(ty, src, &hi, &xs[8 * cols..], out.add(8 * stride), stride);
+    }
+}
