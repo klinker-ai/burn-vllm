@@ -9,15 +9,17 @@ edition = "2024"
 
 [features]
 default = ["cuda", "wgpu"]
-cpu = ["burn-cubecl/cpu"]
-cuda = ["burn-cubecl/cuda"]
-wgpu = ["burn-cubecl/wgpu", "burn-cubecl/vulkan"]
+# CubeCL is optional: the native CPU architectures build and run without it.
+cubecl = ["dep:burn-cubecl", "dep:burn-backend", "dep:burn-std"]
+cpu = ["cubecl", "burn-cubecl/cpu"]
+cuda = ["cubecl", "burn-cubecl/cuda"]
+wgpu = ["cubecl", "burn-cubecl/wgpu", "burn-cubecl/vulkan"]
 
 [dependencies]
 lm-loader = { path = "crates/model-loader" }
-burn-cubecl = { version = "0.23.0-pre.3", default-features = false, features = ["std", "autotune", "persistence"] }
-burn-backend = { version = "0.23.0-pre.3", default-features = false }
-burn-std = { version = "0.23.0-pre.3", default-features = false }
+burn-cubecl = { version = "0.23.0-pre.3", default-features = false, features = ["std", "autotune", "persistence"], optional = true }
+burn-backend = { version = "0.23.0-pre.3", default-features = false, optional = true }
+burn-std = { version = "0.23.0-pre.3", default-features = false, optional = true }
 futures-lite = "2.7.0"
 half = "2.7.1"
 bytemuck = "1.25.2"
@@ -27,7 +29,7 @@ fancy-regex = "0.21"
 rayon = "1.12.0"
 env_logger = "0.11.13"
 winnow-args = "0.6.8"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 axum = "0.8.9"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "sync"] }

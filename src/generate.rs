@@ -1,12 +1,14 @@
 //! One generation turn on a loaded model, shared by the CLI and the server: prefill with
 //! RadixAttention prefix reuse, then decode greedily, by sampling, or with MTP speculation.
 
-use crate::{
-    model::{Model, State, Stats},
-    sampler,
-};
+#[cfg(feature = "cubecl")]
+use crate::model::{Model, State, Stats};
+use crate::sampler;
+#[cfg(feature = "cubecl")]
 use anyhow::Result;
-use std::{fmt::Write, time::Instant};
+use std::fmt::Write;
+#[cfg(feature = "cubecl")]
+use std::time::Instant;
 
 /// Chat-ML prompt that ends where the model writes its answer. `think` pre-opens a
 /// `<think>` block; otherwise the block is closed empty.
@@ -27,6 +29,7 @@ pub fn chat_prompt<'a>(
     text
 }
 
+#[cfg_attr(not(feature = "cubecl"), allow(dead_code))]
 pub struct Params {
     pub max_new: usize,
     /// Prefill chunk size in tokens.
@@ -38,6 +41,7 @@ pub struct Params {
     pub stop: Vec<u32>,
 }
 
+#[cfg(feature = "cubecl")]
 #[derive(Default)]
 pub struct SpecStats {
     pub steps: usize,
@@ -47,6 +51,7 @@ pub struct SpecStats {
 
 /// Decode path chosen for one turn. The requested draft count is clamped to zero when the
 /// model has no MTP head; the chosen mode then drives both prefill and decode.
+#[cfg(feature = "cubecl")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeMode {
     Speculative(usize),
@@ -56,10 +61,12 @@ enum DecodeMode {
 
 /// Speculative decoding verifies the pending token plus `k` drafts in one pass, so it must
 /// reserve `k + 1` context slots ahead of the plain decode paths.
+#[cfg(feature = "cubecl")]
 fn has_room_for_verify(st: &State, k: usize) -> bool {
     st.pos + k + 1 < st.max_ctx
 }
 
+#[cfg(feature = "cubecl")]
 #[derive(Default)]
 pub struct Outcome {
     pub radix_hit: usize,
@@ -74,6 +81,7 @@ pub struct Outcome {
 /// Prefill `prompt` into `st` (a fresh state from `Model::new_state`), then decode until a stop
 /// token, `p.max_new` tokens, or the context fills. `on_token` receives each emitted token and
 /// returns `true` to stop early.
+#[cfg(feature = "cubecl")]
 pub fn generate(
     model: &mut Model,
     st: &mut State,
