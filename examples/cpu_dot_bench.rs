@@ -28,7 +28,8 @@ const COLS: usize = 2048;
 const TOKENS: usize = 8;
 /// Weight rows per timed pass.
 const ROWS: usize = 512;
-/// Timed passes; the best and median are reported.
+/// Timed passes; the best and median are reported. `BENCH_REPS` overrides it
+/// (useful under perf, where a short run yields too few samples).
 const REPS: usize = 30;
 
 /// Small deterministic PRNG, so runs are comparable.
@@ -50,12 +51,13 @@ impl Lcg {
 
 fn main() {
     let mut rng = Lcg(0x5eed_1234_5678_9abc);
-    let x: Vec<f32> = (0..TOKENS * COLS).map(|_| rng.f32()).collect();
-    let qxs: Vec<QuantX> = (0..TOKENS)
+    // Sixteen token activations, so tile widths 4/8/16 can share one dataset.
+    let x: Vec<f32> = (0..16 * COLS).map(|_| rng.f32()).collect();
+    let qxs: Vec<QuantX> = (0..16)
         .map(|t| QuantX::from_f32(&x[t * COLS..(t + 1) * COLS]))
         .collect();
     let q8: [&QuantX; 8] = std::array::from_fn(|i| &qxs[i]);
-    let mut out = vec![0.0f32; TOKENS * ROWS];
+    let mut out = vec![0.0f32; 16 * ROWS];
     let stride = ROWS;
 
     println!(
@@ -86,35 +88,74 @@ fn main() {
             b[1] = 0x3c; // f16 1.0, little endian
         }
 
-        let mut samples: Vec<u128> = Vec::new();
-        for rep in 0..REPS {
-            let started = Instant::now();
-            for row in 0..ROWS {
-                let row_raw = &raw[row * rb..(row + 1) * rb];
-                // SAFETY: the 8 destinations are disjoint (stride == ROWS) and
-                // the row is in bounds.
-                unsafe {
-                    cpu_moe::dot_q8_multi8(ty, row_raw, &q8, &x, out.as_mut_ptr().add(row), stride);
+        let reps = std::env::var("BENCH_REPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(REPS);
+        for (label, ntok) in [("multi4", 4usize), ("multi8", 8), ("multi16", 16)] {
+            let mut samples: Vec<u128> = Vec::new();
+            for rep in 0..reps {
+                let started = Instant::now();
+                for row in 0..ROWS {
+                    let row_raw = &raw[row * rb..(row + 1) * rb];
+                    // SAFETY: the destinations are disjoint (stride == ROWS)
+                    // and the row is in bounds.
+                    unsafe {
+                        match ntok {
+                            4 => {
+                                let q4: [&QuantX; 4] = std::array::from_fn(|i| &qxs[i]);
+                                cpu_moe::dot_q8_multi4(
+                                    ty,
+                                    row_raw,
+                                    &q4,
+                                    &x,
+                                    out.as_mut_ptr().add(row),
+                                    stride,
+                                );
+                            }
+                            8 => {
+                                cpu_moe::dot_q8_multi8(
+                                    ty,
+                                    row_raw,
+                                    &q8,
+                                    &x,
+                                    out.as_mut_ptr().add(row),
+                                    stride,
+                                );
+                            }
+                            _ => {
+                                let q16: [&QuantX; 16] = std::array::from_fn(|i| &qxs[i]);
+                                cpu_moe::dot_q8_multi16(
+                                    ty,
+                                    row_raw,
+                                    &q16,
+                                    &x,
+                                    out.as_mut_ptr().add(row),
+                                    stride,
+                                );
+                            }
+                        }
+                    }
+                }
+                let ns = started.elapsed().as_nanos();
+                // The first pass warms the caches and the kernel's data.
+                if rep > 0 {
+                    samples.push(ns);
                 }
             }
-            let ns = started.elapsed().as_nanos();
-            // The first pass warms the caches and the kernel's data.
-            if rep > 0 {
-                samples.push(ns);
-            }
+            samples.sort();
+            let median = samples[samples.len() / 2];
+            let per_row_tok = median as f64 / (ROWS * ntok) as f64;
+            let macs = (ROWS * ntok * COLS) as f64;
+            let gmacs = macs / (median as f64 / 1.0e9) / 1.0e9;
+            println!(
+                "{:<8} {:>10} {:>12.2} {:>12.1} {:>10}",
+                format!("{ty:?}"),
+                label,
+                per_row_tok,
+                gmacs,
+                ROWS
+            );
         }
-        samples.sort();
-        let median = samples[samples.len() / 2];
-        let per_row_tok = median as f64 / (ROWS * TOKENS) as f64;
-        let macs = (ROWS * TOKENS * COLS) as f64;
-        let gmacs = macs / (median as f64 / 1.0e9) / 1.0e9;
-        println!(
-            "{:<8} {:>10} {:>12.2} {:>12.1} {:>10}",
-            format!("{ty:?}"),
-            "multi8",
-            per_row_tok,
-            gmacs,
-            ROWS
-        );
     }
 }
