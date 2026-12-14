@@ -1783,20 +1783,34 @@ impl<'a> Model<'a> {
         // SwiGLU per (expert, token) and for the shared expert, remembering
         // where each (token, slot) landed for the down pass.
         let tact = mark();
-        let mut dact: Vec<Vec<f32>> = Vec::with_capacity(used.len());
+        let mut dact: Vec<Vec<f32>> = used
+            .iter()
+            .map(|&e| vec![0.0f32; ff * buckets[e].len()])
+            .collect();
         let mut place = vec![(0usize, 0usize); n * k];
-        for (i, &e) in used.iter().enumerate() {
-            let slots = &buckets[e];
+        // Each (expert, slot) row is independent and keeps the exact scalar
+        // arithmetic; only wide batches pay for the parallel dispatch.
+        let swiglu = |(i, act): (usize, &mut Vec<f32>)| {
             let gate = &gu[2 * i];
             let up = &gu[2 * i + 1];
-            let mut act = vec![0.0f32; ff * slots.len()];
-            for (c, &(t, kk)) in slots.iter().enumerate() {
-                for j in 0..ff {
-                    act[c * ff + j] = silu(gate[c * ff + j]) * up[c * ff + j];
+            for (c, row) in act.chunks_mut(ff).enumerate() {
+                let g = &gate[c * ff..(c + 1) * ff];
+                let u = &up[c * ff..(c + 1) * ff];
+                for ((o, &gv), &uv) in row.iter_mut().zip(g).zip(u) {
+                    *o = silu(gv) * uv;
                 }
+            }
+        };
+        if n >= 16 {
+            use rayon::prelude::*;
+            dact.par_iter_mut().enumerate().for_each(swiglu);
+        } else {
+            dact.iter_mut().enumerate().for_each(swiglu);
+        }
+        for (i, &e) in used.iter().enumerate() {
+            for (c, &(t, kk)) in buckets[e].iter().enumerate() {
                 place[t * k + kk] = (i, c);
             }
-            dact.push(act);
         }
         let sgate = &gu[2 * used.len()];
         let sup = &gu[2 * used.len() + 1];
@@ -1817,15 +1831,21 @@ impl<'a> Model<'a> {
         // Accumulate the selected experts in top-k order, then the shared one.
         let tacc = mark();
         let mut moe_out = vec![0.0f32; hidden * n];
-        for t in 0..n {
+        let accum = |(t, row): (usize, &mut [f32])| {
             for (kk, sel) in selected[t].iter().enumerate() {
                 let (si, c) = place[t * k + kk];
                 let w = sel.1;
                 let d = &down[si][c * hidden..(c + 1) * hidden];
-                for (o, &v) in moe_out[t * hidden..(t + 1) * hidden].iter_mut().zip(d) {
+                for (o, &v) in row.iter_mut().zip(d) {
                     *o += w * v;
                 }
             }
+        };
+        if n >= 16 {
+            use rayon::prelude::*;
+            moe_out.par_chunks_mut(hidden).enumerate().for_each(accum);
+        } else {
+            moe_out.chunks_mut(hidden).enumerate().for_each(accum);
         }
         end(SEC_MOE_STAGE, tacc);
         if tracing {
