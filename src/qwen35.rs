@@ -1609,12 +1609,19 @@ impl<'a> Model<'a> {
         })
     }
 
-    fn dequant_q6k_row(&self, row: usize) -> Vec<f32> {
+    /// Dequantize one token-embedding row. The fast path is only valid when
+    /// the file actually stores `token_embd` as Q6_K; other quants (IQ2_S,
+    /// Q4_K, ...) go through the generic dequantizer.
+    fn dequant_embd_row(&self, row: usize) -> Vec<f32> {
         let t = &self.tok_embd;
         let raw = t.row(row);
         let n = t.cols;
-        let nb = n / 256;
         let mut out = vec![0.0f32; n];
+        if t.ty != GgmlType::Q6K {
+            crate::quant::dequant(t.ty, raw, &mut out).expect("validated embedding row");
+            return out;
+        }
+        let nb = n / 256;
         for i in 0..nb {
             let b = &raw[i * 210..];
             let d = f16_at(b, 208);
@@ -2008,7 +2015,7 @@ impl<'a> Model<'a> {
     /// the non-last rows of a batched prefill, where llama.cpp crops them away too.
     fn forward_inner(&self, st: &mut State, token: u32, want_logits: bool) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let mut cur = phase::time(0, || self.dequant_q6k_row(token as usize));
+        let mut cur = phase::time(0, || self.dequant_embd_row(token as usize));
         dump("model.input_embed", &cur);
         for (il, layer) in self.layers.iter().enumerate() {
             let inp_sa = cur;
