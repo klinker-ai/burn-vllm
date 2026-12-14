@@ -1528,15 +1528,19 @@ impl<'a> Model<'a> {
             }
             // Each token's row is independent; the row keeps the exact per-head
             // operation order, so parallelizing changes no result.
-            out.par_chunks_mut(q_dim).enumerate().for_each(|(t, row)| {
-                let pos = p0 + t;
-                let start = if swa {
-                    (pos + 1).saturating_sub(window)
-                } else {
-                    0
-                };
-                let mut vkq = vec![0.0f32; vd];
-                for h in 0..n_heads {
+            // One task per (token, head): a decode batch has a single row, so
+            // parallelizing over rows alone would leave its 20 heads serial.
+            out.par_chunks_mut(vd).enumerate().for_each_init(
+                || vec![0.0f32; vd],
+                |mut vkq: &mut Vec<f32>, (idx, row): (usize, &mut [f32])| {
+                    let t = idx / n_heads;
+                    let h = idx % n_heads;
+                    let pos = p0 + t;
+                    let start = if swa {
+                        (pos + 1).saturating_sub(window)
+                    } else {
+                        0
+                    };
                     let kh = h / group;
                     let qh = &qf16[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
                     // Online softmax exactly as ggml's CPU flash attention.
@@ -1563,9 +1567,9 @@ impl<'a> Model<'a> {
                     }
                     let inv = if ssum == 0.0 { 0.0 } else { 1.0 / ssum };
                     scale_in_place(&mut vkq, inv);
-                    row[h * vd..(h + 1) * vd].copy_from_slice(&vkq);
-                }
-            });
+                    row.copy_from_slice(&vkq);
+                },
+            );
             end(SEC_ATTN, tattn);
             out
         };
