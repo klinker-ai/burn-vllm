@@ -132,6 +132,29 @@ impl CpuBudget {
         BUDGET.get().copied().unwrap_or_else(Self::from_env)
     }
 
+    /// When running a GPU-accelerated MoE model (`qwen35moe`), the global decode pool is idle
+    /// during token decode and `MOE_POOL` is the primary CPU compute pool. Expand `MOE_POOL`
+    /// to ~5/8 of host threads (capped at 12) unless the caller pinned `BURN_CPU_MOE_THREADS`.
+    /// Must be called before `MOE_POOL` is first touched.
+    pub fn tune_for_gpu_moe(self, user_pinned_moe: bool) {
+        if user_pinned_moe || self.moe == 0 {
+            return;
+        }
+        let target = ((self.total * 5) / 8).clamp(4, 12).min(self.total);
+        if target > self.moe {
+            // SAFETY: called single-threaded during startup before `MOE_POOL` initializes.
+            unsafe {
+                std::env::set_var(MOE_VAR, target.to_string());
+            }
+            eprintln!("cpu budget (gpu-moe): moe={} (was {})", target, self.moe);
+        }
+    }
+
+    /// Whether the user explicitly pinned `BURN_CPU_MOE_THREADS` before `init()`.
+    pub fn moe_env_set() -> bool {
+        env_usize(MOE_VAR).is_some()
+    }
+
     /// Tokio reads this at runtime construction, after `init`, so it can use the share.
     pub fn server_workers() -> usize {
         Self::resolved().server
