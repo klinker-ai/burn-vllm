@@ -1209,7 +1209,6 @@ fn paged_attn_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
     Ok(())
 }
 
-
 fn paged_attn_q8_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
     let (nh, nkv, hd, rope_dim, theta, eps) =
         (4usize, 2usize, 256usize, 64usize, 1.0e7f32, 1e-6f32);
@@ -1410,12 +1409,7 @@ fn radix_test(gpu: &Gpu) -> Result<()> {
         .alloc_page_with_offload(gpu, &mut off_radix)
         .unwrap();
     let prefix: Vec<u32> = (1000..1032).collect();
-    off_radix.insert_prefix(
-        &prefix,
-        &[pa, pb],
-        Some(mk_ckpt(3.0)),
-        &mut tiny_pool.pages,
-    );
+    off_radix.insert_prefix(&prefix, &[pa, pb], Some(mk_ckpt(3.0)), &mut tiny_pool.pages);
     tiny_pool.unpin(pa);
     tiny_pool.unpin(pb);
     // Allocating 2 fresh pages forces offloading `prefix` to host RAM.

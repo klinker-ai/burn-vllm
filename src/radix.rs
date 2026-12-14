@@ -441,14 +441,8 @@ impl KvPool {
 trait PoolOps {
     fn pin_page(&mut self, page: u32);
     fn unpin_page(&mut self, page: u32);
-    fn mark_radix(&mut self, page: u32);
     fn unmark_radix(&mut self, page: u32);
-    fn restore_page(
-        &mut self,
-        gpu: &Gpu,
-        radix: &mut RadixTree,
-        hp: &HostKvPage,
-    ) -> Option<u32>;
+    fn restore_page(&mut self, gpu: &Gpu, radix: &mut RadixTree, hp: &HostKvPage) -> Option<u32>;
 }
 
 impl PoolOps for PageAllocator {
@@ -457,9 +451,6 @@ impl PoolOps for PageAllocator {
     }
     fn unpin_page(&mut self, page: u32) {
         self.unpin(page);
-    }
-    fn mark_radix(&mut self, page: u32) {
-        PageAllocator::mark_radix(self, page);
     }
     fn unmark_radix(&mut self, page: u32) {
         self.in_radix[page as usize] = false;
@@ -481,18 +472,10 @@ impl PoolOps for KvPool {
     fn unpin_page(&mut self, page: u32) {
         self.pages.unpin(page);
     }
-    fn mark_radix(&mut self, page: u32) {
-        self.pages.mark_radix(page);
-    }
     fn unmark_radix(&mut self, page: u32) {
         self.pages.in_radix[page as usize] = false;
     }
-    fn restore_page(
-        &mut self,
-        gpu: &Gpu,
-        radix: &mut RadixTree,
-        hp: &HostKvPage,
-    ) -> Option<u32> {
+    fn restore_page(&mut self, gpu: &Gpu, radix: &mut RadixTree, hp: &HostKvPage) -> Option<u32> {
         let pid = self.alloc_page_with_offload(gpu, radix)?;
         self.write_page_from_host(gpu, pid, hp);
         self.mark_radix(pid);

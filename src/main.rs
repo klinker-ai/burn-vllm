@@ -862,17 +862,61 @@ fn main() -> Result<()> {
         return run_qwen35_cpu(&args, &gguf);
     }
 
-    // Gemma4 (dense text) likewise runs on the direct-CPU forward; there is no
-    // GPU-resident variant of this architecture in the CubeCL model loader.
+    // Gemma4 (dense text) runs on the direct-CPU forward, with optional
+    // GPU-resident layers (hybrid offload) when a GPU device is available.
     if gguf.architecture()? == "gemma4" {
         if matches!(mode, RunMode::Selftest | RunMode::Bench) {
             bail!("gemma4: --selftest/--bench are not supported (CPU forward only)");
         }
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
-        let model = gemma4::Model::new(&gguf)?;
+        // Hybrid GPU offload by default: whole layers resident on the GPU run
+        // their matvecs there, the rest on the CPU path (the 12B Q8_0 weights
+        // exceed this host's 8 GiB VRAM, so at most a subset can be resident).
+        // `--backend cpu` forces the pure CPU forward.
+        #[cfg(feature = "cubecl")]
+        let want_gpu = !matches!(args.backend.as_deref(), Some("cpu"));
+        #[cfg(feature = "cubecl")]
+        let (model, gpu_note) = if want_gpu {
+            match device(args.backend.as_deref()).map(gpu::Gpu::new) {
+                Ok(gpu) => {
+                    eprintln!("device: {} (plane {})", gpu.client.name(), gpu.plane);
+                    let total = args
+                        .vram_gb
+                        .map(|g| (g * (1u64 << 30) as f64) as usize)
+                        .or_else(|| {
+                            gpu.client
+                                .properties()
+                                .memory
+                                .max_memory()
+                                .map(|v| v as usize)
+                        })
+                        .unwrap_or(8 << 30);
+                    let effective = if args.vram_gb.is_none() && gpu.is_wgpu {
+                        total * 4 / 5
+                    } else {
+                        total
+                    };
+                    let budget = effective
+                        .saturating_sub(tier::auto_vram_reserve(total as u64) as usize)
+                        .saturating_sub(256 << 20);
+                    let (model, resident) =
+                        gemma4::Model::new_with_gpu(&gguf, gpu, budget, args.gpu_layers)?;
+                    (model, format!("GPU hybrid: {resident} layers resident"))
+                }
+                Err(e) if args.backend.is_none() => {
+                    eprintln!("warning: no GPU device ({e:#}); falling back to CPU");
+                    (gemma4::Model::new(&gguf)?, "CPU".to_string())
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            (gemma4::Model::new(&gguf)?, "CPU".to_string())
+        };
+        #[cfg(not(feature = "cubecl"))]
+        let (model, gpu_note) = (gemma4::Model::new(&gguf)?, "CPU".to_string());
         let cfg = model.config();
         eprintln!(
-            "gemma4 CPU: {} layers, hidden {}, vocab {}, softcap {}",
+            "gemma4 {gpu_note}: {} layers, hidden {}, vocab {}, softcap {}",
             cfg.layers, cfg.hidden, cfg.vocab, cfg.softcap
         );
         let mut stop: Vec<u32> = vec![tok.eos];
@@ -937,7 +981,7 @@ fn main() -> Result<()> {
         println!();
         let decode_secs = decode.elapsed().as_secs_f64();
         eprintln!(
-            "gemma4 CPU: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s)",
+            "gemma4: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s)",
             prompt.len(),
             prefill.as_secs_f64(),
             prompt.len() as f64 / prefill.as_secs_f64().max(1e-9),

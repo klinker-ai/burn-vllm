@@ -11,7 +11,9 @@
 //! are rejected at load time; this path covers the dense text checkpoints.
 
 use crate::cpu_moe::{QuantX, dot_q8};
-use crate::quant::GgmlType;
+#[cfg(feature = "cubecl")]
+use crate::gpu::{Gpu, QWeight};
+use crate::quant::{self, GgmlType};
 use anyhow::{Result, ensure};
 use lm_loader::{Gguf, TensorInfo};
 use rayon::prelude::*;
@@ -302,18 +304,164 @@ impl State {
     }
 }
 
+/// One layer's projection weights resident on the GPU (hybrid offload: layers
+/// not resident here run the identical matvecs on the CPU path).
+#[cfg(feature = "cubecl")]
+struct GpuLayer {
+    q: QWeight,
+    k: QWeight,
+    v: Option<QWeight>,
+    o: QWeight,
+    gate: QWeight,
+    up: QWeight,
+    down: QWeight,
+}
+
+#[cfg(feature = "cubecl")]
+impl GpuLayer {
+    fn bytes(&self) -> usize {
+        self.q.bytes()
+            + self.k.bytes()
+            + self.v.as_ref().map_or(0, QWeight::bytes)
+            + self.o.bytes()
+            + self.gate.bytes()
+            + self.up.bytes()
+            + self.down.bytes()
+    }
+}
+
 pub struct Model<'a> {
     g: &'a Gguf,
     cfg: Config,
+    #[cfg(feature = "cubecl")]
+    gpu: Option<Gpu>,
+    #[cfg(feature = "cubecl")]
+    gpu_layers: Vec<Option<GpuLayer>>,
+    #[cfg(feature = "cubecl")]
+    gpu_lm_head: Option<QWeight>,
 }
 
 impl<'a> Model<'a> {
+    #[cfg(not(feature = "cubecl"))]
     pub fn new(g: &'a Gguf) -> Result<Self> {
         validate(g)?;
+        let cfg = Config::from_gguf(g)?;
+        Ok(Self { g, cfg })
+    }
+
+    #[cfg(feature = "cubecl")]
+    pub fn new(g: &'a Gguf) -> Result<Self> {
+        validate(g)?;
+        let cfg = Config::from_gguf(g)?;
+        let gpu_layers = (0..cfg.layers).map(|_| None).collect();
         Ok(Self {
             g,
-            cfg: Config::from_gguf(g)?,
+            cfg,
+            gpu: None,
+            gpu_layers,
+            gpu_lm_head: None,
         })
+    }
+
+    /// Hybrid GPU offload: upload whole layers (front to back) until `budget`
+    /// bytes of device weights are resident, capped at `max_layers` layers.
+    /// The tied lm_head is uploaded only when budget remains after all layers.
+    /// Returns the number of resident layers.
+    #[cfg(feature = "cubecl")]
+    pub fn new_with_gpu(
+        g: &'a Gguf,
+        gpu: Gpu,
+        budget: usize,
+        max_layers: Option<usize>,
+    ) -> Result<(Self, usize)> {
+        let mut model = Self::new(g)?;
+        let cfg = model.cfg.clone();
+        let mut used = 0usize;
+        let mut gpu_layers: Vec<Option<GpuLayer>> = Vec::with_capacity(cfg.layers);
+        for il in 0..cfg.layers {
+            if max_layers.is_some_and(|m| il >= m) {
+                gpu_layers.push(None);
+                continue;
+            }
+            let b = format!("blk.{il}.");
+            let layer = GpuLayer {
+                q: model.upload(&gpu, &format!("{b}attn_q.weight"))?,
+                k: model.upload(&gpu, &format!("{b}attn_k.weight"))?,
+                v: match model.g.tensor(&format!("{b}attn_v.weight")) {
+                    Ok(_) => Some(model.upload(&gpu, &format!("{b}attn_v.weight"))?),
+                    Err(_) => None,
+                },
+                o: model.upload(&gpu, &format!("{b}attn_output.weight"))?,
+                gate: model.upload(&gpu, &format!("{b}ffn_gate.weight"))?,
+                up: model.upload(&gpu, &format!("{b}ffn_up.weight"))?,
+                down: model.upload(&gpu, &format!("{b}ffn_down.weight"))?,
+            };
+            if used.saturating_add(layer.bytes()) > budget {
+                gpu_layers.push(None);
+                // Later layers are the same size classes; stop trying to fit more.
+                gpu_layers.extend((il + 1..cfg.layers).map(|_| None));
+                break;
+            }
+            used += layer.bytes();
+            gpu_layers.push(Some(layer));
+        }
+        while gpu_layers.len() < cfg.layers {
+            gpu_layers.push(None);
+        }
+        let resident = gpu_layers.iter().filter(|l| l.is_some()).count();
+        let gpu_lm_head = if resident == cfg.layers {
+            let head_name = if g.tensors.contains_key("output.weight") {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let head = model.upload(&gpu, head_name)?;
+            if used.saturating_add(head.bytes()) <= budget {
+                Some(head)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        model.gpu = Some(gpu);
+        model.gpu_layers = gpu_layers;
+        model.gpu_lm_head = gpu_lm_head;
+        Ok((model, resident))
+    }
+
+    #[cfg(feature = "cubecl")]
+    fn upload(&self, gpu: &Gpu, name: &str) -> Result<QWeight> {
+        let (t, raw) = self.tensor(name)?;
+        let p = quant::repack(t.ty, raw);
+        Ok(QWeight {
+            fmt: p.fmt,
+            k: t.dims[0] as usize,
+            n: t.dims[1] as usize,
+            w0: gpu.upload_u32(&p.w0),
+            w1: gpu.upload_u32(&p.w1),
+        })
+    }
+
+    /// GPU matvec for one resident weight; `x` is uploaded once per call.
+    #[cfg(feature = "cubecl")]
+    fn gpu_mat(&self, w: &QWeight, x: &[f32]) -> Vec<f32> {
+        let gpu = self.gpu.as_ref().expect("gpu_mat without gpu");
+        let xb = gpu.upload_f32(x);
+        let out = gpu.linear(w, &xb, 1, usize::MAX);
+        gpu.read_f32(&out)
+    }
+
+    #[cfg(feature = "cubecl")]
+    fn gpu_mat_multi(&self, ws: &[&QWeight], x: &[f32]) -> Vec<Vec<f32>> {
+        let gpu = self.gpu.as_ref().expect("gpu_mat_multi without gpu");
+        let xb = gpu.upload_f32(x);
+        ws.iter()
+            .map(|w| {
+                let out = gpu.linear(w, &xb, 1, usize::MAX);
+                gpu.read_f32(&out)
+            })
+            .collect()
     }
 
     pub fn config(&self) -> &Config {
@@ -364,15 +512,36 @@ impl<'a> Model<'a> {
             let residual = x.clone();
             let h = rms_norm(&x, &self.vec(&format!("{b}attn_norm.weight"))?, cfg.eps);
             let qx_h = QuantX::from_f32(&h);
-            let (qt, qr) = self.tensor(&format!("{b}attn_q.weight"))?;
-            let (kt, kr) = self.tensor(&format!("{b}attn_k.weight"))?;
-            let vt = self.g.tensor(&format!("{b}attn_v.weight")).ok();
-            let has_v = vt.is_some();
-            let mut proj = if let Some(vt) = vt {
-                let vr = self.g.bytes(vt);
-                matvec_multi(&[(qt, qr), (kt, kr), (vt, vr)], &h, Some(&qx_h))
+            let has_v = self.g.tensor(&format!("{b}attn_v.weight")).is_ok();
+            #[cfg(feature = "cubecl")]
+            let mut proj = if let Some(gl) = &self.gpu_layers[il] {
+                let mut ws: Vec<&QWeight> = vec![&gl.q, &gl.k];
+                if let Some(v) = &gl.v {
+                    ws.push(v);
+                }
+                self.gpu_mat_multi(&ws, &h)
             } else {
-                matvec_multi(&[(qt, qr), (kt, kr)], &h, Some(&qx_h))
+                let (qt, qr) = self.tensor(&format!("{b}attn_q.weight"))?;
+                let (kt, kr) = self.tensor(&format!("{b}attn_k.weight"))?;
+                let vt = self.g.tensor(&format!("{b}attn_v.weight")).ok();
+                if let Some(vt) = vt {
+                    let vr = self.g.bytes(vt);
+                    matvec_multi(&[(qt, qr), (kt, kr), (vt, vr)], &h, Some(&qx_h))
+                } else {
+                    matvec_multi(&[(qt, qr), (kt, kr)], &h, Some(&qx_h))
+                }
+            };
+            #[cfg(not(feature = "cubecl"))]
+            let mut proj = {
+                let (qt, qr) = self.tensor(&format!("{b}attn_q.weight"))?;
+                let (kt, kr) = self.tensor(&format!("{b}attn_k.weight"))?;
+                let vt = self.g.tensor(&format!("{b}attn_v.weight")).ok();
+                if let Some(vt) = vt {
+                    let vr = self.g.bytes(vt);
+                    matvec_multi(&[(qt, qr), (kt, kr), (vt, vr)], &h, Some(&qx_h))
+                } else {
+                    matvec_multi(&[(qt, qr), (kt, kr)], &h, Some(&qx_h))
+                }
             };
             let mut q = proj.remove(0);
             let mut k = proj.remove(0);
@@ -440,6 +609,12 @@ impl<'a> Model<'a> {
                 }
             });
             let qx_attn = QuantX::from_f32(&attn);
+            #[cfg(feature = "cubecl")]
+            let a = match &self.gpu_layers[il] {
+                Some(gl) => self.gpu_mat(&gl.o, &attn),
+                None => self.mat(&format!("{b}attn_output.weight"), &attn, Some(&qx_attn))?,
+            };
+            #[cfg(not(feature = "cubecl"))]
             let a = self.mat(&format!("{b}attn_output.weight"), &attn, Some(&qx_attn))?;
             let a = rms_norm(
                 &a,
@@ -455,9 +630,21 @@ impl<'a> Model<'a> {
                 cfg.eps,
             );
             let qx_z = QuantX::from_f32(&z);
-            let (gt, gr) = self.tensor(&format!("{b}ffn_gate.weight"))?;
-            let (ut, ur) = self.tensor(&format!("{b}ffn_up.weight"))?;
-            let mut gu = matvec_multi(&[(gt, gr), (ut, ur)], &z, Some(&qx_z));
+            #[cfg(feature = "cubecl")]
+            let mut gu = match &self.gpu_layers[il] {
+                Some(gl) => self.gpu_mat_multi(&[&gl.gate, &gl.up], &z),
+                None => {
+                    let (gt, gr) = self.tensor(&format!("{b}ffn_gate.weight"))?;
+                    let (ut, ur) = self.tensor(&format!("{b}ffn_up.weight"))?;
+                    matvec_multi(&[(gt, gr), (ut, ur)], &z, Some(&qx_z))
+                }
+            };
+            #[cfg(not(feature = "cubecl"))]
+            let mut gu = {
+                let (gt, gr) = self.tensor(&format!("{b}ffn_gate.weight"))?;
+                let (ut, ur) = self.tensor(&format!("{b}ffn_up.weight"))?;
+                matvec_multi(&[(gt, gr), (ut, ur)], &z, Some(&qx_z))
+            };
             let gate = gu.remove(0);
             let up = gu.remove(0);
             let act: Vec<f32> = gate
@@ -466,6 +653,12 @@ impl<'a> Model<'a> {
                 .map(|(&gv, &uv)| gelu_tanh(gv) * uv)
                 .collect();
             let qx_act = QuantX::from_f32(&act);
+            #[cfg(feature = "cubecl")]
+            let down = match &self.gpu_layers[il] {
+                Some(gl) => self.gpu_mat(&gl.down, &act),
+                None => self.mat(&format!("{b}ffn_down.weight"), &act, Some(&qx_act))?,
+            };
+            #[cfg(not(feature = "cubecl"))]
             let down = self.mat(&format!("{b}ffn_down.weight"), &act, Some(&qx_act))?;
             let down = rms_norm(
                 &down,
@@ -489,6 +682,12 @@ impl<'a> Model<'a> {
         } else {
             "token_embd.weight"
         };
+        #[cfg(feature = "cubecl")]
+        let mut logits = match &self.gpu_lm_head {
+            Some(w) => self.gpu_mat(w, &norm),
+            None => self.mat(head, &norm, Some(&qx_norm))?,
+        };
+        #[cfg(not(feature = "cubecl"))]
         let mut logits = self.mat(head, &norm, Some(&qx_norm))?;
         if cfg.softcap > 0.0 {
             for v in &mut logits {
