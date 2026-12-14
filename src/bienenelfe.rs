@@ -371,6 +371,47 @@ fn block_abs_max(xb: &[f32]) -> (f32, f32) {
     }
 }
 
+/// `qs[j] = (iscale * x[j]).round().min(127) as i8`, four lanes at a time.
+/// `f32::round` is ties-away-from-zero (`frinta`) and `f32::min` ignores NaN
+/// (`fminnm`), so the vector form rounds exactly like the scalar expression.
+#[inline]
+fn quantize_q8_k_block(xb: &[f32], iscale: f32, qs: &mut [i8]) {
+    debug_assert_eq!(xb.len(), qs.len());
+    let n = xb.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut j = 0;
+        // SAFETY: NEON is baseline on aarch64 and the loop keeps full loads and
+        // stores inside both slices.
+        unsafe {
+            let isv = vdupq_n_f32(iscale);
+            let maxv = vdupq_n_f32(127.0);
+            while j + 8 <= n {
+                let q0 = vminnmq_f32(
+                    vrndaq_f32(vmulq_f32(isv, vld1q_f32(xb.as_ptr().add(j)))),
+                    maxv,
+                );
+                let q1 = vminnmq_f32(
+                    vrndaq_f32(vmulq_f32(isv, vld1q_f32(xb.as_ptr().add(j + 4)))),
+                    maxv,
+                );
+                let i16v =
+                    vcombine_s16(vqmovn_s32(vcvtq_s32_f32(q0)), vqmovn_s32(vcvtq_s32_f32(q1)));
+                vst1_s8(qs.as_mut_ptr().add(j), vqmovn_s16(i16v));
+                j += 8;
+            }
+        }
+        for (d, &v) in qs[j..].iter_mut().zip(&xb[j..]) {
+            *d = (iscale * v).round().min(127.0) as i8;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (d, &v) in qs.iter_mut().zip(xb) {
+        *d = (iscale * v).round().min(127.0) as i8;
+    }
+}
+
 /// Q8_K activation as the `QuantX` the native dot kernels consume: i8 quants
 /// from ggml's `quantize_row_q8_K_ref` (signed-max scale), the superblock scale
 /// repeated for each 32-element block, and per-block sums of the dequantized
@@ -385,9 +426,7 @@ fn quant_x_q8_k(x: &[f32]) -> QuantX {
         let (amax, max) = block_abs_max(xb);
         let iscale = if amax == 0.0 { 0.0 } else { -127.0 / max };
         let d = if iscale == 0.0 { 0.0 } else { 1.0 / iscale };
-        for (j, &v) in xb.iter().enumerate() {
-            q.qs[bi * 256 + j] = (iscale * v).round().min(127.0) as i8;
-        }
+        quantize_q8_k_block(xb, iscale, &mut q.qs[bi * 256..(bi + 1) * 256]);
         for s in 0..8 {
             q.d[bi * 8 + s] = d;
             q.bsum[bi * 8 + s] = d * block_sum_i8(&q.qs[bi * 256 + s * 32..][..32]);
@@ -1976,6 +2015,41 @@ mod tests {
                     "scale len {len} at {i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn q8_k_quantization_matches_the_scalar_expression() {
+        let mut rng = Lcg(0x5eed_0000_1234_abcd);
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            1e30,
+            -1e30,
+            f32::NAN,
+            f32::INFINITY,
+            -f32::INFINITY,
+        ];
+        for len in [4usize, 8, 12, 256] {
+            let xb: Vec<f32> = (0..len)
+                .map(|_| {
+                    if rng.next() as usize % 3 == 0 {
+                        specials[(rng.next() as usize) % specials.len()]
+                    } else {
+                        (rng.next() as f32 - 2.0e9) / (1 + rng.next() % 1000) as f32
+                    }
+                })
+                .collect();
+            let iscale = (rng.next() as f32) / 1.0e3 - 2.0e5;
+            let mut got = vec![0i8; len];
+            quantize_q8_k_block(&xb, iscale, &mut got);
+            let want: Vec<i8> = xb
+                .iter()
+                .map(|&v| (iscale * v).round().min(127.0) as i8)
+                .collect();
+            assert_eq!(got, want, "len {len} iscale {iscale}");
         }
     }
 
