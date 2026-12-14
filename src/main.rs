@@ -353,6 +353,33 @@ fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
     Ok(())
 }
 
+/// The CPU server sees a model through this adapter: prefill a chunk, then decode a token.
+struct Qwen4Cpu<'a>(&'a qwen4::Model<'a>);
+
+impl server::CpuRunner for Qwen4Cpu<'_> {
+    type State = qwen4::State;
+
+    fn new_state(&self) -> qwen4::State {
+        qwen4::State::new(self.0.config())
+    }
+
+    fn prefill(&self, st: &mut qwen4::State, chunk: &[u32]) -> Result<Vec<f32>> {
+        self.0.forward(st, chunk)
+    }
+
+    fn decode(&self, st: &mut qwen4::State, token: u32) -> Result<Vec<f32>> {
+        self.0.forward(st, &[token])
+    }
+}
+
+/// A `--serve` request must never be silently ignored by a CLI-only dispatch.
+fn no_serve(args: &Cli) -> Result<()> {
+    if args.serve.is_some() {
+        bail!("--serve is not supported for this model on the CPU path");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = Cli::parse();
     if args.cpu_threads == Some(0) {
@@ -381,6 +408,7 @@ fn main() -> Result<()> {
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
+        no_serve(&args)?;
         let cfg = olala::OlalaConfig::from_gguf(&gguf)?;
         eprintln!("{}", cfg.summary());
         olala::validate(&gguf)?;
@@ -443,6 +471,7 @@ fn main() -> Result<()> {
         .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
     // Hy4-flash CPU forward (P2): greedy decode with explicit prompt IDs.
     if gguf.architecture()? == "hy_v4_flash" {
+        no_serve(&args)?;
         let cfg = hy4::Config::from_gguf(&gguf)?;
         eprintln!("{}", cfg.summary());
         hy4::validate(&gguf)?;
@@ -527,6 +556,7 @@ fn main() -> Result<()> {
     // Inkling-2 runs entirely on the CPU path with native quantized dots; creating a GPU
     // device here would fail on hosts without CUDA/wgpu before we ever reach the model.
     if gguf.architecture()? == "inkling2_loop" {
+        no_serve(&args)?;
         if let Some(path) = args.mc_eval.as_deref() {
             return mc_eval::run(&gguf, path, args.mc_limit);
         }
@@ -593,6 +623,25 @@ fn main() -> Result<()> {
             Err(_) => tok.encode(&text)?,
         };
         let model = qwen4::Model::new(&gguf)?;
+        if let Some(addr) = args.serve {
+            return server::serve_cpu(
+                Qwen4Cpu(&model),
+                tok,
+                server::Options {
+                    addr,
+                    model_name: "burn-vllm-qwen4exp".into(),
+                    think: !args.no_think,
+                    ctx: args.ctx,
+                    base: generate::Params {
+                        max_new: args.n,
+                        chunk: args.chunk,
+                        sampling: args.sampling(),
+                        spec_k: 0,
+                        stop: Vec::new(),
+                    },
+                },
+            );
+        }
         let mut st = qwen4::State::new(model.config());
         eprintln!(
             "qwen4exp: {} layers, {} experts, prompt {} tokens",
@@ -621,6 +670,7 @@ fn main() -> Result<()> {
     }
 
     if gguf.meta_str("general.architecture")? == "kolibri1" {
+        no_serve(&args)?;
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
         let prompt = tok.encode(&args.prompts[0])?;
         if std::env::var_os("INKLING2_DEBUG").is_some() {
