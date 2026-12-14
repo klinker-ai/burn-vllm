@@ -1712,7 +1712,15 @@ impl<'a> Model<'a> {
             let biased: Vec<f32> = logits.iter().zip(&bias).map(|(&l, &b)| l + b).collect();
 
             let mut order: Vec<usize> = (0..ne).collect();
-            order.sort_by(|&a, &b| biased[b].total_cmp(&biased[a]));
+            // Same total order as the stable full sort (descending value, ties
+            // by id), but select the top-k first: O(ne) instead of ne log ne.
+            let cmp =
+                |&a: &usize, &b: &usize| biased[b].total_cmp(&biased[a]).then_with(|| a.cmp(&b));
+            if k < ne {
+                order.select_nth_unstable_by(k - 1, cmp);
+                order.truncate(k);
+            }
+            order.sort_unstable_by(cmp);
             let top = &order[..k];
 
             let mut weights: Vec<f32> = top.iter().map(|&e| probs[e]).collect();
