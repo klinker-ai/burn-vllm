@@ -3,6 +3,7 @@ mod cpu_moe;
 mod embed;
 mod fa_exact;
 mod fused;
+mod gemma4;
 mod generate;
 #[cfg(feature = "cubecl")]
 mod gpu;
@@ -861,6 +862,91 @@ fn main() -> Result<()> {
         return run_qwen35_cpu(&args, &gguf);
     }
 
+    // Gemma4 (dense text) likewise runs on the direct-CPU forward; there is no
+    // GPU-resident variant of this architecture in the CubeCL model loader.
+    if gguf.architecture()? == "gemma4" {
+        if matches!(mode, RunMode::Selftest | RunMode::Bench) {
+            bail!("gemma4: --selftest/--bench are not supported (CPU forward only)");
+        }
+        let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let model = gemma4::Model::new(&gguf)?;
+        let cfg = model.config();
+        eprintln!(
+            "gemma4 CPU: {} layers, hidden {}, vocab {}, softcap {}",
+            cfg.layers, cfg.hidden, cfg.vocab, cfg.softcap
+        );
+        let mut stop: Vec<u32> = vec![tok.eos];
+        for s in ["<turn|>", "<eos>", "<end_of_turn>"] {
+            if let Some(id) = tok.token_id(s)
+                && !stop.contains(&id)
+            {
+                stop.push(id);
+            }
+        }
+        if args.serve.is_some() {
+            bail!(
+                "gemma4: --serve is not supported (the HTTP chat path renders ChatML, not Gemma4 turns)"
+            );
+        }
+        let text = if args.raw {
+            args.prompts[0].clone()
+        } else {
+            gemma4::chat_prompt([("user", args.prompts[0].as_str())], !args.no_think)
+        };
+        let prompt: Vec<u32> = match std::env::var("GEMMA4_PROMPT_IDS") {
+            Ok(v) => v
+                .split(',')
+                .filter_map(|t| t.trim().parse::<u32>().ok())
+                .collect(),
+            Err(_) => tok.encode(&text)?,
+        };
+        if std::env::var_os("GEMMA4_DEBUG").is_some() {
+            eprintln!("gemma4 prompt ids: {prompt:?}");
+        }
+        let mut st = gemma4::State::new(cfg);
+        let mut sampler = sampler::Sampler::new(args.sampling());
+        let started = Instant::now();
+        let mut logits = Vec::new();
+        for &t in &prompt {
+            logits = model.forward(&mut st, t)?;
+        }
+        let prefill = started.elapsed();
+        let mut out_bytes: Vec<u8> = Vec::new();
+        let mut printed = 0usize;
+        let mut generated = 0usize;
+        let decode = Instant::now();
+        for _ in 0..args.n {
+            let next = sampler.sample(&logits);
+            if stop.contains(&next) {
+                break;
+            }
+            out_bytes.extend(tok.token_bytes(next));
+            let valid = match std::str::from_utf8(&out_bytes[printed..]) {
+                Ok(s) => s.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            print!(
+                "{}",
+                std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
+            );
+            std::io::stdout().flush()?;
+            printed += valid;
+            generated += 1;
+            logits = model.forward(&mut st, next)?;
+        }
+        println!();
+        let decode_secs = decode.elapsed().as_secs_f64();
+        eprintln!(
+            "gemma4 CPU: prefill {} tok in {:.2}s ({:.1} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s)",
+            prompt.len(),
+            prefill.as_secs_f64(),
+            prompt.len() as f64 / prefill.as_secs_f64().max(1e-9),
+            generated,
+            decode_secs,
+            generated as f64 / decode_secs.max(1e-9),
+        );
+        return Ok(());
+    }
 
     #[cfg(not(feature = "cubecl"))]
     {

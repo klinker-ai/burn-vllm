@@ -2,6 +2,11 @@
 //! qwen35 pre-tokenizer) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
 //! (HuggingFace `tokenizer.json` inputs also cover Olmicro.)
 //! qwen35/hy_v4 pre-tokenizers) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
+//!
+//! Gemma4 (`tokenizer.ggml.model = "gemma4"`) is SPM-style BPE, matching llama.cpp
+//! `LLAMA_VOCAB_PRE_TYPE_GEMMA4` / `LLAMA_VOCAB_TYPE_BPE`: spaces are escaped to
+//! U+2581, text is split only on newline runs, merges run over raw Unicode chars,
+//! unknown symbols fall back to `<0xXX>` byte tokens, and a BOS is prepended.
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
@@ -31,6 +36,14 @@ pub struct Tokenizer {
     tokens: Vec<String>,
     vocab: HashMap<String, u32>,
     merges: HashMap<(u32, u32), (u32, u32)>,
+    /// Gemma4 SPM-style BPE: raw-UTF8 symbols, string-pair merge ranks, `<0xXX>` fallback.
+    spm: bool,
+    /// BOS prepended by `encode` in SPM mode (llama.cpp forces add_bos for gemma4).
+    bos: Option<u32>,
+    /// Token-type 6 (byte) tokens, rendered as their single byte in SPM mode.
+    is_byte: Vec<bool>,
+    /// Merge ranks keyed by piece strings (SPM mode; pieces need not be vocab ids).
+    str_merges: HashMap<(String, String), u32>,
     /// Special (control / user-defined) tokens, longest first, matched verbatim.
     specials: Vec<(String, u32)>,
     is_special: Vec<bool>,
@@ -142,14 +155,17 @@ fn hf_sequence_specials(post: &serde_json::Value) -> (Vec<u32>, Vec<u32>) {
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.meta_str("tokenizer.ggml.model")?;
-        if model != "gpt2" {
+        let spm = model == "gemma4";
+        if model != "gpt2" && !spm {
             bail!("unsupported tokenizer model {model}");
         }
+        // Gemma4: pieces are split only on newline runs (llama.cpp GEMMA4 pre-type).
+        const GEMMA4_PRE: &str = r"[^\n]+|[\n]+";
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
         // inkling2 and qwen4 use a GPT-2-style BPE whose merges are skipped when a
         // pre-tokenized piece is already a vocab token; both share the qwen35 regex.
         let ignore_merges = pre == "inkling2" || pre == "qwen4";
-        if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
+        if pre != "qwen35" && pre != "qwen2" && !ignore_merges && !spm {
             eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
         }
         let pre_pattern = if pre == "inkling2" {
@@ -159,7 +175,9 @@ impl Tokenizer {
         };
         // Hy4 (hy_v4) uses the deepseek3/hunyuan-dense regex set from llama.cpp.
         // Its BPE does not use `ignore_merges`, matching our default.
-        let pre_patterns: &[&str] = if pre == "hy_v4" {
+        let pre_patterns: &[&str] = if spm {
+            &[GEMMA4_PRE]
+        } else if pre == "hy_v4" {
             &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN]
         } else {
             if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
@@ -187,9 +205,25 @@ impl Tokenizer {
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
         let mut merges = HashMap::new();
+        let mut str_merges: HashMap<(String, String), u32> = HashMap::new();
         for (rank, m) in g.meta_array("tokenizer.ggml.merges")?.iter().enumerate() {
             let m = m.as_str().context("merge not a string")?;
-            let (a, b) = m.split_once(' ').context("bad merge")?;
+            // llama.cpp splits at the first space after the first byte.
+            let sep = m
+                .as_bytes()
+                .iter()
+                .skip(1)
+                .position(|&c| c == b' ')
+                .map(|i| i + 1);
+            let (a, b) = match sep {
+                Some(i) => (&m[..i], &m[i + 1..]),
+                None => (m, ""),
+            };
+            if spm {
+                str_merges
+                    .entry((a.to_owned(), b.to_owned()))
+                    .or_insert(rank as u32);
+            }
             let (Some(&ia), Some(&ib), Some(&im)) =
                 (vocab.get(a), vocab.get(b), vocab.get(&format!("{a}{b}")))
             else {
@@ -198,6 +232,17 @@ impl Tokenizer {
             merges.entry((ia, ib)).or_insert((rank as u32, im));
         }
         let is_special: Vec<bool> = types.iter().map(|&t| t == 3 || t == 4).collect();
+        let is_byte: Vec<bool> = (0..tokens.len())
+            .map(|i| types.get(i).copied().unwrap_or(1) == 6)
+            .collect();
+        let bos = if spm {
+            g.meta_u64("tokenizer.ggml.bos_token_id")
+                .ok()
+                .map(|i| i as u32)
+                .or_else(|| vocab.get("<bos>").copied())
+        } else {
+            None
+        };
         let mut specials: Vec<(String, u32)> = tokens
             .iter()
             .enumerate()
@@ -216,6 +261,10 @@ impl Tokenizer {
             tokens,
             vocab,
             merges,
+            spm,
+            bos,
+            is_byte,
+            str_merges,
             specials,
             is_special,
             byte_to_char,
@@ -309,9 +358,13 @@ impl Tokenizer {
         let (prefix_ids, suffix_ids) = hf_sequence_specials(&json["post_processor"]);
         let eos = suffix_ids.last().copied().unwrap_or(2);
         Ok(Self {
-            tokens,
+            tokens: tokens.clone(),
             vocab,
             merges,
+            spm: false,
+            bos: None,
+            is_byte: vec![false; tokens.len()],
+            str_merges: HashMap::new(),
             specials,
             is_special,
             byte_to_char,
@@ -420,9 +473,13 @@ impl Tokenizer {
             .map(|(b, &c)| (c, b as u8))
             .collect();
         Ok(Self {
-            tokens,
+            tokens: tokens.clone(),
             vocab,
             merges,
+            spm: false,
+            bos: None,
+            is_byte: vec![false; tokens.len()],
+            str_merges: HashMap::new(),
             specials,
             is_special,
             byte_to_char,
@@ -448,6 +505,22 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let ids = self.encode_no_bos(text)?;
+        // Gemma4 always carries one BOS (llama.cpp forces add_bos); a chat
+        // template that already starts with `<bos>` must not duplicate it.
+        if self.spm
+            && let Some(bos) = self.bos
+            && ids.first() != Some(&bos)
+        {
+            let mut out = Vec::with_capacity(ids.len() + 1);
+            out.push(bos);
+            out.extend(ids);
+            return Ok(out);
+        }
+        Ok(ids)
+    }
+
+    fn encode_no_bos(&self, text: &str) -> Result<Vec<u32>> {
         let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
@@ -476,7 +549,74 @@ impl Tokenizer {
         Ok(out)
     }
 
+    /// SPM-style BPE (gemma4): escape spaces to U+2581, split on newline runs, then
+    /// merge raw Unicode-char symbols by string-pair rank. A symbol with no vocab
+    /// entry falls back to `<0xXX>` byte tokens, as in llama.cpp's BPE session.
+    fn encode_plain_spm(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        let escaped = text.replace(' ', "\u{2581}");
+        // Single pre regex (`[^\n]+|[\n]+`); gaps are kept as pieces.
+        let mut pieces: Vec<&str> = vec![&escaped];
+        for re in &self.pre {
+            let mut split = Vec::new();
+            for piece in pieces {
+                let mut last = 0;
+                for m in re.find_iter(piece) {
+                    let m = m?;
+                    if m.start() > last {
+                        split.push(&piece[last..m.start()]);
+                    }
+                    split.push(&piece[m.start()..m.end()]);
+                    last = m.end();
+                }
+                if last < piece.len() {
+                    split.push(&piece[last..]);
+                }
+            }
+            pieces = split;
+        }
+        for piece in pieces {
+            if !piece.is_empty()
+                && piece.bytes().all(|b| b == b'\n')
+                && let Some(&id) = self.vocab.get(piece)
+            {
+                out.push(id);
+                continue;
+            }
+            let mut syms: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
+            loop {
+                let mut best: Option<(u32, usize)> = None;
+                for i in 0..syms.len().saturating_sub(1) {
+                    let key = (syms[i].clone(), syms[i + 1].clone());
+                    if let Some(&rank) = self.str_merges.get(&key)
+                        && best.is_none_or(|(br, _)| rank < br)
+                    {
+                        best = Some((rank, i));
+                    }
+                }
+                let Some((_, i)) = best else { break };
+                let merged = format!("{}{}", syms[i], syms[i + 1]);
+                syms[i] = merged;
+                syms.remove(i + 1);
+            }
+            for sym in syms {
+                if let Some(&id) = self.vocab.get(&sym) {
+                    out.push(id);
+                } else {
+                    for b in sym.bytes() {
+                        if let Some(&id) = self.vocab.get(&format!("<0x{b:02X}>")) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
+        if self.spm {
+            return self.encode_plain_spm(text, out);
+        }
         // llama.cpp applies every pre-tokenizer expression in order, further splitting
         // the pieces produced by the previous one (unmatched gaps are kept as pieces).
         let mut pieces = vec![text];
@@ -543,6 +683,15 @@ impl Tokenizer {
         };
         if self.is_special[id as usize] {
             return t.as_bytes().to_vec();
+        }
+        if self.spm {
+            if self.is_byte.get(id as usize).copied().unwrap_or(false)
+                && let Some(hex) = t.strip_prefix("<0x").and_then(|s| s.strip_suffix('>'))
+                && let Ok(b) = u8::from_str_radix(hex, 16)
+            {
+                return vec![b];
+            }
+            return t.replace('\u{2581}', " ").into_bytes();
         }
         t.chars()
             .map(|c| self.char_to_byte.get(&c).copied().unwrap_or(b'?'))
