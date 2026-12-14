@@ -72,7 +72,12 @@ pub fn fused_enabled() -> bool {
 pub(crate) fn fused_supported(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q6K
+        GgmlType::F32
+            | GgmlType::F16
+            | GgmlType::Bf16
+            | GgmlType::Q8_0
+            | GgmlType::Q6K
+            | GgmlType::Q5K
     )
 }
 
@@ -82,6 +87,19 @@ pub(crate) fn fused_supported(ty: GgmlType) -> bool {
 /// and accumulated into one sequential f32, in the same element order, so the
 /// result is bit-identical (including Q8_0's `d * q` and Q6_K's `d * sc * q`
 /// intermediate roundings). No SIMD: a lane-wise sum would change the order.
+/// The 6-bit scale and min of sub-block `j` of a K-quant superblock, exactly as
+/// `lm_loader::ggml::dequant` reads them.
+fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
 pub fn fused_dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     match ty {
@@ -105,6 +123,25 @@ pub fn fused_dot(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                 let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
                 for j in 0..32 {
                     acc += (d * (blk[2 + j] as i8) as f32) * xs[j];
+                }
+            }
+        }
+        GgmlType::Q5K => {
+            for (blk, xs) in src.chunks_exact(176).zip(x.chunks_exact(256)) {
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                let scales = &blk[4..16];
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                for s in 0..8 {
+                    let (sc, m) = scale_min_k4(s, scales);
+                    let (d1, m1) = (d * sc as f32, dmin * m as f32);
+                    let ql = &qs[32 * (s / 2)..];
+                    for l in 0..32 {
+                        let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
+                        let hi = ((qh[l] >> s) & 1) << 4;
+                        acc += (d1 * (lo | hi) as f32 - m1) * xs[s * 32 + l];
+                    }
                 }
             }
         }
@@ -1256,5 +1293,31 @@ mod tests {
                 .len(),
             384
         );
+    }
+
+    #[test]
+    fn fused_q5k_matches_dequant_then_dot() {
+        // Two superblocks of pseudo-random Q5_K with finite scales.
+        let mut raw = vec![0u8; 2 * 176];
+        let mut seed = 0x1234_5678u32;
+        for b in raw.chunks_exact_mut(176) {
+            for (i, v) in b.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (seed >> 24) as u8;
+                if i == 0 || i == 2 {
+                    *v = 0x00; // low byte of a finite f16
+                } else if i == 1 {
+                    *v = 0x3c; // 1.0
+                } else if i == 3 {
+                    *v = 0x38; // 0.5
+                }
+            }
+        }
+        let x: Vec<f32> = (0..512).map(|i| (i as f32) * 0.001 - 0.25).collect();
+        let mut w = vec![0.0f32; 512];
+        quant::dequant(GgmlType::Q5K, &raw, &mut w).unwrap();
+        let want = dot_exact(&w, &x);
+        let got = fused_dot(GgmlType::Q5K, &raw, &x);
+        assert_eq!(got.to_bits(), want.to_bits(), "{got} != {want}");
     }
 }
