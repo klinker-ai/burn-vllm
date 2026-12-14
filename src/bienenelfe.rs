@@ -73,19 +73,27 @@ fn softplus(x: f32) -> f32 {
 
 /// ggml's `GGML_ROPE_TYPE_NEOX`: rotate half-split pairs `(j, j + n_dims/2)`
 /// by `pos * freq_base^(-2j/n_dims)`.
-fn rope(x: &mut [f32], pos: usize, n_dims: usize, freq_base: f32) {
+/// Per-position RoPE factors `(sin, cos)` for the first `n_dims/2` pairs, in
+/// the exact `theta *= theta_scale` order the per-head loop used to compute them.
+fn rope_table(pos: usize, n_dims: usize, freq_base: f32, out: &mut [(f32, f32)]) {
     let theta_scale = freq_base.powf(-2.0 / n_dims as f32);
-    let half = n_dims / 2;
     let mut theta = pos as f32;
-    for j in 0..half {
-        let (sin, cos) = theta.sin_cos();
+    for e in out {
+        *e = theta.sin_cos();
+        theta *= theta_scale;
+    }
+}
+
+/// Apply precomputed RoPE factors to one head.
+fn rope_apply(x: &mut [f32], trig: &[(f32, f32)]) {
+    let half = trig.len();
+    for (j, &(sin, cos)) in trig.iter().enumerate() {
         let x0 = x[j];
         let x1 = x[j + half];
         // ggml's rotate_pairs contracts to one fused multiply-add per output:
         // dst0 = fma(-x1, sin, x0*cos), dst1 = fma(x0, sin, x1*cos).
         x[j] = (-x1).mul_add(sin, x0 * cos);
         x[j + half] = x0.mul_add(sin, x1 * cos);
-        theta *= theta_scale;
     }
 }
 
@@ -121,6 +129,7 @@ fn dot_f64x4(w: [&[f32]; 4], x: &[f32]) -> [f32; 4] {
 /// `ggml_vec_dot_f16` on aarch64 without FP16 vector arithmetic: four f32x4
 /// accumulators over f16 inputs, 16 elements per step, pairwise reduction, then
 /// the horizontal sum. `x`/`y` are f16 bit patterns.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn dot_f16_ggml(x: &[u16], y: &[u16]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
     let n = x.len();
@@ -151,6 +160,132 @@ fn dot_f16_ggml(x: &[u16], y: &[u16]) -> f32 {
             half::f16::from_bits(x[i]).to_f32() as f64 * half::f16::from_bits(y[i]).to_f32() as f64;
     }
     head as f32
+}
+
+/// [`dot_f16_ggml`] with the widest kernel the host has.
+#[inline]
+fn dot_f16(x: &[u16], y: &[u16]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_f16_neon(x, y)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot_f16_ggml(x, y)
+    }
+}
+
+/// Exact f16-to-f32 widening of four values (`fcvtl`).
+///
+/// # Safety
+/// `p` must point at four readable `u16` half-floats.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn load_f16x4(p: *const u16) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees four readable values. The F16 load intrinsic
+    // is unstable, so load the same register as u16 and reinterpret it.
+    unsafe { vcvt_f32_f16(std::mem::transmute(vld1_u16(p))) }
+}
+
+/// NEON form of [`dot_f16_ggml`]: one four-lane accumulator per `j`, so every
+/// lane keeps the scalar chain's exact element order (and its FMA rounding);
+/// only the pairwise reduction is shared.
+#[cfg(target_arch = "aarch64")]
+fn dot_f16_neon(x: &[u16], y: &[u16]) -> f32 {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(x.len(), y.len());
+    let n = x.len();
+    // SAFETY: NEON is baseline on aarch64.
+    let mut sum = unsafe { [vdupq_n_f32(0.0); 4] };
+    let np = n & !15;
+    // SAFETY: NEON is baseline on aarch64 and every load stays inside the
+    // 16-element block the loop bound guarantees.
+    unsafe {
+        let mut i = 0;
+        while i < np {
+            for (j, acc) in sum.iter_mut().enumerate() {
+                *acc = vfmaq_f32(
+                    *acc,
+                    load_f16x4(x.as_ptr().add(i + 4 * j)),
+                    load_f16x4(y.as_ptr().add(i + 4 * j)),
+                );
+            }
+            i += 16;
+        }
+    }
+    let a = unsafe { vaddq_f32(sum[0], sum[2]) };
+    let b = unsafe { vaddq_f32(sum[1], sum[3]) };
+    let c = unsafe { vaddq_f32(a, b) };
+    let mut head = unsafe {
+        (vgetq_lane_f32::<0>(c) + vgetq_lane_f32::<1>(c))
+            + (vgetq_lane_f32::<2>(c) + vgetq_lane_f32::<3>(c))
+    } as f64;
+    for i in np..n {
+        head +=
+            half::f16::from_bits(x[i]).to_f32() as f64 * half::f16::from_bits(y[i]).to_f32() as f64;
+    }
+    head as f32
+}
+
+/// `vkq[o] = f16(vv[o]).mul_add(vs, vkq[o])` in place, four lanes at a time.
+#[inline]
+fn kv_fma(vkq: &mut [f32], vv: &[u16], vs: f32) {
+    debug_assert_eq!(vkq.len(), vv.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut d = 0;
+        // SAFETY: NEON is baseline on aarch64 and the loop keeps full loads and
+        // stores inside both slices.
+        unsafe {
+            let vsv = vdupq_n_f32(vs);
+            while d + 4 <= vkq.len() {
+                let acc = vld1q_f32(vkq.as_ptr().add(d));
+                let x = load_f16x4(vv.as_ptr().add(d));
+                vst1q_f32(vkq.as_mut_ptr().add(d), vfmaq_f32(acc, x, vsv));
+                d += 4;
+            }
+        }
+        while d < vkq.len() {
+            vkq[d] = half::f16::from_bits(vv[d]).to_f32().mul_add(vs, vkq[d]);
+            d += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for (o, &vbits) in vkq.iter_mut().zip(vv) {
+        *o = half::f16::from_bits(vbits).to_f32().mul_add(vs, *o);
+    }
+}
+
+/// `v[o] *= s` for every lane.
+#[inline]
+fn scale_in_place(v: &mut [f32], s: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut d = 0;
+        // SAFETY: NEON is baseline on aarch64 and the loop keeps full loads and
+        // stores inside `v`.
+        unsafe {
+            let sv = vdupq_n_f32(s);
+            while d + 4 <= v.len() {
+                vst1q_f32(
+                    v.as_mut_ptr().add(d),
+                    vmulq_f32(vld1q_f32(v.as_ptr().add(d)), sv),
+                );
+                d += 4;
+            }
+        }
+        while d < v.len() {
+            v[d] *= s;
+            d += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for e in v {
+        *e *= s;
+    }
 }
 
 /// Q8_K activation as the `QuantX` the native dot kernels consume: i8 quants
@@ -1255,22 +1390,23 @@ impl<'a> Model<'a> {
         let mut qr = qn.clone();
         let mut kr = kn.clone();
         if swa {
+            let half = cfg.rope_dim / 2;
+            let mut trig = vec![(0.0f32, 0.0f32); n * half];
             for t in 0..n {
+                rope_table(
+                    p0 + t,
+                    cfg.rope_dim,
+                    cfg.rope_theta,
+                    &mut trig[t * half..(t + 1) * half],
+                );
+            }
+            for t in 0..n {
+                let tr = &trig[t * half..(t + 1) * half];
                 for h in 0..n_heads {
-                    rope(
-                        &mut qr[t * q_dim + h * hd..t * q_dim + (h + 1) * hd],
-                        p0 + t,
-                        cfg.rope_dim,
-                        cfg.rope_theta,
-                    );
+                    rope_apply(&mut qr[t * q_dim + h * hd..t * q_dim + (h + 1) * hd], tr);
                 }
                 for h in 0..n_kv {
-                    rope(
-                        &mut kr[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd],
-                        p0 + t,
-                        cfg.rope_dim,
-                        cfg.rope_theta,
-                    );
+                    rope_apply(&mut kr[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd], tr);
                 }
             }
         }
@@ -1305,6 +1441,12 @@ impl<'a> Model<'a> {
             let mut out = vec![0.0f32; q_dim * n];
             let scale = 1.0 / (hd as f32).sqrt();
             let group = n_heads / n_kv;
+            // Flash attention converts Q to the K cache type (F16) once per layer.
+            let mut qf16 = vec![0u16; q_dim * n];
+            for (dst, &src) in qf16.iter_mut().zip(&qr) {
+                *dst = half::f16::from_f32(src).to_bits();
+            }
+            let mut vkq = vec![0.0f32; vd];
             for t in 0..n {
                 let pos = p0 + t;
                 let start = if swa {
@@ -1314,19 +1456,15 @@ impl<'a> Model<'a> {
                 };
                 for h in 0..n_heads {
                     let kh = h / group;
-                    // Flash attention converts Q to the K cache type (F16).
-                    let qh: Vec<u16> = qr[t * q_dim + h * hd..t * q_dim + (h + 1) * hd]
-                        .iter()
-                        .map(|&x| half::f16::from_f32(x).to_bits())
-                        .collect();
+                    let qh = &qf16[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
                     // Online softmax exactly as ggml's CPU flash attention.
                     let mut m = f32::NEG_INFINITY;
                     let mut ssum = 0.0f32;
-                    let mut vkq = vec![0.0f32; vd];
+                    vkq.fill(0.0);
                     for j in start..=pos {
                         let rel = j - base_abs;
                         let key = &slot.keys[rel];
-                        let s = dot_f16_ggml(&qh, &key[kh * hd..(kh + 1) * hd]) * scale;
+                        let s = dot_f16(qh, &key[kh * hd..(kh + 1) * hd]) * scale;
                         let mold = m;
                         let (ms, vs) = if s > m {
                             m = s;
@@ -1335,20 +1473,14 @@ impl<'a> Model<'a> {
                             (1.0f32, (s - m).exp())
                         };
                         if s > mold {
-                            for value in &mut vkq {
-                                *value *= ms;
-                            }
+                            scale_in_place(&mut vkq, ms);
                         }
                         let vv = &slot.values[rel][kh * vd..(kh + 1) * vd];
-                        for (o, &vbits) in vkq.iter_mut().zip(vv) {
-                            *o = half::f16::from_bits(vbits).to_f32().mul_add(vs, *o);
-                        }
+                        kv_fma(&mut vkq, vv, vs);
                         ssum = ssum * ms + vs;
                     }
                     let inv = if ssum == 0.0 { 0.0 } else { 1.0 / ssum };
-                    for value in &mut vkq {
-                        *value *= inv;
-                    }
+                    scale_in_place(&mut vkq, inv);
                     out[t * q_dim + h * vd..t * q_dim + (h + 1) * vd].copy_from_slice(&vkq);
                 }
             }
@@ -1691,4 +1823,70 @@ impl<'a> Model<'a> {
 /// Greedy token: the last index of the maximum, matching `max_by(total_cmp)`.
 pub fn argmax(x: &[f32]) -> usize {
     crate::vec::backend().argmax(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Small deterministic PRNG so the test needs no dependency.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as u32
+        }
+
+        /// Finite f16 bit pattern: any sign, exponent and mantissa except Inf/NaN.
+        fn f16(&mut self) -> u16 {
+            ((self.next() & 0x8000) | (self.next() & 0x7bff)) as u16
+        }
+    }
+
+    #[test]
+    fn vectorized_f16_dot_matches_the_scalar_reference_bit_for_bit() {
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        // Lengths around the 16-element step and the f64 tail, plus a real head size.
+        for len in [1usize, 3, 15, 16, 17, 31, 32, 33, 64, 127, 256] {
+            let x: Vec<u16> = (0..len).map(|_| rng.f16()).collect();
+            let y: Vec<u16> = (0..len).map(|_| rng.f16()).collect();
+            let fast = dot_f16(&x, &y);
+            let reference = dot_f16_ggml(&x, &y);
+            assert_eq!(
+                fast.to_bits(),
+                reference.to_bits(),
+                "len {len}: {fast} != {reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn vectorized_kv_fma_and_scale_match_the_scalar_math() {
+        let mut rng = Lcg(0xdead_beef_0bad_f00d);
+        for len in [1usize, 4, 7, 8, 256] {
+            let vv: Vec<u16> = (0..len).map(|_| rng.f16()).collect();
+            let init: Vec<f32> = (0..len).map(|_| (rng.next() as f32) / 1e6).collect();
+            let vs = (rng.next() as f32) / 1e9;
+            let mut got = init.clone();
+            kv_fma(&mut got, &vv, vs);
+            for i in 0..len {
+                let want = half::f16::from_bits(vv[i]).to_f32().mul_add(vs, init[i]);
+                assert_eq!(got[i].to_bits(), want.to_bits(), "kv_fma len {len} at {i}");
+            }
+            let s = (rng.next() as f32) / 1e7;
+            let mut got = init.clone();
+            scale_in_place(&mut got, s);
+            for i in 0..len {
+                assert_eq!(
+                    got[i].to_bits(),
+                    (init[i] * s).to_bits(),
+                    "scale len {len} at {i}"
+                );
+            }
+        }
+    }
 }
