@@ -8,7 +8,9 @@
 //! With thinking on, chat output is split at `</think>`: text before it is `reasoning_content`,
 //! text after it is `content`. The `<think>` opener is part of the prompt and is not returned.
 
-use crate::{generate, model::Model, sampler, tokenizer::Tokenizer};
+#[cfg(feature = "cubecl")]
+use crate::model::Model;
+use crate::{generate, sampler, tokenizer::Tokenizer};
 use anyhow::Result;
 use axum::{
     Json, Router,
@@ -129,6 +131,7 @@ struct Job {
 }
 
 /// The engine: everything that touches the GPU. Lives on its own thread.
+#[cfg(feature = "cubecl")]
 struct Engine {
     model: Model,
     tok: Tokenizer,
@@ -136,6 +139,7 @@ struct Engine {
     ctx: usize,
 }
 
+#[cfg(feature = "cubecl")]
 impl Engine {
     fn run(&mut self, job: &Job) -> Result<()> {
         let prompt = self.tok.encode(&job.prompt)?;
@@ -206,6 +210,7 @@ impl Engine {
     }
 }
 
+#[cfg(feature = "cubecl")]
 fn engine_loop(mut engine: Engine, jobs: mpsc::Receiver<Job>) {
     for job in jobs {
         // Errors that escape `run` (tokenizer failures) must still reach the client.
@@ -896,6 +901,7 @@ async fn models(State(state): State<AppState>) -> Json<Value> {
 
 /// Takes the loaded model and tokenizer, starts the engine thread, and serves HTTP until the
 /// process is stopped.
+#[cfg(feature = "cubecl")]
 pub fn serve(model: Model, tok: Tokenizer, opts: Options) -> Result<()> {
     let Options {
         addr,
