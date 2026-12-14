@@ -725,7 +725,6 @@ fn prepare_act(ty: GgmlType, x: &[f32], cols: usize, n: usize) -> Act {
     if ty == GgmlType::F32 {
         return Act::F32;
     }
-    let _tq = SectionGuard(SEC_QUANT, mark());
     let mode = std::env::var("BIENENELFE_DOT").unwrap_or_default();
     if mode == "q8_32" {
         let qxs: Vec<QuantX> = (0..n)
@@ -764,14 +763,13 @@ fn prepare_act(ty: GgmlType, x: &[f32], cols: usize, n: usize) -> Act {
 /// Every row of every spec is an independent dot product, so batching changes
 /// only who computes a row, never how: each row is still dotted exactly as a
 /// single-spec dispatch did.
-fn dispatch_specs(specs: &[MatSpec<'_, '_>]) -> Result<Vec<Vec<f32>>> {
+fn dispatch_specs<'x>(specs: &[MatSpec<'_, 'x>]) -> Result<Vec<Vec<f32>>> {
     ensure!(!specs.is_empty(), "empty matvec batch");
-    let mut meta = Vec::with_capacity(specs.len());
     // One prepared activation per distinct (type, tensor), so QKV or gate/up
     // specs that share an activation quantize it once.
-    let mut shared: Vec<(GgmlType, *const f32, usize, std::sync::Arc<Act>)> = Vec::new();
-    let mut max_cols = 0usize;
-    let mut max_n = 0usize;
+    let mut uniq: Vec<(GgmlType, &'x [f32], usize)> = Vec::new();
+    let mut spec_act: Vec<usize> = Vec::with_capacity(specs.len());
+    let mut shapes: Vec<(usize, usize)> = Vec::with_capacity(specs.len());
     for s in specs {
         ensure!(
             s.cols > 0 && s.x.len().is_multiple_of(s.cols),
@@ -789,18 +787,40 @@ fn dispatch_specs(specs: &[MatSpec<'_, '_>]) -> Result<Vec<Vec<f32>>> {
             rb,
             s.ty
         );
-        let key = (s.ty, s.x.as_ptr(), s.x.len());
-        let act = match shared
-            .iter()
-            .find(|e| e.0 == key.0 && e.1 == key.1 && e.2 == key.2)
-        {
-            Some(e) => std::sync::Arc::clone(&e.3),
+        let ai = match uniq.iter().position(|u| {
+            u.0 == s.ty
+                && std::ptr::eq(u.1.as_ptr(), s.x.as_ptr())
+                && u.1.len() == s.x.len()
+                && u.2 == s.cols
+        }) {
+            Some(i) => i,
             None => {
-                let act = std::sync::Arc::new(prepare_act(s.ty, s.x, s.cols, n));
-                shared.push((key.0, key.1, key.2, std::sync::Arc::clone(&act)));
-                act
+                uniq.push((s.ty, s.x, s.cols));
+                uniq.len() - 1
             }
         };
+        spec_act.push(ai);
+        shapes.push((rb, n));
+    }
+    // The distinct activations are independent: prepare them in parallel once
+    // there is enough work to pay for the dispatch.
+    let prep = |&(ty, x, cols): &(GgmlType, &'x [f32], usize)| {
+        std::sync::Arc::new(prepare_act(ty, x, cols, x.len() / cols))
+    };
+    let total: usize = uniq.iter().map(|u| u.1.len()).sum();
+    let tq = mark();
+    let acts: Vec<std::sync::Arc<Act>> = if total >= (1 << 16) {
+        use rayon::prelude::*;
+        uniq.par_iter().map(prep).collect()
+    } else {
+        uniq.iter().map(prep).collect()
+    };
+    end(SEC_QUANT, tq);
+    let mut meta = Vec::with_capacity(specs.len());
+    let mut max_cols = 0usize;
+    let mut max_n = 0usize;
+    for ((si, s), (rb, n)) in specs.iter().enumerate().zip(shapes) {
+        let act = std::sync::Arc::clone(&acts[spec_act[si]]);
         let dot = match act.as_ref() {
             Act::DotQ8 { .. } => crate::cpu_moe::row_dot_kernel(s.ty),
             _ => None,
@@ -1282,15 +1302,6 @@ fn end(section: usize, t: Option<std::time::Instant>) {
             t.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-    }
-}
-
-/// Adds a section's elapsed time on drop, so early returns are counted too.
-struct SectionGuard(usize, Option<std::time::Instant>);
-
-impl Drop for SectionGuard {
-    fn drop(&mut self) {
-        end(self.0, self.1);
     }
 }
 
