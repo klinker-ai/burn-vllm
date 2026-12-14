@@ -288,6 +288,89 @@ fn scale_in_place(v: &mut [f32], s: f32) {
     }
 }
 
+/// f32 to f16 bit patterns with IEEE round-to-nearest-even, like `f16::from_f32`.
+#[inline]
+fn f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let n = src.len();
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut i = 0;
+        // SAFETY: NEON is baseline on aarch64 and the loop keeps full loads and
+        // stores inside both slices.
+        unsafe {
+            while i + 4 <= n {
+                let f = vcvt_f16_f32(vld1q_f32(src.as_ptr().add(i)));
+                vst1_u16(dst.as_mut_ptr().add(i), std::mem::transmute(f));
+                i += 4;
+            }
+        }
+        for j in i..n {
+            dst[j] = half::f16::from_f32(src[j]).to_bits();
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for j in 0..n {
+        dst[j] = half::f16::from_f32(src[j]).to_bits();
+    }
+}
+
+/// `(max |v|, the first v attaining it)` over a block, matching the scalar
+/// `if ax > amax` update: strict comparisons keep the first maximum.
+#[inline]
+fn block_abs_max(xb: &[f32]) -> (f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut i = 0;
+        // SAFETY: NEON is baseline on aarch64 and the loop keeps full loads inside `xb`.
+        // The horizontal reduction folds pairwise with `vmaxq` (maxnum, like the
+        // scalar `if ax > amax`) because `vmaxvq_f32` would propagate a NaN lane.
+        let amax = unsafe {
+            let mut acc = vdupq_n_f32(0.0);
+            while i + 4 <= xb.len() {
+                acc = vmaxq_f32(acc, vabsq_f32(vld1q_f32(xb.as_ptr().add(i))));
+                i += 4;
+            }
+            // `f32::max` ignores a NaN lane exactly like the scalar update; the
+            // NEON `FMAX` behind the vector ops would propagate it instead.
+            let mut a = 0.0f32;
+            for lane in [
+                vgetq_lane_f32::<0>(acc),
+                vgetq_lane_f32::<1>(acc),
+                vgetq_lane_f32::<2>(acc),
+                vgetq_lane_f32::<3>(acc),
+            ] {
+                a = a.max(lane);
+            }
+            while i < xb.len() {
+                a = a.max(xb[i].abs());
+                i += 1;
+            }
+            a
+        };
+        if amax == 0.0 {
+            return (0.0, 0.0);
+        }
+        let max = xb.iter().copied().find(|v| v.abs() == amax).unwrap_or(0.0);
+        (amax, max)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut max = 0.0f32;
+        let mut amax = 0.0f32;
+        for &v in xb {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+                max = v;
+            }
+        }
+        (amax, max)
+    }
+}
+
 /// Q8_K activation as the `QuantX` the native dot kernels consume: i8 quants
 /// from ggml's `quantize_row_q8_K_ref` (signed-max scale), the superblock scale
 /// repeated for each 32-element block, and per-block sums of the dequantized
@@ -299,15 +382,7 @@ fn quant_x_q8_k(x: &[f32]) -> QuantX {
     q.d = vec![0.0f32; nb];
     q.bsum = vec![0.0f32; nb];
     for (bi, xb) in x.as_chunks::<256>().0.iter().enumerate() {
-        let mut max = 0.0f32;
-        let mut amax = 0.0f32;
-        for &v in xb {
-            let ax = v.abs();
-            if ax > amax {
-                amax = ax;
-                max = v;
-            }
-        }
+        let (amax, max) = block_abs_max(xb);
         let iscale = if amax == 0.0 { 0.0 } else { -127.0 / max };
         let d = if iscale == 0.0 { 0.0 } else { 1.0 / iscale };
         for (j, &v) in xb.iter().enumerate() {
@@ -1420,18 +1495,12 @@ impl<'a> Model<'a> {
         let window = cfg.sliding_window;
         let slot = &mut st.kv[il];
         for t in 0..n {
-            slot.keys.push_back(
-                kr[t * kv_dim..(t + 1) * kv_dim]
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_bits())
-                    .collect(),
-            );
-            slot.values.push_back(
-                v[t * v_dim..(t + 1) * v_dim]
-                    .iter()
-                    .map(|&x| half::f16::from_f32(x).to_bits())
-                    .collect(),
-            );
+            let mut krow = vec![0u16; kv_dim];
+            f32_to_f16_bits(&kr[t * kv_dim..(t + 1) * kv_dim], &mut krow);
+            slot.keys.push_back(krow);
+            let mut vrow = vec![0u16; v_dim];
+            f32_to_f16_bits(&v[t * v_dim..(t + 1) * v_dim], &mut vrow);
+            slot.values.push_back(vrow);
         }
         let base_abs = (p0 + n) - slot.keys.len();
         // Attention for this batch sees the whole cache; trim the sliding window
@@ -1889,6 +1958,81 @@ mod tests {
                     (init[i] * s).to_bits(),
                     "scale len {len} at {i}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn f16_push_matches_the_half_crate_bit_for_bit() {
+        let mut rng = Lcg(0x0f0f_1234_5678_9abc);
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            65504.0,
+            65519.0,
+            65520.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            1e-8,
+            -1e-8,
+            f32::MAX,
+            f32::MIN,
+        ];
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 31, 32, 33, 256] {
+            // Finite f32 of any magnitude (exponent 0..=0xfe), random sign.
+            let src: Vec<f32> = (0..len)
+                .map(|_| {
+                    if rng.next() as usize % 4 == 0 {
+                        specials[(rng.next() as usize) % specials.len()]
+                    } else {
+                        f32::from_bits((rng.next() & 0x8000_0000) | (rng.next() & 0x7f7f_ffff))
+                    }
+                })
+                .collect();
+            let mut got = vec![0u16; len];
+            f32_to_f16_bits(&src, &mut got);
+            let want: Vec<u16> = src
+                .iter()
+                .map(|&v| half::f16::from_f32(v).to_bits())
+                .collect();
+            assert_eq!(got, want, "len {len}");
+        }
+    }
+
+    #[test]
+    fn abs_max_scan_matches_the_scalar_update() {
+        fn scalar(xb: &[f32]) -> (f32, f32) {
+            let mut max = 0.0f32;
+            let mut amax = 0.0f32;
+            for &v in xb {
+                let ax = v.abs();
+                if ax > amax {
+                    amax = ax;
+                    max = v;
+                }
+            }
+            (amax, max)
+        }
+        let mut rng = Lcg(0xfeed_face_cafe_0001);
+        // Ties (the same max twice, with different signs) and NaN entries are the
+        // cases where a naive vector max would pick a different representative.
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 15, 16, 255, 256] {
+            for _ in 0..8 {
+                let mut xb: Vec<f32> = (0..len)
+                    .map(|_| (rng.next() as f32 - 2.0e9) / (1 + rng.next() % 1000) as f32)
+                    .collect();
+                if len > 4 {
+                    xb[len / 2] = -xb[0];
+                }
+                if len > 8 && rng.next() % 3 == 0 {
+                    xb[3] = f32::NAN;
+                }
+                let (a, m) = block_abs_max(&xb);
+                let (sa, sm) = scalar(&xb);
+                assert_eq!(a.to_bits(), sa.to_bits(), "amax len {len}: {xb:?}");
+                assert_eq!(m.to_bits(), sm.to_bits(), "max len {len}: {xb:?}");
             }
         }
     }
