@@ -759,6 +759,18 @@ fn main() -> Result<()> {
             "bienenelfe1: {generated} tokens in {secs:.2}s ({:.2} tok/s)",
             generated as f64 / secs.max(1e-6)
         );
+        if std::env::var_os("BURN_POOL_STATS").is_some() {
+            let (dispatches, pool_secs) = bienenelfe::pool_stats();
+            let share = if secs > 0.0 {
+                100.0 * pool_secs / secs
+            } else {
+                0.0
+            };
+            eprintln!(
+                "bienenelfe1: {dispatches} pool dispatches in {pool_secs:.2}s of {secs:.2}s ({share:.0}%), {:.2}s serial",
+                (secs - pool_secs).max(0.0)
+            );
+        }
         return Ok(());
     }
 

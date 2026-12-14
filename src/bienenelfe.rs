@@ -1074,6 +1074,16 @@ mod rowpool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     /// Serializes dispatches: there is one published job at a time.
     static GATE: Mutex<()> = Mutex::new(());
+    static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    static POOL_NANOS: AtomicU64 = AtomicU64::new(0);
+
+    /// `(dispatches, seconds)` spent inside row-pool jobs since process start.
+    pub(super) fn stats() -> (u64, f64) {
+        (
+            DISPATCHES.load(Ordering::Relaxed),
+            POOL_NANOS.load(Ordering::Relaxed) as f64 / 1.0e9,
+        )
+    }
 
     thread_local! {
         static CALLER_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
@@ -1198,8 +1208,17 @@ mod rowpool {
     }
 
     pub(super) fn run(job: &RowJob<'_, '_, '_>) {
+        let started = std::time::Instant::now();
         POOL.get_or_init(|| Pool::new(thread_count())).run(job);
+        DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        POOL_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+}
+
+/// `(row-pool dispatches, seconds spent in them)` since process start, for
+/// measuring how much of a forward is parallel work versus serial prologue.
+pub fn pool_stats() -> (u64, f64) {
+    rowpool::stats()
 }
 
 // ---------------------------------------------------------------------------
