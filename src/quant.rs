@@ -41,14 +41,15 @@ pub(crate) fn ue4m3_half(e: u8) -> f32 {
 /// The comptime format id the CubeCL kernels dispatch on.
 pub fn gpu_fmt(ty: GgmlType) -> u32 {
     match ty {
-        GgmlType::F32 | GgmlType::F16 => fmt::F32,
+        GgmlType::F32 => fmt::F32,
+        GgmlType::F16 => fmt::F16,
+        GgmlType::Q4_0 => fmt::Q4_0,
+        GgmlType::Iq4Nl => fmt::IQ4_NL,
         // Host-dequantized into F32 words by `repack`; no dedicated GPU kernel.
-        GgmlType::Q4_0
-        | GgmlType::Q5_1
+        GgmlType::Q5_1
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl
         | GgmlType::Iq1S
         | GgmlType::Iq1M
         | GgmlType::Iq4Xs => fmt::F32,
@@ -99,15 +100,33 @@ pub mod fmt {
     pub const IQ3S: u32 = 8;
     pub const IQ2S: u32 = 9;
     pub const IQ3XXS: u32 = 10;
+    pub const Q4_0: u32 = 11;
+    pub const IQ4_NL: u32 = 12;
+    pub const F16: u32 = 13;
+
+    /// Whether `w1` stores per-32-block scales (pooled per expert slot, concatenated on fuse).
+    pub fn has_per_block_w1(f: u32) -> bool {
+        matches!(f, Q8_0 | MXFP4 | Q4_0 | IQ4_NL)
+    }
+
+    /// Block alignment required in `w1` when vertically concatenating matrices.
+    pub fn scale_block_align(f: u32) -> usize {
+        match f {
+            Q8_0 | Q4_0 | IQ4_NL => 2,
+            MXFP4 => 4,
+            _ => 1,
+        }
+    }
+
     /// u32 words of w0 per 32-element block (K-quants: per 256-element superblock).
     pub fn w0_words(f: u32, numel: usize) -> usize {
         match f {
             F32 => numel,
             Q8_0 => numel / 32 * 8,
-            MXFP4 => numel / 32 * 4,
+            MXFP4 | Q4_0 | IQ4_NL => numel / 32 * 4,
             Q5K => numel / 256 * 44,
             Q6K => numel / 256 * 53,
-            BF16 => numel / 2,
+            BF16 | F16 => numel / 2,
             Q4K => numel / 256 * 36,
             Q3K | IQ3S => numel / 256 * 28,
             IQ2S => numel / 256 * 21,
@@ -118,7 +137,7 @@ pub mod fmt {
 
     pub fn w1_words(f: u32, numel: usize) -> usize {
         match f {
-            Q8_0 => (numel / 32).div_ceil(2),
+            Q8_0 | Q4_0 | IQ4_NL => (numel / 32).div_ceil(2),
             MXFP4 => (numel / 32).div_ceil(4),
             IQ3S => 512,
             IQ2S => 2048,
@@ -146,27 +165,47 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
     let mut w0 = vec![0u32; fmt::w0_words(f, numel)];
     let mut w1 = vec![0u32; fmt::w1_words(f, numel)];
     match ty {
-        GgmlType::F32 | GgmlType::Q5K => copy_words(&mut w0, src),
-        GgmlType::Q4_0
-        | GgmlType::Q5_1
+        GgmlType::F32 | GgmlType::Q5K | GgmlType::F16 => copy_words(&mut w0, src),
+        GgmlType::Q4_0 | GgmlType::Iq4Nl => {
+            let w0b: &mut [u8] = bytemuck::cast_slice_mut(&mut w0);
+            let w1h: &mut [u16] = bytemuck::cast_slice_mut(&mut w1);
+            if nblocks >= PAR_CHUNK_BLOCKS * 2 {
+                w0b.par_chunks_mut(16 * PAR_CHUNK_BLOCKS)
+                    .zip(w1h.par_chunks_mut(PAR_CHUNK_BLOCKS))
+                    .zip(src.par_chunks(18 * PAR_CHUNK_BLOCKS))
+                    .for_each(|((dst0, dst1), s)| {
+                        for ((d0, d1), b) in dst0
+                            .chunks_exact_mut(16)
+                            .zip(dst1.iter_mut())
+                            .zip(s.chunks_exact(18))
+                        {
+                            *d1 = u16::from_le_bytes([b[0], b[1]]);
+                            d0.copy_from_slice(&b[2..18]);
+                        }
+                    });
+            } else {
+                for ((d0, d1), b) in w0b
+                    .chunks_exact_mut(16)
+                    .zip(w1h.iter_mut())
+                    .zip(src.chunks_exact(18))
+                {
+                    *d1 = u16::from_le_bytes([b[0], b[1]]);
+                    d0.copy_from_slice(&b[2..18]);
+                }
+            }
+        }
+        GgmlType::Q5_1
         | GgmlType::Nvfp4
         | GgmlType::Iq2Xxs
         | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl
         | GgmlType::Iq1S
         | GgmlType::Iq1M
         | GgmlType::Iq4Xs => {
-            // Rare in practice (14 tensors in Inkling-2 APEX Balanced): dequantize on the
-            // host and reuse the F32 GPU path instead of adding a dedicated kernel.
+            // Host-dequantized into F32 words for formats without a dedicated GPU kernel.
             let mut f = vec![0f32; numel];
             dequant(ty, src, &mut f).expect("repack: invalid quantized buffer");
             for (o, v) in w0.iter_mut().zip(f) {
                 *o = v.to_bits();
-            }
-        }
-        GgmlType::F16 => {
-            for (o, c) in w0.iter_mut().zip(src.chunks_exact(2)) {
-                *o = f16::from_le_bytes([c[0], c[1]]).to_f32().to_bits();
             }
         }
         GgmlType::Q8_0 => {

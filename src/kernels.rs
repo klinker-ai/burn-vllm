@@ -63,6 +63,43 @@ fn mxfp4_val(n: u32) -> f32 {
 }
 
 #[cube]
+fn iq4nl_val(n: u32) -> f32 {
+    let a = select(
+        (n & 2) == 0,
+        select((n & 1) == 0, -127.0f32, -104.0f32),
+        select((n & 1) == 0, -83.0f32, -65.0f32),
+    );
+    let b = select(
+        (n & 2) == 0,
+        select((n & 1) == 0, -49.0f32, -35.0f32),
+        select((n & 1) == 0, -22.0f32, -10.0f32),
+    );
+    let c = select(
+        (n & 2) == 0,
+        select((n & 1) == 0, 1.0f32, 13.0f32),
+        select((n & 1) == 0, 25.0f32, 38.0f32),
+    );
+    let d = select(
+        (n & 2) == 0,
+        select((n & 1) == 0, 53.0f32, 69.0f32),
+        select((n & 1) == 0, 89.0f32, 113.0f32),
+    );
+    let lo = select((n & 4) == 0, a, b);
+    let hi = select((n & 4) == 0, c, d);
+    select((n & 8) == 0, lo, hi)
+}
+
+#[cube]
+fn scale_4bit(w1: &[u32], b: usize, #[comptime] fmt: u32) -> f32 {
+    if comptime!(fmt == 2) {
+        let e = (w1[b / 4] >> (((b % 4) * 8) as u32)) & 0xFF;
+        select(e < 2, 0.0f32, f32::reinterpret((max(e, 1u32) - 1) << 23))
+    } else {
+        f16_to_f32((w1[b / 2] >> (((b % 2) * 16) as u32)) & 0xFFFF)
+    }
+}
+
+#[cube]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + f32::exp(-x))
 }
@@ -95,18 +132,27 @@ pub fn decode_block(w0: &[u32], w1: &[u32], b: usize, vals: &mut Array<f32>, #[c
                 vals[i * 4 + k] = d * sext8((w >> comptime!((k * 8) as u32)) & 0xFF);
             }
         }
-    } else if comptime!(fmt == 2) {
-        // MXFP4
-        let e = (w1[b / 4] >> (((b % 4) * 8) as u32)) & 0xFF;
-        let d = select(e < 2, 0.0f32, f32::reinterpret((max(e, 1u32) - 1) << 23));
+    } else if comptime!(fmt == 2 || fmt == 11 || fmt == 12) {
+        // 4-bit 32-element block formats: MXFP4 (2), Q4_0 (11), IQ4_NL (12).
+        let d = scale_4bit(w1, b, fmt);
         #[unroll]
         for i in 0..4usize {
             let w = w0[b * 4 + i];
             #[unroll]
             for k in 0..4usize {
                 let byte = (w >> comptime!((k * 8) as u32)) & 0xFF;
-                vals[i * 4 + k] = d * mxfp4_val(byte & 0xF);
-                vals[16 + i * 4 + k] = d * mxfp4_val(byte >> 4);
+                let lo = byte & 0xF;
+                let hi = byte >> 4;
+                if comptime!(fmt == 2) {
+                    vals[i * 4 + k] = d * mxfp4_val(lo);
+                    vals[16 + i * 4 + k] = d * mxfp4_val(hi);
+                } else if comptime!(fmt == 11) {
+                    vals[i * 4 + k] = d * (f32::cast_from(lo) - 8.0f32);
+                    vals[16 + i * 4 + k] = d * (f32::cast_from(hi) - 8.0f32);
+                } else {
+                    vals[i * 4 + k] = d * iq4nl_val(lo);
+                    vals[16 + i * 4 + k] = d * iq4nl_val(hi);
+                }
             }
         }
     } else if comptime!(fmt == 5) {
@@ -116,6 +162,14 @@ pub fn decode_block(w0: &[u32], w1: &[u32], b: usize, vals: &mut Array<f32>, #[c
             let w = w0[b * 16 + i];
             vals[i * 2] = f32::reinterpret(w << 16);
             vals[i * 2 + 1] = f32::reinterpret(w & 0xFFFF0000);
+        }
+    } else if comptime!(fmt == 13) {
+        // F16: 2 per word, 16 words per 32-block.
+        #[unroll]
+        for i in 0..16usize {
+            let w = w0[b * 16 + i];
+            vals[i * 2] = f16_to_f32(w & 0xFFFF);
+            vals[i * 2 + 1] = f16_to_f32(w >> 16);
         }
     } else {
         decode_kquant16(w0, w1, b, 0, vals, 0usize, fmt);
@@ -390,15 +444,20 @@ fn dot16(vals: &Array<f32>, #[comptime] off: usize, xv: &[V4f], xo: usize) -> f3
     s
 }
 
-/// Shared-memory table of the 16 E2M1 values (x2, matching ggml's kvalues_mxfp4), built
-/// by the first 16 units. Must be reached by every unit of the cube. Only allocates and
-/// synchronizes when `fmt == 2` (MXFP4).
+/// Shared-memory 16-entry LUT for 4-bit formats (MXFP4=2, Q4_0=11, IQ4_NL=12), built by
+/// the first 16 units. Must be reached by every unit of the cube.
 #[cube]
 fn mxfp4_lut(#[comptime] fmt: u32) -> Shared<[f32]> {
-    if comptime!(fmt == 2) {
+    if comptime!(fmt == 2 || fmt == 11 || fmt == 12) {
         let mut lut = Shared::<[f32]>::new_slice(16usize);
         if UNIT_POS < 16 {
-            lut[UNIT_POS as usize] = mxfp4_val(UNIT_POS);
+            if comptime!(fmt == 2) {
+                lut[UNIT_POS as usize] = mxfp4_val(UNIT_POS);
+            } else if comptime!(fmt == 11) {
+                lut[UNIT_POS as usize] = f32::cast_from(UNIT_POS) - 8.0f32;
+            } else {
+                lut[UNIT_POS as usize] = iq4nl_val(UNIT_POS);
+            }
         }
         sync_cube();
         lut
@@ -488,44 +547,45 @@ fn row_dot(
             }
             u0 += 2 * nl;
         }
-    } else if comptime!(fmt == 2) {
-        // MXFP4, one word (8 nibbles: 4 low-half + 4 high-half values) per lane step,
-        // 4x unrolled for memory-level parallelism.
-        let words = kb * 4;
-        let base = row * words;
+    } else if comptime!(fmt == 2 || fmt == 11 || fmt == 12) {
+        // 4-bit 32-element block formats (MXFP4, Q4_0, IQ4_NL): one 128-bit V4u load
+        // (full 32-element block) per lane step, 2x unrolled; decodes scale once per 32 weights.
+        let base = row * kb;
         let mut u0 = lane;
-        while u0 < words {
+        while u0 < kb {
             #[unroll]
-            for r in 0..4usize {
+            for r in 0..2usize {
                 let u = u0 + r * nl;
-                if u < words {
-                    let wi = base + u;
-                    let b = wi / 4;
-                    let e = (w1[b / 4] >> (((b % 4) * 8) as u32)) & 0xFF;
-                    let d = select(e < 2, 0.0f32, f32::reinterpret((max(e, 1u32) - 1) << 23));
-                    let w = w0[wi];
-                    let xo = (u / 4) * 8 + u % 4;
+                if u < kb {
+                    let b = base + u;
+                    let d = scale_4bit(w1, b, fmt);
+                    let wv = w0v[b];
+                    let xo0 = u * 8;
                     #[unroll]
                     for mi in 0..maxm {
                         if mi < cnt {
-                            let xl = xv[xrow[mi] + xo];
-                            let xh = xv[xrow[mi] + xo + 4];
                             let mut s = 0.0f32;
                             #[unroll]
-                            for j in 0..4usize {
-                                let byte = (w >> comptime!((j * 8) as u32)) & 0xFF;
-                                s += lut[(byte & 0xF) as usize] * xl.extract(j)
-                                    + lut[(byte >> 4) as usize] * xh.extract(j);
+                            for wi in 0..4usize {
+                                let w = wv.extract(wi);
+                                let xl = xv[xrow[mi] + xo0 + wi];
+                                let xh = xv[xrow[mi] + xo0 + 4 + wi];
+                                #[unroll]
+                                for j in 0..4usize {
+                                    let byte = (w >> comptime!((j * 8) as u32)) & 0xFF;
+                                    s += lut[(byte & 0xF) as usize] * xl.extract(j)
+                                        + lut[(byte >> 4) as usize] * xh.extract(j);
+                                }
                             }
                             acc[mi] += d * s;
                         }
                     }
                 }
             }
-            u0 += 4 * nl;
+            u0 += 2 * nl;
         }
-    } else if comptime!(fmt == 5) {
-        // BF16: one 128-bit load (8 weights) per lane step.
+    } else if comptime!(fmt == 5 || fmt == 13) {
+        // BF16 (5) and F16 (13): one 128-bit V4u load (8 weights) per lane step.
         let units = k / 8;
         let base = row * units;
         let mut u = lane;
@@ -541,10 +601,17 @@ fn row_dot(
                     for j in 0..2usize {
                         let wa = w.extract(j);
                         let wb = w.extract(j + 2);
-                        s += f32::reinterpret(wa << 16) * xa.extract(j * 2)
-                            + f32::reinterpret(wa & 0xFFFF0000) * xa.extract(j * 2 + 1)
-                            + f32::reinterpret(wb << 16) * xb.extract(j * 2)
-                            + f32::reinterpret(wb & 0xFFFF0000) * xb.extract(j * 2 + 1);
+                        if comptime!(fmt == 5) {
+                            s += f32::reinterpret(wa << 16) * xa.extract(j * 2)
+                                + f32::reinterpret(wa & 0xFFFF0000) * xa.extract(j * 2 + 1)
+                                + f32::reinterpret(wb << 16) * xb.extract(j * 2)
+                                + f32::reinterpret(wb & 0xFFFF0000) * xb.extract(j * 2 + 1);
+                        } else {
+                            s += f16_to_f32(wa & 0xFFFF) * xa.extract(j * 2)
+                                + f16_to_f32(wa >> 16) * xa.extract(j * 2 + 1)
+                                + f16_to_f32(wb & 0xFFFF) * xb.extract(j * 2)
+                                + f16_to_f32(wb >> 16) * xb.extract(j * 2 + 1);
+                        }
                     }
                     acc[mi] += s;
                 }
@@ -765,6 +832,47 @@ pub fn qmatmul_swiglu(
                 for mi in 0..maxm {
                     ga[mi] += dg * sg[mi];
                     ua[mi] += du * su[mi];
+                }
+                u += nl;
+            }
+        } else if comptime!(fmt == 2 || fmt == 11 || fmt == 12) {
+            // Fused gate+up 4-bit (MXFP4, Q4_0, IQ4_NL): 128-bit V4u block loads sharing xv.
+            let lane = UNIT_POS_PLANE as usize;
+            let nl = PLANE_DIM as usize;
+            let kb = k / 32;
+            let base = row * kb;
+            let mut u = lane;
+            while u < kb {
+                let b = base + u;
+                let dg = scale_4bit(g1, b, fmt);
+                let du = scale_4bit(u1, b, fmt);
+                let gwv = g0v[b];
+                let uwv = u0v[b];
+                let xo0 = u * 8;
+                #[unroll]
+                for mi in 0..maxm {
+                    let mut sg = 0.0f32;
+                    let mut su = 0.0f32;
+                    #[unroll]
+                    for wi in 0..4usize {
+                        let gw = gwv.extract(wi);
+                        let uw = uwv.extract(wi);
+                        let xl = xv[xrow[mi] + xo0 + wi];
+                        let xh = xv[xrow[mi] + xo0 + 4 + wi];
+                        #[unroll]
+                        for j in 0..4usize {
+                            let gb = (gw >> comptime!((j * 8) as u32)) & 0xFF;
+                            let ub = (uw >> comptime!((j * 8) as u32)) & 0xFF;
+                            let xlv = xl.extract(j);
+                            let xhv = xh.extract(j);
+                            sg += lut[(gb & 0xF) as usize] * xlv
+                                + lut[(gb >> 4) as usize] * xhv;
+                            su += lut[(ub & 0xF) as usize] * xlv
+                                + lut[(ub >> 4) as usize] * xhv;
+                        }
+                    }
+                    ga[mi] += dg * sg;
+                    ua[mi] += du * su;
                 }
                 u += nl;
             }
@@ -1635,46 +1743,85 @@ pub fn moe_gate_up(
     }
     if row < inter {
         let wrow = slot * inter + row;
-        if comptime!(fmt == 2) {
-            // Fused gate+up MXFP4: 4x unrolled word loads sharing xv loads and scale decoding.
+        if comptime!(fmt == 1) {
+            // Fused gate+up Q8_0: 128-bit V4u loads sharing activation loads.
             let lane = UNIT_POS_PLANE as usize;
             let nl = PLANE_DIM as usize;
-            let words = (k / 32) * 4;
-            let base = wrow * words;
-            let mut w0_idx = lane;
-            while w0_idx < words {
+            let vecs = (k / 32) * 2;
+            let base = wrow * vecs;
+            let mut u = lane;
+            while u < vecs {
+                let vi = base + u;
+                let b = vi / 2;
+                let shift = ((b % 2) * 16) as u32;
+                let dg = f16_to_f32((g1[b / 2] >> shift) & 0xFFFF);
+                let du = f16_to_f32((u1[b / 2] >> shift) & 0xFFFF);
+                let gwv = g0v[vi];
+                let uwv = u0v[vi];
+                let xo = u * 4;
                 #[unroll]
-                for r in 0..4usize {
-                    let u = w0_idx + r * nl;
-                    if u < words {
-                        let wi = base + u;
-                        let b = wi / 4;
-                        let eg = (g1[b / 4] >> (((b % 4) * 8) as u32)) & 0xFF;
-                        let dg =
-                            select(eg < 2, 0.0f32, f32::reinterpret((max(eg, 1u32) - 1) << 23));
-                        let gw = g0[wi];
-                        let eu = (u1[b / 4] >> (((b % 4) * 8) as u32)) & 0xFF;
-                        let du =
-                            select(eu < 2, 0.0f32, f32::reinterpret((max(eu, 1u32) - 1) << 23));
-                        let uw = u0[wi];
-                        let xo = (u / 4) * 8 + u % 4;
+                for mi in 0..maxm {
+                    if mi < cnt {
+                        let mut sg = 0.0f32;
+                        let mut su = 0.0f32;
+                        #[unroll]
+                        for wi in 0..4usize {
+                            let gw = gwv.extract(wi);
+                            let uw = uwv.extract(wi);
+                            let x = xv[xrow[mi] + xo + wi];
+                            #[unroll]
+                            for j in 0..4usize {
+                                let xj = x.extract(j);
+                                sg += sext8((gw >> comptime!((j * 8) as u32)) & 0xFF) * xj;
+                                su += sext8((uw >> comptime!((j * 8) as u32)) & 0xFF) * xj;
+                            }
+                        }
+                        ga[mi] += dg * sg;
+                        ua[mi] += du * su;
+                    }
+                }
+                u += nl;
+            }
+        } else if comptime!(fmt == 2 || fmt == 11 || fmt == 12) {
+            // Fused gate+up 4-bit (MXFP4, Q4_0, IQ4_NL): 128-bit V4u block loads sharing xv.
+            let lane = UNIT_POS_PLANE as usize;
+            let nl = PLANE_DIM as usize;
+            let kb = k / 32;
+            let base = wrow * kb;
+            let mut u0_idx = lane;
+            while u0_idx < kb {
+                #[unroll]
+                for r in 0..2usize {
+                    let u = u0_idx + r * nl;
+                    if u < kb {
+                        let b = base + u;
+                        let dg = scale_4bit(g1, b, fmt);
+                        let du = scale_4bit(u1, b, fmt);
+                        let gwv = g0v[b];
+                        let uwv = u0v[b];
+                        let xo0 = u * 8;
                         #[unroll]
                         for mi in 0..maxm {
                             if mi < cnt {
-                                let xl = xv[xrow[mi] + xo];
-                                let xh = xv[xrow[mi] + xo + 4];
                                 let mut sg = 0.0f32;
                                 let mut su = 0.0f32;
                                 #[unroll]
-                                for j in 0..4usize {
-                                    let gb = (gw >> comptime!((j * 8) as u32)) & 0xFF;
-                                    let ub = (uw >> comptime!((j * 8) as u32)) & 0xFF;
-                                    let xlv = xl.extract(j);
-                                    let xhv = xh.extract(j);
-                                    sg += lut[(gb & 0xF) as usize] * xlv
-                                        + lut[(gb >> 4) as usize] * xhv;
-                                    su += lut[(ub & 0xF) as usize] * xlv
-                                        + lut[(ub >> 4) as usize] * xhv;
+                                for wi in 0..4usize {
+                                    let gw = gwv.extract(wi);
+                                    let uw = uwv.extract(wi);
+                                    let xl = xv[xrow[mi] + xo0 + wi];
+                                    let xh = xv[xrow[mi] + xo0 + 4 + wi];
+                                    #[unroll]
+                                    for j in 0..4usize {
+                                        let gb = (gw >> comptime!((j * 8) as u32)) & 0xFF;
+                                        let ub = (uw >> comptime!((j * 8) as u32)) & 0xFF;
+                                        let xlv = xl.extract(j);
+                                        let xhv = xh.extract(j);
+                                        sg += lut[(gb & 0xF) as usize] * xlv
+                                            + lut[(gb >> 4) as usize] * xhv;
+                                        su += lut[(ub & 0xF) as usize] * xlv
+                                            + lut[(ub >> 4) as usize] * xhv;
+                                    }
                                 }
                                 ga[mi] += dg * sg;
                                 ua[mi] += du * su;
@@ -1682,7 +1829,7 @@ pub fn moe_gate_up(
                         }
                     }
                 }
-                w0_idx += 4 * nl;
+                u0_idx += 2 * nl;
             }
         } else {
             row_dot(

@@ -146,7 +146,7 @@ impl ExpertTensor {
         let per_numel = (info.numel() as usize) / n_experts;
         let f = quant::gpu_fmt(info.ty);
         let w0_per = fmt::w0_words(f, per_numel);
-        let w1_per = if matches!(f, fmt::Q8_0 | fmt::MXFP4) {
+        let w1_per = if fmt::has_per_block_w1(f) {
             fmt::w1_words(f, per_numel)
         } else {
             0
@@ -500,11 +500,7 @@ fn try_upload_concat_weights(
     if infos.iter().any(|t| t.ty != ty || t.dims[0] as usize != k) {
         return Ok(None);
     }
-    let align = match f {
-        fmt::Q8_0 => 2,
-        fmt::MXFP4 => 4,
-        _ => 1,
-    };
+    let align = fmt::scale_block_align(f);
     if infos
         .iter()
         .any(|t| ((t.dims[1] as usize * k) / 32) % align != 0)
@@ -514,7 +510,7 @@ fn try_upload_concat_weights(
     let mut w0 = Vec::new();
     let mut w1 = Vec::new();
     let mut total_n = 0usize;
-    let has_per_block_w1 = matches!(f, fmt::Q8_0 | fmt::MXFP4);
+    let has_per_block_w1 = fmt::has_per_block_w1(f);
     for t in infos {
         let p = quant::repack(t.ty, session.gguf().bytes(t));
         w0.extend_from_slice(&p.w0);
