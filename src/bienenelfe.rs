@@ -1676,8 +1676,15 @@ impl<'a> Model<'a> {
 
         let bias = self.f32_vec(&format!("{b}exp_probs_b.bias"))?;
 
-        // Router for every token in one dispatch.
-        let logits_all = self.mat(&format!("{b}ffn_gate_inp.weight"), x, n)?;
+        // Router and shared-expert gate/up read the same activation: one dispatch.
+        let early = dispatch_specs(&[
+            self.spec(&format!("{b}ffn_gate_inp.weight"), x, n)?,
+            self.spec(&format!("{b}ffn_gate_shexp.weight"), x, n)?,
+            self.spec(&format!("{b}ffn_up_shexp.weight"), x, n)?,
+        ])?;
+        let logits_all = &early[0];
+        let sgate = &early[1];
+        let sup = &early[2];
         // Trace-only buffers: a decode with tracing off allocates none of them.
         let mut probs_all = if tracing {
             vec![0.0f32; ne * n]
@@ -1780,8 +1787,6 @@ impl<'a> Model<'a> {
             gu_specs.push(self.expert_spec(&format!("{b}ffn_gate_exps.weight"), e, &gx[i])?);
             gu_specs.push(self.expert_spec(&format!("{b}ffn_up_exps.weight"), e, &gx[i])?);
         }
-        gu_specs.push(self.spec(&format!("{b}ffn_gate_shexp.weight"), x, n)?);
-        gu_specs.push(self.spec(&format!("{b}ffn_up_shexp.weight"), x, n)?);
         let gu = dispatch_specs(&gu_specs)?;
 
         // SwiGLU per (expert, token) and for the shared expert, remembering
@@ -1816,8 +1821,6 @@ impl<'a> Model<'a> {
                 place[t * k + kk] = (i, c);
             }
         }
-        let sgate = &gu[2 * used.len()];
-        let sup = &gu[2 * used.len() + 1];
         let mut sact = vec![0.0f32; sff * n];
         for ((sa, &g), &u) in sact.iter_mut().zip(sgate).zip(sup) {
             *sa = silu(g) * u;
