@@ -1437,6 +1437,7 @@ impl<'a> Model<'a> {
         // Attention for this batch sees the whole cache; trim the sliding window
         // only afterwards so early tokens in the batch still see their window.
         let kqv = {
+            use rayon::prelude::*;
             let slot = &*slot;
             let mut out = vec![0.0f32; q_dim * n];
             let scale = 1.0 / (hd as f32).sqrt();
@@ -1446,14 +1447,16 @@ impl<'a> Model<'a> {
             for (dst, &src) in qf16.iter_mut().zip(&qr) {
                 *dst = half::f16::from_f32(src).to_bits();
             }
-            let mut vkq = vec![0.0f32; vd];
-            for t in 0..n {
+            // Each token's row is independent; the row keeps the exact per-head
+            // operation order, so parallelizing changes no result.
+            out.par_chunks_mut(q_dim).enumerate().for_each(|(t, row)| {
                 let pos = p0 + t;
                 let start = if swa {
                     (pos + 1).saturating_sub(window)
                 } else {
                     0
                 };
+                let mut vkq = vec![0.0f32; vd];
                 for h in 0..n_heads {
                     let kh = h / group;
                     let qh = &qf16[t * q_dim + h * hd..t * q_dim + (h + 1) * hd];
@@ -1481,9 +1484,9 @@ impl<'a> Model<'a> {
                     }
                     let inv = if ssum == 0.0 { 0.0 } else { 1.0 / ssum };
                     scale_in_place(&mut vkq, inv);
-                    out[t * q_dim + h * vd..t * q_dim + (h + 1) * vd].copy_from_slice(&vkq);
+                    row[h * vd..(h + 1) * vd].copy_from_slice(&vkq);
                 }
-            }
+            });
             out
         };
         if swa {
