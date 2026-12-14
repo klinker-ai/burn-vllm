@@ -532,7 +532,8 @@ enum Act {
 struct SpecMeta {
     rb: usize,
     n: usize,
-    act: Act,
+    /// Shared between specs whose activation is the same tensor and type.
+    act: std::sync::Arc<Act>,
     /// Native row dot resolved once, when the host has one for this type.
     dot: Option<unsafe fn(&[u8], &QuantX) -> f32>,
 }
@@ -739,7 +740,12 @@ fn prepare_act(ty: GgmlType, x: &[f32], cols: usize, n: usize) -> Act {
         let qxs: Vec<QuantX> = (0..n)
             .map(|t| quant_x_for(ty, &x[t * cols..(t + 1) * cols]))
             .collect();
-        let xqs: Vec<Vec<f32>> = qxs.iter().map(dequantize_quant_x).collect();
+        // The f32 expansion is only read by the portable fallback dot.
+        let xqs: Vec<Vec<f32>> = if crate::cpu_moe::row_dot_kernel(ty).is_some() {
+            Vec::new()
+        } else {
+            qxs.iter().map(dequantize_quant_x).collect()
+        };
         return Act::DotQ8 { qxs, xqs };
     }
     // Exact dequantized dot against the reference's quantized activations.
@@ -761,6 +767,9 @@ fn prepare_act(ty: GgmlType, x: &[f32], cols: usize, n: usize) -> Act {
 fn dispatch_specs(specs: &[MatSpec<'_, '_>]) -> Result<Vec<Vec<f32>>> {
     ensure!(!specs.is_empty(), "empty matvec batch");
     let mut meta = Vec::with_capacity(specs.len());
+    // One prepared activation per distinct (type, tensor), so QKV or gate/up
+    // specs that share an activation quantize it once.
+    let mut shared: Vec<(GgmlType, *const f32, usize, std::sync::Arc<Act>)> = Vec::new();
     let mut max_cols = 0usize;
     let mut max_n = 0usize;
     for s in specs {
@@ -780,8 +789,19 @@ fn dispatch_specs(specs: &[MatSpec<'_, '_>]) -> Result<Vec<Vec<f32>>> {
             rb,
             s.ty
         );
-        let act = prepare_act(s.ty, s.x, s.cols, n);
-        let dot = match act {
+        let key = (s.ty, s.x.as_ptr(), s.x.len());
+        let act = match shared
+            .iter()
+            .find(|e| e.0 == key.0 && e.1 == key.1 && e.2 == key.2)
+        {
+            Some(e) => std::sync::Arc::clone(&e.3),
+            None => {
+                let act = std::sync::Arc::new(prepare_act(s.ty, s.x, s.cols, n));
+                shared.push((key.0, key.1, key.2, std::sync::Arc::clone(&act)));
+                act
+            }
+        };
+        let dot = match act.as_ref() {
             Act::DotQ8 { .. } => crate::cpu_moe::row_dot_kernel(s.ty),
             _ => None,
         };
@@ -893,7 +913,7 @@ mod rowpool {
             // `ti * stride + r`. Writes go through the raw base pointer so the
             // per-row ranges never form overlapping `&mut` slices; each element
             // is written by exactly one row.
-            match &m.act {
+            match m.act.as_ref() {
                 Act::F32 => {
                     let wt: &[f32] = bytemuck::cast_slice(s.raw);
                     // Four rows at a time: each row's f64 chain is independent,
