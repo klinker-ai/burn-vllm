@@ -216,7 +216,10 @@ enum AttnProj {
     /// Concatenated `[q | k | v]` projection in a single weight matrix.
     Fused(QWeight),
     /// Hybrid-quant Attention: `v` has a different quant format, but `[q | k]` fuse.
-    SemiFused { qk: QWeight, v: QWeight },
+    SemiFused {
+        qk: QWeight,
+        v: QWeight,
+    },
     Split {
         q: QWeight,
         k: QWeight,
@@ -1299,11 +1302,9 @@ impl Model {
                         let vn = blk(i, "attn_v.weight");
                         let on = blk(i, "attn_output.weight");
                         let w = if keep_resident {
-                            let proj = if let Some(fused) = try_upload_concat_weights(
-                                gpu_ref,
-                                &mut session,
-                                &[&qn, &kn, &vn],
-                            )? {
+                            let proj = if let Some(fused) =
+                                try_upload_concat_weights(gpu_ref, &mut session, &[&qn, &kn, &vn])?
+                            {
                                 AttnProj::Fused(fused)
                             } else if let Some(qk) =
                                 try_upload_concat_weights(gpu_ref, &mut session, &[&qn, &kn])?
@@ -1357,11 +1358,9 @@ impl Model {
                                 &[&qkvn, &zn, &an, &bn],
                             )? {
                                 GdnProj::Fused(fused)
-                            } else if let Some(zab) = try_upload_concat_weights(
-                                gpu_ref,
-                                &mut session,
-                                &[&zn, &an, &bn],
-                            )? {
+                            } else if let Some(zab) =
+                                try_upload_concat_weights(gpu_ref, &mut session, &[&zn, &an, &bn])?
+                            {
                                 GdnProj::SemiFused {
                                     qkv: upload_weight(gpu_ref, &mut session, &qkvn)?,
                                     zab,
@@ -1935,9 +1934,7 @@ impl Model {
                             self.gpu.linear_acc(&d.down, &a, t, &x, gm);
                         }
                         DenseSlot::Streamed(_) => {
-                            let d = prep_dense
-                                .expect("prepared dense layer")
-                                .upload(&self.gpu);
+                            let d = prep_dense.expect("prepared dense layer").upload(&self.gpu);
                             let a = self.gpu.linear_swiglu(&d.gate, &d.up, &h2, t, gm);
                             self.gpu.linear_acc(&d.down, &a, t, &x, gm);
                         }
@@ -1986,7 +1983,10 @@ impl Model {
 
     /// Build a [`StreamLayerSpec`] if layer `li` has any disk-streamed dense weights,
     /// and spawn a background thread to read + repack them while the GPU runs `li - 1`.
-    fn spawn_layer_prep(&self, li: usize) -> Option<std::thread::JoinHandle<Result<PreparedLayer>>> {
+    fn spawn_layer_prep(
+        &self,
+        li: usize,
+    ) -> Option<std::thread::JoinHandle<Result<PreparedLayer>>> {
         let mixer = match &self.layers[li].mixer {
             Mixer::Attn(AttnW {
                 w: AttnWeights::Streamed { q, k, v, o },
@@ -2705,7 +2705,8 @@ impl Model {
         order.sort_unstable_by(|&a, &b| {
             let fa = st.freq[st.expert_in[a] as usize];
             let fb = st.freq[st.expert_in[b] as usize];
-            fa.total_cmp(&fb).then_with(|| st.stamp[a].cmp(&st.stamp[b]))
+            fa.total_cmp(&fb)
+                .then_with(|| st.stamp[a].cmp(&st.stamp[b]))
         });
         let evictable = st.slots.saturating_sub(policy.pin_top_slots);
         if evictable == 0 {
@@ -3109,18 +3110,36 @@ impl Model {
                     self.gpu.flush();
                     self.prefetch_next_layer(li, h2_host);
                     let st = &self.moes[li].experts;
-                    let fetched: Vec<ExpertBytes<'_>> = (0..n_miss)
-                        .map(|i| {
-                            st.read_expert(
-                                li,
-                                miss_experts[i],
-                                &self.gguf,
-                                &self.ram_cache,
-                                self.drop_page_cache,
-                                &self.tier_counters,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let fetched: Vec<ExpertBytes<'_>> = if n_miss > 1 && self.gguf.is_streaming() {
+                        // Issue NVMe/disk preads for all missed experts concurrently.
+                        miss_experts[..n_miss]
+                            .par_iter()
+                            .map(|&e| {
+                                st.read_expert(
+                                    li,
+                                    e,
+                                    &self.gguf,
+                                    &self.ram_cache,
+                                    self.drop_page_cache,
+                                    &self.tier_counters,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        miss_experts[..n_miss]
+                            .iter()
+                            .map(|&e| {
+                                st.read_expert(
+                                    li,
+                                    e,
+                                    &self.gguf,
+                                    &self.ram_cache,
+                                    self.drop_page_cache,
+                                    &self.tier_counters,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    };
                     let mut jobs_arr = [CpuDecodeJob {
                         gate_raw: &[],
                         up_raw: &[],
@@ -3245,11 +3264,7 @@ impl Model {
         }
 
         if !miss_experts.is_empty() {
-            let stage_slots = self
-                .prefill_stage
-                .as_ref()
-                .map_or(0, |s| s.slots)
-                .max(1);
+            let stage_slots = self.prefill_stage.as_ref().map_or(0, |s| s.slots).max(1);
             let rounds: Vec<&[usize]> = miss_experts.chunks(stage_slots).collect();
             let repack_round = |round: &[usize]| -> Result<Vec<(usize, [quant::Packed; 3])>> {
                 let st = &self.moes[li].experts;
