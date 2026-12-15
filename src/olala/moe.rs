@@ -115,6 +115,33 @@ trait MoeWeights {
     fn shared_down(&self, _hidden: &[f32]) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
+
+    /// Multi-token `batched_pre`: `(latent_down, router_logits, up_shexp_pre_relu)`
+    /// for every token. `None` means the caller falls back to `moe_core` per
+    /// token.
+    fn pre_many(&self, _xs: &[&[f32]]) -> Result<Option<Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>>> {
+        Ok(None)
+    }
+
+    /// Multi-token up projections, one output per `(experts[i], xs[i])` pair.
+    fn up_many(&self, _experts: &[usize], _xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
+    }
+
+    /// Multi-token down projections, one output per `(experts[i], xs[i])` pair.
+    fn down_many(&self, _experts: &[usize], _xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
+    }
+
+    /// Multi-token `latent_up`.
+    fn latent_up_many(&self, _xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
+    }
+
+    /// Multi-token `shared_down` (inputs are already ReLU²'d).
+    fn shared_down_many(&self, _xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
+    }
 }
 
 fn moe_core<W: MoeWeights>(w: &W, bias: &[f32], x: &[f32], cfg: &OlalaConfig) -> Result<Vec<f32>> {
@@ -273,6 +300,163 @@ fn moe_core<W: MoeWeights>(w: &W, bias: &[f32], x: &[f32], cfg: &OlalaConfig) ->
     Ok(routed.iter().zip(&shared).map(|(&a, &b)| a + b).collect())
 }
 
+/// One MoE block for a batch of token vectors. Every token goes through the
+/// same routing, SwiGLU and ordered top-k accumulation as `moe_core`; the
+/// difference is that the projections are dispatched once for the whole batch.
+fn moe_core_batch<W: MoeWeights>(
+    w: &W,
+    bias: &[f32],
+    xs: &[&[f32]],
+    cfg: &OlalaConfig,
+) -> Result<Vec<Vec<f32>>> {
+    let n_exp = cfg.moe_n_exp;
+    let k = cfg.moe_topk;
+    ensure!(
+        k > 0 && k <= n_exp,
+        "olala: invalid expert top-k {k}/{n_exp}"
+    );
+    ensure!(
+        bias.len() == n_exp,
+        "olala: exp_probs_b has {} entries, want {n_exp}",
+        bias.len()
+    );
+    let per_token =
+        |w: &W| -> Result<Vec<Vec<f32>>> { xs.iter().map(|x| moe_core(w, bias, x, cfg)).collect() };
+    if xs.len() <= 1 {
+        return per_token(w);
+    }
+    let Some(pre) = w.pre_many(xs)? else {
+        return per_token(w);
+    };
+    ensure!(
+        pre.len() == xs.len(),
+        "olala: batched pre count {} != {}",
+        pre.len(),
+        xs.len()
+    );
+
+    let mut sels: Vec<Vec<usize>> = Vec::with_capacity(xs.len());
+    let mut weights: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+    for (latent, logits, _) in &pre {
+        ensure!(
+            logits.len() == n_exp,
+            "olala: router logits have {} entries, want {n_exp}",
+            logits.len()
+        );
+        ensure!(
+            latent.len() == cfg.moe_latent,
+            "olala: latent has {} entries, want {}",
+            latent.len(),
+            cfg.moe_latent
+        );
+        let scores: Vec<f32> = logits
+            .iter()
+            .zip(bias)
+            .map(|(&l, &b)| sigmoid(l) + b)
+            .collect();
+        let sel = select_topk(&scores, k);
+        weights.push(moe_weights(logits, &sel, cfg.moe_w_scale));
+        sels.push(sel);
+    }
+
+    // Flatten `(token, slot)` in selection order. Grouping inside the matvec
+    // may reorder the dispatch, but the accumulated sequence below is unchanged.
+    let mut experts = Vec::with_capacity(xs.len() * k);
+    let mut pair_x: Vec<&[f32]> = Vec::with_capacity(xs.len() * k);
+    for (t, sel) in sels.iter().enumerate() {
+        for &e in sel {
+            experts.push(e);
+            pair_x.push(pre[t].0.as_slice());
+        }
+    }
+
+    let Some(ups) = w.up_many(&experts, &pair_x)? else {
+        return per_token(w);
+    };
+    ensure!(
+        ups.len() == experts.len(),
+        "olala: batched up count mismatch"
+    );
+    let hiddens: Vec<Vec<f32>> = ups.into_iter().map(|up| relu_sqr_vec(&up)).collect();
+    let hidden_refs: Vec<&[f32]> = hiddens.iter().map(Vec::as_slice).collect();
+
+    let Some(downs) = w.down_many(&experts, &hidden_refs)? else {
+        return per_token(w);
+    };
+    ensure!(
+        downs.len() == experts.len(),
+        "olala: batched down count mismatch"
+    );
+
+    let mut routed_lat: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+    for t in 0..xs.len() {
+        let mut routed: Option<Vec<f32>> = None;
+        for slot in 0..k {
+            let down = &downs[t * k + slot];
+            let weight = weights[t][slot];
+            ensure!(
+                down.len() == cfg.moe_latent,
+                "olala: expert down has {} rows, want {}",
+                down.len(),
+                cfg.moe_latent
+            );
+            match &mut routed {
+                None => routed = Some(down.iter().map(|&v| v * weight).collect()),
+                Some(acc) => {
+                    for (a, &v) in acc.iter_mut().zip(down) {
+                        *a += v * weight;
+                    }
+                }
+            }
+        }
+        routed_lat.push(routed.expect("olala: empty expert selection"));
+    }
+
+    let routed_refs: Vec<&[f32]> = routed_lat.iter().map(Vec::as_slice).collect();
+    let Some(routed) = w.latent_up_many(&routed_refs)? else {
+        return per_token(w);
+    };
+    ensure!(
+        routed.len() == xs.len(),
+        "olala: batched latent_up count mismatch"
+    );
+
+    let shexp_hidden: Vec<Vec<f32>> = pre.iter().map(|(_, _, up)| relu_sqr_vec(up)).collect();
+    let shexp_refs: Vec<&[f32]> = shexp_hidden.iter().map(Vec::as_slice).collect();
+    let shared = match w.shared_down_many(&shexp_refs)? {
+        Some(shared) => shared,
+        None => xs.iter().map(|x| w.shared(x)).collect::<Result<Vec<_>>>()?,
+    };
+    ensure!(
+        shared.len() == xs.len(),
+        "olala: batched shared count mismatch"
+    );
+
+    let mut out = Vec::with_capacity(xs.len());
+    for t in 0..xs.len() {
+        ensure!(
+            routed[t].len() == cfg.hidden,
+            "olala: routed has {} entries, want {}",
+            routed[t].len(),
+            cfg.hidden
+        );
+        ensure!(
+            shared[t].len() == cfg.hidden,
+            "olala: shared has {} entries, want {}",
+            shared[t].len(),
+            cfg.hidden
+        );
+        out.push(
+            routed[t]
+                .iter()
+                .zip(&shared[t])
+                .map(|(&a, &b)| a + b)
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
 struct GgufMoe<'a> {
     g: &'a Gguf,
     prefix: String,
@@ -363,6 +547,45 @@ impl MoeWeights for GgufMoe<'_> {
             hidden,
         )?))
     }
+
+    fn pre_many(&self, xs: &[&[f32]]) -> Result<Option<Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>>> {
+        let Some(latent) = util::matvec2_batch(self.g, &self.name("ffn_latent_down.weight"), xs)?
+        else {
+            return Ok(None);
+        };
+        let Some(logits) = util::matvec2_batch(self.g, &self.name("ffn_gate_inp.weight"), xs)?
+        else {
+            return Ok(None);
+        };
+        let Some(shexp) = util::matvec2_batch(self.g, &self.name("ffn_up_shexp.weight"), xs)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            latent
+                .into_iter()
+                .zip(logits)
+                .zip(shexp)
+                .map(|((l, g), s)| (l, g, s))
+                .collect(),
+        ))
+    }
+
+    fn up_many(&self, experts: &[usize], xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        util::matvec3_batch(self.g, &self.name("ffn_up_exps.weight"), experts, xs)
+    }
+
+    fn down_many(&self, experts: &[usize], xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        util::matvec3_batch(self.g, &self.name("ffn_down_exps.weight"), experts, xs)
+    }
+
+    fn latent_up_many(&self, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        util::matvec2_batch(self.g, &self.name("ffn_latent_up.weight"), xs)
+    }
+
+    fn shared_down_many(&self, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+        util::matvec2_batch(self.g, &self.name("ffn_down_shexp.weight"), xs)
+    }
 }
 
 /// Run block `layer`'s MoE FFN on hidden state `x`.
@@ -376,6 +599,34 @@ pub fn moe_forward(g: &Gguf, layer: usize, x: &[f32], cfg: &OlalaConfig) -> Resu
     let w = GgufMoe::new(g, layer);
     let bias = util::f32_vec(g, &w.name("exp_probs_b"))?;
     moe_core(&w, &bias, x, cfg)
+}
+
+/// Tokens below this count have too few `(token, expert)` pairs for the grouped
+/// dispatch to beat one dispatch per token.
+const MIN_BATCH_TOKENS: usize = 8;
+
+/// Run block `layer`'s MoE FFN on a batch of hidden states. `out[t]` is
+/// bit-identical to `moe_forward(g, layer, xs[t], cfg)`.
+pub fn moe_forward_batch(
+    g: &Gguf,
+    layer: usize,
+    xs: &[&[f32]],
+    cfg: &OlalaConfig,
+) -> Result<Vec<Vec<f32>>> {
+    for x in xs {
+        ensure!(
+            x.len() == cfg.hidden,
+            "olala: MoE input has {} values, want {}",
+            x.len(),
+            cfg.hidden
+        );
+    }
+    if xs.len() < MIN_BATCH_TOKENS {
+        return xs.iter().map(|x| moe_forward(g, layer, x, cfg)).collect();
+    }
+    let w = GgufMoe::new(g, layer);
+    let bias = util::f32_vec(g, &w.name("exp_probs_b"))?;
+    moe_core_batch(&w, &bias, xs, cfg)
 }
 
 #[cfg(test)]
@@ -473,6 +724,58 @@ mod tests {
         fn shared(&self, x: &[f32]) -> Result<Vec<f32>> {
             let up = matvec2_flat(&self.sh_up, 3, 3, x);
             Ok(matvec2_flat(&self.sh_down, 3, 3, &relu_sqr_vec(&up)))
+        }
+
+        // The batch hooks mirror the single-token ones so the batched core's
+        // routing/pairing/accumulation can be compared against `moe_core`.
+        fn pre_many(&self, xs: &[&[f32]]) -> Result<Option<Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>>> {
+            Ok(Some(
+                xs.iter()
+                    .map(|x| {
+                        Ok((
+                            self.latent_down(x)?,
+                            self.router_logits(x)?,
+                            matvec2_flat(&self.sh_up, 3, 3, x),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        }
+
+        fn up_many(&self, experts: &[usize], xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+            Ok(Some(
+                experts
+                    .iter()
+                    .zip(xs)
+                    .map(|(&e, x)| self.up_expert(e, x))
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        }
+
+        fn down_many(&self, experts: &[usize], xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+            Ok(Some(
+                experts
+                    .iter()
+                    .zip(xs)
+                    .map(|(&e, x)| self.down_expert(e, x))
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        }
+
+        fn latent_up_many(&self, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+            Ok(Some(
+                xs.iter()
+                    .map(|x| self.latent_up(x))
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        }
+
+        fn shared_down_many(&self, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+            Ok(Some(
+                xs.iter()
+                    .map(|x| matvec2_flat(&self.sh_down, 3, 3, x))
+                    .collect(),
+            ))
         }
     }
 
@@ -583,6 +886,26 @@ mod tests {
         near(out[0], routed, 1e-5, "routed[0]");
         near(out[1], 0.0, 1e-5, "routed[1]");
         near(out[2], routed + 12.0, 1e-5, "routed + shared");
+    }
+
+    #[test]
+    fn batched_core_matches_per_token_core() {
+        let tiny = TinyMoe::new();
+        let xs = [
+            [2.0f32, -3.0, 5.0],
+            [0.5, 1.5, -2.0],
+            [-1.0, 0.25, 3.0],
+            [4.0, -0.5, 0.0],
+        ];
+        let refs: Vec<&[f32]> = xs.iter().map(|x| x.as_slice()).collect();
+        let bias = [0.0f32; 4];
+        let got = moe_core_batch(&tiny, &bias, &refs, &cfg()).unwrap();
+        for (i, x) in xs.iter().enumerate() {
+            let want = moe_core(&tiny, &bias, x, &cfg()).unwrap();
+            for (j, (&a, &b)) in got[i].iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "token {i} value {j}");
+            }
+        }
     }
 
     #[test]
