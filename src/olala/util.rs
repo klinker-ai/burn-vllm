@@ -909,29 +909,95 @@ fn dot_row_many(
     }
 }
 
-/// [`dot_row_many`] with the activations transposed: `xt[k * n + t]` is token
-/// `t`'s element `k`. The weight row is decoded once and the inner loop runs
-/// over contiguous per-token accumulators, so it vectorizes across tokens.
-/// Each `out[t]` still accumulates its own products in ascending `k` order
-/// with a single f32 accumulator, so it is bit-identical to
-/// `dot_exact(dequant(ty, src), xs[t])`.
-fn dot_row_many_t(
-    ty: GgmlType,
-    src: &[u8],
-    xt: &[f32],
-    n: usize,
-    out: &mut [f32],
-    scratch: &mut [f32],
-) {
-    debug_assert_eq!(out.len(), n);
-    let cols = xt.len() / n;
-    debug_assert_eq!(xt.len(), cols * n);
-    quant::dequant(ty, src, &mut scratch[..cols]);
-    out.fill(0.0);
-    for (k, &a) in scratch[..cols].iter().enumerate() {
-        let xk = &xt[k * n..(k + 1) * n];
-        for (o, &b) in out.iter_mut().zip(xk) {
-            *o += a * b;
+/// Tokens per packed activation block.
+const TOK_BLK: usize = 16;
+/// Weight rows dotted per packed pass.
+const ROW_BLK: usize = 4;
+
+/// Pack token-major activations into token blocks:
+/// `xp[(b * cols + k) * TOK_BLK + t]` is token `b * TOK_BLK + t`'s element `k`.
+/// One block's weights then stream contiguously instead of striding by `n`.
+fn pack_activations(xs: &[&[f32]], cols: usize) -> Vec<f32> {
+    let nb = xs.len().div_ceil(TOK_BLK);
+    let mut xp = vec![0.0f32; nb * TOK_BLK * cols];
+    for (t, x) in xs.iter().enumerate() {
+        let (b, r) = (t / TOK_BLK, t % TOK_BLK);
+        for (k, &v) in x.iter().enumerate() {
+            xp[(b * cols + k) * TOK_BLK + r] = v;
+        }
+    }
+    xp
+}
+
+/// One decoded row over packed activations. `out[t]` accumulates in ascending
+/// `k` order with a single f32 accumulator, so it is bit-identical to
+/// `dot_exact(w, xs[t])`.
+fn dot_row_packed(w: &[f32], xp: &[f32], cols: usize, n: usize, out: &mut [f32]) {
+    for b in 0..n.div_ceil(TOK_BLK) {
+        let t0 = b * TOK_BLK;
+        let tn = (n - t0).min(TOK_BLK);
+        let x = &xp[b * cols * TOK_BLK..];
+        if tn < TOK_BLK {
+            dot_tail_packed(w, x, tn, out, t0);
+            continue;
+        }
+        let mut acc = [0.0f32; TOK_BLK];
+        for k in 0..cols {
+            let a = w[k];
+            let xk: &[f32; TOK_BLK] = x[k * TOK_BLK..][..TOK_BLK].try_into().unwrap();
+            for (o, &v) in acc.iter_mut().zip(xk) {
+                *o += a * v;
+            }
+        }
+        out[t0..t0 + TOK_BLK].copy_from_slice(&acc);
+    }
+}
+
+/// [`dot_row_packed`] for [`ROW_BLK`] decoded rows at once: one activation load
+/// feeds [`ROW_BLK`] accumulators, which cuts the activation traffic per row and
+/// keeps the accumulators in registers. `out[r * n + t]` is still the ascending
+/// `k` sum for row `r`, so every value is bit-identical to the per-row kernel.
+fn dot_rows_packed(ws: &[f32], xp: &[f32], cols: usize, n: usize, out: &mut [f32]) {
+    debug_assert_eq!(ws.len(), ROW_BLK * cols);
+    debug_assert_eq!(out.len(), ROW_BLK * n);
+    for b in 0..n.div_ceil(TOK_BLK) {
+        let t0 = b * TOK_BLK;
+        let tn = (n - t0).min(TOK_BLK);
+        let x = &xp[b * cols * TOK_BLK..];
+        if tn < TOK_BLK {
+            for r in 0..ROW_BLK {
+                dot_tail_packed(
+                    &ws[r * cols..(r + 1) * cols],
+                    x,
+                    tn,
+                    &mut out[r * n..(r + 1) * n],
+                    t0,
+                );
+            }
+            continue;
+        }
+        let mut acc = [[0.0f32; TOK_BLK]; ROW_BLK];
+        for k in 0..cols {
+            let xk: &[f32; TOK_BLK] = x[k * TOK_BLK..][..TOK_BLK].try_into().unwrap();
+            for r in 0..ROW_BLK {
+                let a = ws[r * cols + k];
+                for (o, &v) in acc[r].iter_mut().zip(xk) {
+                    *o += a * v;
+                }
+            }
+        }
+        for r in 0..ROW_BLK {
+            out[r * n + t0..r * n + t0 + TOK_BLK].copy_from_slice(&acc[r]);
+        }
+    }
+}
+
+/// Short last block of [`dot_rows_packed`]: `tn < TOK_BLK` real tokens.
+fn dot_tail_packed(w: &[f32], x: &[f32], tn: usize, out: &mut [f32], t0: usize) {
+    out[t0..t0 + tn].fill(0.0);
+    for (k, &a) in w.iter().enumerate() {
+        for (o, &v) in out[t0..t0 + tn].iter_mut().zip(&x[k * TOK_BLK..]) {
+            *o += a * v;
         }
     }
 }
@@ -960,39 +1026,60 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
     let raw = g.bytes(t);
     let fast = fast_active();
     let n = xs.len();
-    // The exact path shares the decoded row across tokens; transpose the
-    // activations once so its inner loop is contiguous per token.
+    // The exact path shares the decoded row across tokens; pack the activations
+    // once so its weight stream stays contiguous per token block.
     let share_row =
         !(fast && fused_enabled() && fused_supported(t.ty) && fast_neon_supported(t.ty));
-    let mut xt = Vec::new();
-    if share_row {
-        xt = vec![0.0f32; cols * n];
-        for k in 0..cols {
-            for (t, x) in xs.iter().enumerate() {
-                xt[k * n + t] = x[k];
-            }
-        }
-    }
-    let per_row: Vec<Vec<f32>> = (0..rows)
+    let xp = if share_row {
+        pack_activations(xs, cols)
+    } else {
+        Vec::new()
+    };
+    // Finer chunks than the single-token matvec: a packed row group is a handful
+    // of rows, and balancing the pool matters more than the per-task overhead.
+    let per_row: Vec<Vec<f32>> = (0..rows.div_ceil(ROW_BLK))
         .into_par_iter()
-        .with_min_len(rayon_min_len())
+        .with_min_len(2)
         .map_init(
-            || (vec![0.0f32; cols], vec![0.0f32; n]),
-            |(scratch, vals), r| {
-                let src = &raw[r * rb..(r + 1) * rb];
+            || (vec![0.0f32; ROW_BLK * cols], vec![0.0f32; ROW_BLK * n]),
+            |(scratch, vals), grp| {
+                let r0 = grp * ROW_BLK;
+                let rn = ROW_BLK.min(rows - r0);
+                for i in 0..rn {
+                    let src = &raw[(r0 + i) * rb..(r0 + i + 1) * rb];
+                    if share_row {
+                        quant::dequant(t.ty, src, &mut scratch[i * cols..(i + 1) * cols]);
+                    } else {
+                        dot_row_many(t.ty, src, xs, &mut vals[i * n..(i + 1) * n], fast, scratch);
+                    }
+                }
                 if share_row {
-                    dot_row_many_t(t.ty, src, &xt, n, vals, scratch);
-                } else {
-                    dot_row_many(t.ty, src, xs, vals, fast, scratch);
+                    if rn == ROW_BLK {
+                        dot_rows_packed(scratch, &xp, cols, n, vals);
+                    } else {
+                        for i in 0..rn {
+                            dot_row_packed(
+                                &scratch[i * cols..(i + 1) * cols],
+                                &xp,
+                                cols,
+                                n,
+                                &mut vals[i * n..(i + 1) * n],
+                            );
+                        }
+                    }
                 }
                 vals.clone()
             },
         )
         .collect();
     let mut out = vec![vec![0.0f32; rows]; n];
-    for (r, row) in per_row.iter().enumerate() {
-        for (o, &v) in out.iter_mut().zip(row) {
-            o[r] = v;
+    for (grp, vals) in per_row.iter().enumerate() {
+        let r0 = grp * ROW_BLK;
+        let rn = ROW_BLK.min(rows - r0);
+        for i in 0..rn {
+            for (o, &v) in out.iter_mut().zip(&vals[i * n..(i + 1) * n]) {
+                o[r0 + i] = v;
+            }
         }
     }
     Ok(Some(out))
@@ -1591,29 +1678,49 @@ mod tests {
                 }
             }
         }
-        // Odd token count: the transposed inner loop has a vector remainder.
-        let n = 5;
-        let xs: Vec<Vec<f32>> = (0..n)
-            .map(|t| {
-                (0..512)
-                    .map(|i| ((i + 13 * t) as f32) * 0.001 - 0.25)
-                    .collect()
-            })
-            .collect();
-        let mut xt = vec![0.0f32; 512 * n];
-        for k in 0..512 {
-            for (t, x) in xs.iter().enumerate() {
-                xt[k * n + t] = x[k];
+        // Fewer tokens than one packed block, and not a multiple of it: both
+        // the full-block and the tail paths run.
+        for n in [5, TOK_BLK + 1] {
+            let xs: Vec<Vec<f32>> = (0..n)
+                .map(|t| {
+                    (0..512)
+                        .map(|i| ((i + 13 * t) as f32) * 0.001 - 0.25)
+                        .collect()
+                })
+                .collect();
+            let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let xp = pack_activations(&xrefs, 512);
+            let mut ws = vec![0.0f32; ROW_BLK * 512];
+            for r in 0..ROW_BLK {
+                quant::dequant(GgmlType::Q5K, &raw, &mut ws[r * 512..(r + 1) * 512]).unwrap();
             }
-        }
-        let mut w = vec![0.0f32; 512];
-        quant::dequant(GgmlType::Q5K, &raw, &mut w).unwrap();
-        let want: Vec<f32> = xs.iter().map(|x| dot_exact(&w, x)).collect();
-        let mut got = vec![0.0f32; n];
-        let mut scratch = vec![0.0f32; 512];
-        dot_row_many_t(GgmlType::Q5K, &raw, &xt, n, &mut got, &mut scratch);
-        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "token {i}: {a} != {b}");
+            let want: Vec<Vec<f32>> = (0..ROW_BLK)
+                .map(|r| {
+                    xs.iter()
+                        .map(|x| dot_exact(&ws[r * 512..(r + 1) * 512], x))
+                        .collect()
+                })
+                .collect();
+            let mut got = vec![0.0f32; ROW_BLK * n];
+            dot_rows_packed(&ws, &xp, 512, n, &mut got);
+            for r in 0..ROW_BLK {
+                for (i, (a, b)) in got[r * n..(r + 1) * n].iter().zip(&want[r]).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "n {n} row {r} token {i}: {a} != {b}"
+                    );
+                }
+            }
+            let mut got1 = vec![0.0f32; n];
+            dot_row_packed(&ws[..512], &xp, 512, n, &mut got1);
+            for (i, (a, b)) in got1.iter().zip(&want[0]).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "n {n} single token {i}: {a} != {b}"
+                );
+            }
         }
     }
 }
