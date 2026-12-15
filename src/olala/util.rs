@@ -1203,11 +1203,10 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
     // activation block in L2 while a whole row group streams past.
     #[cfg(target_arch = "aarch64")]
     let decoded_q6k = !share_row && t.ty == GgmlType::Q6K;
-    // Finer chunks than the single-token matvec: a packed row group is a handful
-    // of rows, and balancing the pool matters more than the per-task overhead.
+    // No `with_min_len`: one row group per job measured fastest at both 32 and
+    // 64 threads, where balancing the pool matters more than the per-job overhead.
     let per_row: Vec<Vec<f32>> = (0..rows.div_ceil(ROW_BLK))
         .into_par_iter()
-        .with_min_len(2)
         .map_init(
             || vec![0.0f32; ROW_BLK * cols],
             |scratch, grp| {
