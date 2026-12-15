@@ -454,13 +454,7 @@ fn main() -> Result<()> {
                 CpuAdapter {
                     model,
                     new_state: |m: &olala::model::Model| olala::state::OlalaState::new(m.config()),
-                    prefill: |m, st, chunk| {
-                        let mut l = Vec::new();
-                        for &t in chunk {
-                            l = m.forward(st, t)?;
-                        }
-                        Ok(l)
-                    },
+                    prefill: |m, st, chunk| m.forward_prompt(st, chunk),
                     decode: |m, st, t| m.forward(st, t),
                 },
                 tok,
@@ -469,15 +463,7 @@ fn main() -> Result<()> {
         }
         let mut st = olala::state::OlalaState::new(model.config());
         let started = Instant::now();
-        let mut logits = Vec::new();
-        for (i, &t) in prompt.iter().enumerate() {
-            // Only the last prompt token's logits are read.
-            if i + 1 == prompt.len() {
-                logits = olala_install(|| model.forward(&mut st, t))?;
-            } else {
-                olala_install(|| model.forward_hidden(&mut st, t))?;
-            }
-        }
+        let mut logits = olala_install(|| model.forward_prompt(&mut st, &prompt))?;
         eprintln!(
             "olala: prefill {} tokens in {:.2}s ({:.2} tok/s)",
             prompt.len(),

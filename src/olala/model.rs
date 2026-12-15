@@ -19,8 +19,8 @@
 
 use crate::{
     olala::{
-        OlalaConfig, geodesic::geodesic, mamba::mamba_forward, moe::moe_forward, q8dots,
-        state::OlalaState, tpa::tpa_forward, util,
+        OlalaConfig, geodesic::geodesic, mamba::mamba_forward, moe::moe_forward,
+        moe::moe_forward_batch, q8dots, state::OlalaState, tpa::tpa_forward, util,
     },
     quant::{self, GgmlType},
 };
@@ -78,6 +78,14 @@ impl<'a> Model<'a> {
         self.forward_dump(state, token, self.dump_dir.as_deref())
     }
 
+    /// Embedding: llama.cpp's ggml_l2_norm, with NO sqrt(n) and no final norm.
+    fn embed_norm(&self, token: u32) -> Result<Vec<f32>> {
+        let emb = util::dequant_row(self.gguf, "token_embd.weight", token as usize)?;
+        let sum_sq: f32 = emb.iter().map(|&v| v * v).sum();
+        let norm = sum_sq.sqrt().max(1e-12);
+        Ok(emb.iter().map(|&v| v / norm).collect())
+    }
+
     /// One token through the trunk: mixer, MoE and the residual block chain.
     /// Returns the final hidden state; the vocabulary projection is the
     /// caller's.
@@ -100,11 +108,7 @@ impl<'a> Model<'a> {
         let g = self.gguf;
         let all_dumps = std::env::var_os("OLALA_DUMP_ALL").is_some();
 
-        // Embedding: llama.cpp's ggml_l2_norm, with NO sqrt(n) and no final norm.
-        let emb = util::dequant_row(g, "token_embd.weight", token as usize)?;
-        let sum_sq: f32 = emb.iter().map(|&v| v * v).sum();
-        let norm = sum_sq.sqrt().max(1e-12);
-        let mut x: Vec<f32> = emb.iter().map(|&v| v / norm).collect();
+        let mut x = self.embed_norm(token)?;
 
         let mut m_slot = 0usize;
         let mut v_slot = 0usize;
@@ -189,6 +193,80 @@ impl<'a> Model<'a> {
     /// rest of the token.
     pub fn forward_hidden(&self, state: &mut OlalaState, token: u32) -> Result<()> {
         self.step_inner(state, token, None).map(|_| ())
+    }
+
+    /// Prefill a chunk: the stateful mixer still advances one token at a time,
+    /// but each layer's MoE FFN is dispatched once for the whole chunk. Every
+    /// per-token operation is identical to [`Model::forward_hidden`].
+    pub fn forward_chunk_hidden(&self, state: &mut OlalaState, tokens: &[u32]) -> Result<()> {
+        if tokens.len() <= 1 {
+            for &t in tokens {
+                self.forward_hidden(state, t)?;
+            }
+            return Ok(());
+        }
+        for &t in tokens {
+            ensure!(
+                (t as usize) < self.cfg.vocab,
+                "olala: token {t} >= vocab {}",
+                self.cfg.vocab
+            );
+        }
+        if state.pos == 0 {
+            state.reset(&self.cfg);
+        }
+        let pos0 = state.pos;
+        let n = tokens.len();
+        let cfg = &self.cfg;
+        let g = self.gguf;
+        let mut xs = tokens
+            .iter()
+            .map(|&t| self.embed_norm(t))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut m_slot = 0usize;
+        let mut v_slot = 0usize;
+        for (layer, &is_v) in cfg.layer_types.iter().enumerate() {
+            let p = format!("blk.{layer}.");
+            let mix_scale = scalar(g, &format!("{p}geo_mixer_scale"))?;
+            let mix_bias = scalar(g, &format!("{p}geo_mixer_bias"))?;
+            let mut curs = Vec::with_capacity(n);
+            for (i, x) in xs.iter().enumerate() {
+                let mixer = if is_v {
+                    tpa_forward(g, layer, x, pos0 + i, &mut state.v[v_slot], cfg)?
+                } else {
+                    mamba_forward(g, layer, x, &mut state.m[m_slot], cfg)?
+                };
+                curs.push(geodesic(x, &mixer, mix_scale, mix_bias, layer));
+            }
+            if is_v {
+                v_slot += 1;
+            } else {
+                m_slot += 1;
+            }
+
+            let mlp_scale = scalar(g, &format!("{p}geo_mlp_scale"))?;
+            let mlp_bias = scalar(g, &format!("{p}geo_mlp_bias"))?;
+            let cur_refs: Vec<&[f32]> = curs.iter().map(Vec::as_slice).collect();
+            let mlps = moe_forward_batch(g, layer, &cur_refs, cfg)?;
+            for i in 0..n {
+                xs[i] = geodesic(&curs[i], &mlps[i], mlp_scale, mlp_bias, layer);
+            }
+        }
+        debug_assert_eq!(m_slot, state.m.len());
+        debug_assert_eq!(v_slot, state.v.len());
+        state.pos = pos0 + n;
+        state.tokens.extend_from_slice(tokens);
+        Ok(())
+    }
+
+    /// Prefill a prompt and return the last token's logits.
+    pub fn forward_prompt(&self, state: &mut OlalaState, tokens: &[u32]) -> Result<Vec<f32>> {
+        let Some((&last, rest)) = tokens.split_last() else {
+            anyhow::bail!("olala: empty prompt");
+        };
+        self.forward_chunk_hidden(state, rest)?;
+        self.forward(state, last)
     }
 
     /// `output.weight @ x`, with one reusable dequant buffer. Numerically
@@ -603,6 +681,40 @@ mod tests {
     fn pinned_q8_block_hidden_known_divergence() {
         if !check_hidden(PINNED_Q8, DUMP_REF_Q8, "q8", false) {
             eprintln!("skipping: q8 GGUF or oracle block dumps not installed");
+        }
+    }
+
+    #[test]
+    fn batched_prefill_matches_per_token_prefill() {
+        let path = Path::new(PINNED_BF16);
+        if !path.exists() {
+            eprintln!("skipping: bf16 GGUF not installed");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let model = Model::new(&g).unwrap();
+        // Enough tokens to pass the MoE batch threshold.
+        let tokens: Vec<u32> = vec![9707, 1879, 612, 345, 88, 1234, 55, 9012];
+        let mut per_token = OlalaState::new(model.config());
+        let mut batched = OlalaState::new(model.config());
+        for &t in &tokens {
+            model.step_inner(&mut per_token, t, None).unwrap();
+        }
+        model.forward_chunk_hidden(&mut batched, &tokens).unwrap();
+        assert_eq!(per_token.pos, batched.pos);
+        assert_eq!(per_token.tokens, batched.tokens);
+        assert_eq!(per_token.v.len(), batched.v.len());
+        for (a, b) in per_token.v.iter().zip(&batched.v) {
+            assert_eq!(a.shift, b.shift);
+            assert_eq!(a.keys, b.keys);
+            assert_eq!(a.vals, b.vals);
+        }
+        // The Mamba state is private; an identical next-token logits row after
+        // the chunk exercises it end to end.
+        let a = model.forward(&mut per_token, 42).unwrap();
+        let b = model.forward(&mut batched, 42).unwrap();
+        for (i, (&x, &y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "logit {i}");
         }
     }
 

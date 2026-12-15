@@ -872,6 +872,161 @@ pub fn matvec3_many(
     ))
 }
 
+/// Whether the AArch64 NEON fast kernel has a type-specific loop. Types outside
+/// this set make `fused_dot_fast` fall back to the exact scalar `fused_dot`, so
+/// their rows can be dequantized once and shared across tokens.
+fn fast_neon_supported(ty: GgmlType) -> bool {
+    cfg!(target_arch = "aarch64")
+        && matches!(
+            ty,
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q6K
+        )
+}
+
+/// One weight row dotted against several activation vectors. `out[t]` is
+/// bit-identical to `dot_row(ty, src, xs[t])`: whenever the row cannot be
+/// shared (the NEON kernels accumulate in their own lane order), the exact
+/// per-token kernel is called instead.
+fn dot_row_many(
+    ty: GgmlType,
+    src: &[u8],
+    xs: &[&[f32]],
+    out: &mut [f32],
+    fast: bool,
+    scratch: &mut [f32],
+) {
+    debug_assert_eq!(out.len(), xs.len());
+    if fast && fused_enabled() && fused_supported(ty) && fast_neon_supported(ty) {
+        for (o, x) in out.iter_mut().zip(xs) {
+            *o = fused_dot_fast(ty, src, x);
+        }
+        return;
+    }
+    let cols = xs.first().map_or(0, |x| x.len());
+    quant::dequant(ty, src, &mut scratch[..cols]);
+    for (o, x) in out.iter_mut().zip(xs) {
+        *o = dot_exact(&scratch[..x.len()], x);
+    }
+}
+
+/// Batch `matvec2` over several inputs of the same weight: `out[t]` is
+/// bit-identical to `matvec2(g, name, xs[t])`. One Rayon dispatch covers every
+/// row, and each row is dequantized/decoded once for the whole token batch.
+/// Returns `None` when the experimental `OLALA_Q8_DOTS` path is active.
+pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
+    if xs.is_empty() || q8dots::enabled() {
+        return Ok(None);
+    }
+    let t = g.tensor(name)?;
+    ensure!(
+        t.dims.len() == 2,
+        "olala: {name}: expected a 2-D weight, got dims {:?}",
+        t.dims
+    );
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    for x in xs {
+        ensure!(x.len() == cols, "olala: {name}: {cols} cols vs {}", x.len());
+    }
+    check_row(t, cols)?;
+    let rb = t.ty.row_bytes(cols)?;
+    let raw = g.bytes(t);
+    let fast = fast_active();
+    let n = xs.len();
+    let per_row: Vec<Vec<f32>> = (0..rows)
+        .into_par_iter()
+        .with_min_len(rayon_min_len())
+        .map_init(
+            || (vec![0.0f32; cols], vec![0.0f32; n]),
+            |(scratch, vals), r| {
+                let src = &raw[r * rb..(r + 1) * rb];
+                dot_row_many(t.ty, src, xs, vals, fast, scratch);
+                vals.clone()
+            },
+        )
+        .collect();
+    let mut out = vec![vec![0.0f32; rows]; n];
+    for (r, row) in per_row.iter().enumerate() {
+        for (o, &v) in out.iter_mut().zip(row) {
+            o[r] = v;
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Batch `matvec3` over `(expert, input)` pairs, grouping the pairs of one
+/// expert so its weight rows are decoded once and shared. `out[i]` is
+/// bit-identical to `matvec3(g, name, experts[i], xs[i])`. Returns `None` when
+/// `OLALA_Q8_DOTS` is active.
+pub fn matvec3_batch(
+    g: &Gguf,
+    name: &str,
+    experts: &[usize],
+    xs: &[&[f32]],
+) -> Result<Option<Vec<Vec<f32>>>> {
+    if experts.is_empty() || q8dots::enabled() {
+        return Ok(None);
+    }
+    ensure!(
+        xs.len() == experts.len(),
+        "olala: experts/xs length mismatch"
+    );
+    let t = g.tensor(name)?;
+    ensure!(
+        t.dims.len() == 3,
+        "olala: {name}: expected a 3-D expert weight, got dims {:?}",
+        t.dims
+    );
+    let cols = t.dims[0] as usize;
+    let rows = t.dims[1] as usize;
+    let n_exp = t.dims[2] as usize;
+    let rb = t.ty.row_bytes(cols)?;
+    let per = rows * rb;
+    let raw = g.bytes(t);
+    for (&e, xi) in experts.iter().zip(xs) {
+        ensure!(e < n_exp, "olala: expert {e} out of range for {name}");
+        ensure!(xi.len() == cols, "olala: {name}: {cols} cols vs input");
+    }
+    check_row(t, cols)?;
+    let fast = fast_active();
+    let mut order: Vec<usize> = (0..experts.len()).collect();
+    order.sort_by_key(|&i| experts[i]);
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for i in order {
+        match groups.last_mut() {
+            Some((e, ids)) if *e == experts[i] => ids.push(i),
+            _ => groups.push((experts[i], vec![i])),
+        }
+    }
+    let results: Vec<(Vec<usize>, Vec<Vec<f32>>)> = groups
+        .into_par_iter()
+        .map(|(expert, ids)| {
+            let gx: Vec<&[f32]> = ids.iter().map(|&i| xs[i]).collect();
+            let base = expert * per;
+            let mut by_row = vec![vec![0.0f32; ids.len()]; rows];
+            let mut scratch = vec![0.0f32; cols];
+            for (r, vals) in by_row.iter_mut().enumerate() {
+                let start = base + r * rb;
+                dot_row_many(t.ty, &raw[start..start + rb], &gx, vals, fast, &mut scratch);
+            }
+            let mut by_pair = vec![vec![0.0f32; rows]; ids.len()];
+            for (r, vals) in by_row.iter().enumerate() {
+                for (p, &v) in vals.iter().enumerate() {
+                    by_pair[p][r] = v;
+                }
+            }
+            (ids, by_pair)
+        })
+        .collect();
+    let mut out = vec![Vec::new(); experts.len()];
+    for (ids, mut vals) in results {
+        for (p, id) in ids.into_iter().enumerate() {
+            out[id] = std::mem::take(&mut vals[p]);
+        }
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,6 +1112,58 @@ mod tests {
         if !checked {
             // CI hosts have no pinned GGUFs; skip instead of failing.
             eprintln!("skipping: no pinned GGUF with an exact weight row installed");
+        }
+    }
+
+    #[test]
+    fn batched_matvec_is_bit_identical_to_per_token() {
+        if q8dots::enabled() {
+            eprintln!("skipping: OLALA_Q8_DOTS is not batched");
+            return;
+        }
+        let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-bf16.gguf");
+        if !path.exists() {
+            eprintln!("skipping: pinned GGUF not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        for name in [
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_latent_down.weight",
+            "blk.0.ffn_up_shexp.weight",
+            "blk.0.ffn_down_shexp.weight",
+        ] {
+            let cols = g.tensor(name).unwrap().dims[0] as usize;
+            let xs: Vec<Vec<f32>> = (0..7)
+                .map(|k| {
+                    (0..cols)
+                        .map(|i| ((i + 7 * k) % 19) as f32 * 0.125 - 1.0)
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let got = matvec2_batch(&g, name, &refs).unwrap().unwrap();
+            for (k, x) in xs.iter().enumerate() {
+                let want = matvec2(&g, name, x).unwrap();
+                assert_bits_eq(&got[k], &want);
+            }
+        }
+
+        let name = "blk.0.ffn_up_exps.weight";
+        let cols = g.tensor(name).unwrap().dims[0] as usize;
+        let xs: Vec<Vec<f32>> = (0..10)
+            .map(|k| {
+                (0..cols)
+                    .map(|i| ((i + 5 * k) % 23) as f32 * 0.0625 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let experts = [3usize, 0, 3, 1, 0, 3, 0, 1, 3, 0];
+        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
+        for i in 0..experts.len() {
+            let want = matvec3(&g, name, experts[i], &xs[i]).unwrap();
+            assert_bits_eq(&got[i], &want);
         }
     }
 
