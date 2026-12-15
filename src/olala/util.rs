@@ -1868,8 +1868,23 @@ mod tests {
             fast.push(fused_dot_fast(GgmlType::Q6K, &raw, &x));
         }
         let (cos, max_abs) = agreement(&scalar, &fast);
-        eprintln!("FAST Q6K synthetic: cos {cos:.10} max_abs {max_abs:.3e}");
+        let differ = scalar
+            .iter()
+            .zip(&fast)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        eprintln!("FAST Q6K synthetic: cos {cos:.10} max_abs {max_abs:.3e} differ {differ}/64");
         assert!(cos >= 0.999, "synthetic Q6K fast dot drift: cos {cos}");
+        assert!(
+            max_abs < 1e-3,
+            "synthetic Q6K fast dot drift: max_abs {max_abs}"
+        );
+        if fast_neon_supported(GgmlType::Q6K) {
+            assert!(
+                differ > 0,
+                "synthetic Q6K fast dot never differs: the reduction orders are not exercised"
+            );
+        }
 
         // Real Q6_K weights from the pinned export, if installed.
         let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q6_k.gguf");
@@ -1878,14 +1893,16 @@ mod tests {
             return;
         }
         let g = Gguf::open(path).unwrap();
-        let Some(t) = g
-            .tensors
-            .values()
-            .find(|t| t.ty == GgmlType::Q6K && t.dims.len() >= 2 && t.dims[0] as usize % 256 == 0)
-        else {
+        let mut names: Vec<String> = g.tensors.keys().cloned().collect();
+        names.sort();
+        let Some(name) = names.into_iter().find(|n| {
+            let t = &g.tensors[n];
+            t.ty == GgmlType::Q6K && t.dims.len() >= 2 && t.dims[0] as usize % 256 == 0
+        }) else {
             eprintln!("skipping: no Q6_K row matrix in pinned GGUF");
             return;
         };
+        let t = &g.tensors[&name];
         let cols = t.dims[0] as usize;
         let raw = g.bytes(t);
         let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
@@ -1899,13 +1916,28 @@ mod tests {
             fast.push(fused_dot_fast(GgmlType::Q6K, row, &x));
         }
         let (cos, max_abs) = agreement(&scalar, &fast);
+        let differ = scalar
+            .iter()
+            .zip(&fast)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
         eprintln!(
-            "FAST Q6K pinned {} rows ({}x{}): cos {cos:.10} max_abs {max_abs:.3e}",
-            scalar.len(),
+            "FAST Q6K pinned {name} rows ({}x{}): cos {cos:.10} max_abs {max_abs:.3e} differ {differ}/{}",
             rows,
-            cols
+            cols,
+            scalar.len()
         );
         assert!(cos >= 0.999, "pinned Q6K fast dot drift: cos {cos}");
+        assert!(
+            max_abs < 1e-3,
+            "pinned Q6K fast dot drift: max_abs {max_abs}"
+        );
+        if fast_neon_supported(GgmlType::Q6K) {
+            assert!(
+                differ > 0,
+                "pinned Q6K fast dot never differs: the test exercises nothing"
+            );
+        }
     }
 
     /// The batched Q6_K path decodes a row once and replays the fast kernel's
