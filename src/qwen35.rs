@@ -6,7 +6,8 @@
 //!
 //! The arithmetic follows the aarch64 ggml kernels the CPU oracle runs, so the logits
 //! can be compared bit for bit: K-quant dot products against per-256 Q8_K activations
-//! (Q4_K/Q5_K/Q6_K), Q8_0 dots against Q8_0 activations, the F32/F16 vector
+//! (Q4_K/Q5_K/Q6_K, and Q3_K/the IQ types through the exact dequant-then-dot reference
+//! `cpu_moe::dot_q8k`), Q8_0 dots against Q8_0 activations, the F32/F16 vector
 //! primitives, the NEON polynomial `expf` used by SiLU, RMS norm, interleaved M-RoPE,
 //! the SSM convolution, the gated delta net recurrence and flash attention.
 
@@ -1370,7 +1371,7 @@ fn matvec_inner(m: &Mat, x: &[f32]) -> Vec<f32> {
                     .map(|r| dot_f32_exact(&w[r * m.cols..(r + 1) * m.cols], x))
                     .collect()
             }
-            other => panic!("qwen35: unsupported matrix type {other:?}"),
+            _ => return matvec_generic(m, x),
         };
     }
     if let Some(rep) = &m.repacked {
@@ -1456,8 +1457,24 @@ fn matvec_inner(m: &Mat, x: &[f32]) -> Vec<f32> {
                 .map(|r| dot_f32_exact(&w[r * m.cols..(r + 1) * m.cols], x))
                 .collect()
         }
-        other => panic!("qwen35: unsupported matrix type {other:?}"),
+        _ => matvec_generic(m, x),
     }
+}
+
+/// Types without a dedicated qwen35 kernel quantize the activation to Q8_K
+/// (the activation llama.cpp uses for them) and use the exact dequant-then-dot
+/// reference from the kernel layer.
+fn matvec_generic(m: &Mat, x: &[f32]) -> Vec<f32> {
+    assert_eq!(
+        m.cols % 256,
+        0,
+        "qwen35: the Q8_K fallback needs a 256-multiple row"
+    );
+    let a = quantize_q8_k(x);
+    (0..m.rows)
+        .into_par_iter()
+        .map(|r| crate::cpu_moe::dot_q8k(m.ty, m.row(r), &a))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
