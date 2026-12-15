@@ -696,14 +696,18 @@ dependencies = [
  "env_logger",
  "fancy-regex",
  "futures-lite",
+ "glob",
  "half",
+ "hex",
  "image",
  "lm-loader",
  "memmap2",
  "rayon",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "ureq",
  "winnow-args",
 ]
 
