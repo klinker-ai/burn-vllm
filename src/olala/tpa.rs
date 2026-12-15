@@ -629,11 +629,13 @@ pub fn tpa_forward_batch(
             )
         })
         .collect();
-    let mut ys = Vec::with_capacity(projs.len());
-    for (i, proj) in projs.iter().enumerate() {
-        let attn: Vec<f32> = heads[i * sh.h..(i + 1) * sh.h].concat();
-        ys.push(tpa_combine(proj, &attn, cfg, sh));
-    }
+    let ys: Vec<Vec<f32>> = (0..projs.len())
+        .into_par_iter()
+        .map(|i| {
+            let attn: Vec<f32> = heads[i * sh.h..(i + 1) * sh.h].concat();
+            tpa_combine(&projs[i], &attn, cfg, sh)
+        })
+        .collect();
     let name = format!("blk.{layer}.attn_output.weight");
     let yrefs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
     match matvec2_batch(g, &name, &yrefs)? {

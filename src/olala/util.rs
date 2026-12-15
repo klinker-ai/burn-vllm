@@ -1261,15 +1261,15 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
         )
         .collect();
     let mut out = vec![vec![0.0f32; rows]; n];
-    for (grp, vals) in per_row.iter().enumerate() {
-        let r0 = grp * ROW_BLK;
-        let rn = ROW_BLK.min(rows - r0);
-        for i in 0..rn {
-            for (o, &v) in out.iter_mut().zip(&vals[i * n..(i + 1) * n]) {
-                o[r0 + i] = v;
+    out.par_iter_mut().enumerate().for_each(|(t, o)| {
+        for (grp, vals) in per_row.iter().enumerate() {
+            let r0 = grp * ROW_BLK;
+            let rn = ROW_BLK.min(rows - r0);
+            for i in 0..rn {
+                o[r0 + i] = vals[i * n + t];
             }
         }
-    }
+    });
     Ok(Some(out))
 }
 

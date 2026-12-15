@@ -245,18 +245,20 @@ impl<'a> Model<'a> {
             } else {
                 m_slot += 1;
             }
-            let mut curs = Vec::with_capacity(n);
-            for (x, mixer) in xs.iter().zip(&mixers) {
-                curs.push(geodesic(x, mixer, mix_scale, mix_bias, layer));
-            }
+            let curs: Vec<Vec<f32>> = xs
+                .par_iter()
+                .zip(&mixers)
+                .map(|(x, mixer)| geodesic(x, mixer, mix_scale, mix_bias, layer))
+                .collect();
 
             let mlp_scale = scalar(g, &format!("{p}geo_mlp_scale"))?;
             let mlp_bias = scalar(g, &format!("{p}geo_mlp_bias"))?;
             let cur_refs: Vec<&[f32]> = curs.iter().map(Vec::as_slice).collect();
             let mlps = moe_forward_batch(g, layer, &cur_refs, cfg)?;
-            for i in 0..n {
-                xs[i] = geodesic(&curs[i], &mlps[i], mlp_scale, mlp_bias, layer);
-            }
+            xs.par_iter_mut()
+                .zip(&curs)
+                .zip(&mlps)
+                .for_each(|((x, cur), mlp)| *x = geodesic(cur, mlp, mlp_scale, mlp_bias, layer));
         }
         debug_assert_eq!(m_slot, state.m.len());
         debug_assert_eq!(v_slot, state.v.len());
