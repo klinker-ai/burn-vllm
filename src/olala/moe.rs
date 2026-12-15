@@ -10,6 +10,7 @@
 use crate::olala::{OlalaConfig, util};
 use anyhow::{Result, ensure};
 use lm_loader::Gguf;
+use rayon::prelude::*;
 
 /// 2^-14, the minimum denominator for the unbiased router weights.
 const SUM_CLAMP: f32 = 6.103515625e-5;
@@ -335,29 +336,31 @@ fn moe_core_batch<W: MoeWeights>(
         xs.len()
     );
 
-    let mut sels: Vec<Vec<usize>> = Vec::with_capacity(xs.len());
-    let mut weights: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
-    for (latent, logits, _) in &pre {
-        ensure!(
-            logits.len() == n_exp,
-            "olala: router logits have {} entries, want {n_exp}",
-            logits.len()
-        );
-        ensure!(
-            latent.len() == cfg.moe_latent,
-            "olala: latent has {} entries, want {}",
-            latent.len(),
-            cfg.moe_latent
-        );
-        let scores: Vec<f32> = logits
-            .iter()
-            .zip(bias)
-            .map(|(&l, &b)| sigmoid(l) + b)
-            .collect();
-        let sel = select_topk(&scores, k);
-        weights.push(moe_weights(logits, &sel, cfg.moe_w_scale));
-        sels.push(sel);
-    }
+    let selection: Vec<(Vec<usize>, Vec<f32>)> = pre
+        .par_iter()
+        .map(|(latent, logits, _)| -> Result<(Vec<usize>, Vec<f32>)> {
+            ensure!(
+                logits.len() == n_exp,
+                "olala: router logits have {} entries, want {n_exp}",
+                logits.len()
+            );
+            ensure!(
+                latent.len() == cfg.moe_latent,
+                "olala: latent has {} entries, want {}",
+                latent.len(),
+                cfg.moe_latent
+            );
+            let scores: Vec<f32> = logits
+                .iter()
+                .zip(bias)
+                .map(|(&l, &b)| sigmoid(l) + b)
+                .collect();
+            let sel = select_topk(&scores, k);
+            let weights = moe_weights(logits, &sel, cfg.moe_w_scale);
+            Ok((sel, weights))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (sels, weights): (Vec<Vec<usize>>, Vec<Vec<f32>>) = selection.into_iter().unzip();
 
     // Flatten `(token, slot)` in selection order. Grouping inside the matvec
     // may reorder the dispatch, but the accumulated sequence below is unchanged.
@@ -377,7 +380,7 @@ fn moe_core_batch<W: MoeWeights>(
         ups.len() == experts.len(),
         "olala: batched up count mismatch"
     );
-    let hiddens: Vec<Vec<f32>> = ups.into_iter().map(|up| relu_sqr_vec(&up)).collect();
+    let hiddens: Vec<Vec<f32>> = ups.into_par_iter().map(|up| relu_sqr_vec(&up)).collect();
     let hidden_refs: Vec<&[f32]> = hiddens.iter().map(Vec::as_slice).collect();
 
     let Some(downs) = w.down_many(&experts, &hidden_refs)? else {
@@ -388,29 +391,31 @@ fn moe_core_batch<W: MoeWeights>(
         "olala: batched down count mismatch"
     );
 
-    let mut routed_lat: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
-    for t in 0..xs.len() {
-        let mut routed: Option<Vec<f32>> = None;
-        for slot in 0..k {
-            let down = &downs[t * k + slot];
-            let weight = weights[t][slot];
-            ensure!(
-                down.len() == cfg.moe_latent,
-                "olala: expert down has {} rows, want {}",
-                down.len(),
-                cfg.moe_latent
-            );
-            match &mut routed {
-                None => routed = Some(down.iter().map(|&v| v * weight).collect()),
-                Some(acc) => {
-                    for (a, &v) in acc.iter_mut().zip(down) {
-                        *a += v * weight;
+    let routed_lat: Vec<Vec<f32>> = (0..xs.len())
+        .into_par_iter()
+        .map(|t| -> Result<Vec<f32>> {
+            let mut routed: Option<Vec<f32>> = None;
+            for slot in 0..k {
+                let down = &downs[t * k + slot];
+                let weight = weights[t][slot];
+                ensure!(
+                    down.len() == cfg.moe_latent,
+                    "olala: expert down has {} rows, want {}",
+                    down.len(),
+                    cfg.moe_latent
+                );
+                match &mut routed {
+                    None => routed = Some(down.iter().map(|&v| v * weight).collect()),
+                    Some(acc) => {
+                        for (a, &v) in acc.iter_mut().zip(down) {
+                            *a += v * weight;
+                        }
                     }
                 }
             }
-        }
-        routed_lat.push(routed.expect("olala: empty expert selection"));
-    }
+            Ok(routed.expect("olala: empty expert selection"))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let routed_refs: Vec<&[f32]> = routed_lat.iter().map(Vec::as_slice).collect();
     let Some(routed) = w.latent_up_many(&routed_refs)? else {
@@ -421,7 +426,7 @@ fn moe_core_batch<W: MoeWeights>(
         "olala: batched latent_up count mismatch"
     );
 
-    let shexp_hidden: Vec<Vec<f32>> = pre.iter().map(|(_, _, up)| relu_sqr_vec(up)).collect();
+    let shexp_hidden: Vec<Vec<f32>> = pre.par_iter().map(|(_, _, up)| relu_sqr_vec(up)).collect();
     let shexp_refs: Vec<&[f32]> = shexp_hidden.iter().map(Vec::as_slice).collect();
     let shared = match w.shared_down_many(&shexp_refs)? {
         Some(shared) => shared,
@@ -432,28 +437,28 @@ fn moe_core_batch<W: MoeWeights>(
         "olala: batched shared count mismatch"
     );
 
-    let mut out = Vec::with_capacity(xs.len());
-    for t in 0..xs.len() {
-        ensure!(
-            routed[t].len() == cfg.hidden,
-            "olala: routed has {} entries, want {}",
-            routed[t].len(),
-            cfg.hidden
-        );
-        ensure!(
-            shared[t].len() == cfg.hidden,
-            "olala: shared has {} entries, want {}",
-            shared[t].len(),
-            cfg.hidden
-        );
-        out.push(
-            routed[t]
+    let out: Vec<Vec<f32>> = (0..xs.len())
+        .into_par_iter()
+        .map(|t| -> Result<Vec<f32>> {
+            ensure!(
+                routed[t].len() == cfg.hidden,
+                "olala: routed has {} entries, want {}",
+                routed[t].len(),
+                cfg.hidden
+            );
+            ensure!(
+                shared[t].len() == cfg.hidden,
+                "olala: shared has {} entries, want {}",
+                shared[t].len(),
+                cfg.hidden
+            );
+            Ok(routed[t]
                 .iter()
                 .zip(&shared[t])
                 .map(|(&a, &b)| a + b)
-                .collect(),
-        );
-    }
+                .collect())
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(out)
 }
 
