@@ -13,7 +13,10 @@
 //! Note the V layout trap: the MIMO projection is `(Dv,R)`, but the stored
 //! recurrent state is `(R,Dv)`, i.e. `v[h,r,p] = v_proj[h,p,r]`.
 
-use crate::olala::{config::OlalaConfig, util::f32_vec, util::matvec2, util::matvec2_many};
+use crate::olala::{
+    config::OlalaConfig,
+    util::{f32_vec, matvec2, matvec2_batch, matvec2_many},
+};
 use anyhow::{Result, ensure};
 use lm_loader::Gguf;
 use rayon::prelude::*;
@@ -49,17 +52,17 @@ impl MambaState {
     }
 }
 
-/// One Mamba3-MIMO mixer token: projections, recurrence and `attn_output`.
-///
-/// `x` is the residual stream input (length `cfg.hidden`); the returned vector
-/// is the mixer output (also `cfg.hidden`), before the geodesic residual.
-pub fn mamba_forward(
-    g: &Gguf,
-    layer: usize,
-    x: &[f32],
-    state: &mut MambaState,
-    cfg: &OlalaConfig,
-) -> Result<Vec<f32>> {
+/// Geometry of the Mamba3-MIMO mixer, validated once per call.
+#[derive(Clone, Copy)]
+struct MambaShape {
+    h: usize,
+    d_v: usize,
+    d_qk: usize,
+    r: usize,
+    n_ang: usize,
+}
+
+fn mamba_shape(cfg: &OlalaConfig) -> Result<MambaShape> {
     let h = cfg.ssm_n_heads();
     let d_v = cfg.ssm_headdim;
     let d_qk = cfg.ssm_state;
@@ -78,52 +81,55 @@ pub fn mamba_forward(
         g_count == 1,
         "olala: Mamba3-MIMO group count {g_count} is not supported (pinned GGUF has G=1)"
     );
+    Ok(MambaShape {
+        h,
+        d_v,
+        d_qk,
+        r,
+        n_ang,
+    })
+}
+
+fn check_mamba_state(state: &MambaState, sh: MambaShape) -> Result<()> {
     ensure!(
-        x.len() == cfg.hidden,
-        "olala: mixer input {} vs hidden {}",
-        x.len(),
-        cfg.hidden
-    );
-    ensure!(
-        state.s.len() == h * d_v * d_qk
-            && state.k.len() == h * r * d_qk
-            && state.v.len() == h * r * d_v
-            && state.ang.len() == h * n_ang,
+        state.s.len() == sh.h * sh.d_v * sh.d_qk
+            && state.k.len() == sh.h * sh.r * sh.d_qk
+            && state.v.len() == sh.h * sh.r * sh.d_v
+            && state.ang.len() == sh.h * sh.n_ang,
         "olala: MambaState geometry does not match config"
     );
+    Ok(())
+}
 
-    let p = format!("blk.{layer}.");
-    // Both projections read the same `x`; one Rayon dispatch covers both.
-    let (ps, pd) = match matvec2_many(
-        g,
-        &[
-            &format!("{p}ssm_in.weight"),
-            &format!("{p}ssm_in_dyn.weight"),
-        ],
-        x,
-    )? {
-        Some(mut outs) => {
-            let pd = outs.pop().expect("olala: missing ssm_in_dyn");
-            let ps = outs.pop().expect("olala: missing ssm_in");
-            (ps, pd)
-        }
-        None => (
-            matvec2(g, &format!("{p}ssm_in.weight"), x)?,
-            matvec2(g, &format!("{p}ssm_in_dyn.weight"), x)?,
-        ),
-    };
+fn check_mamba_proj(ps: &[f32], pd: &[f32], sh: MambaShape) -> Result<()> {
     ensure!(
-        ps.len() == h * (2 * d_v + 3) && pd.len() == 2 * g_count * r * d_qk + n_ang,
+        ps.len() == sh.h * (2 * sh.d_v + 3) && pd.len() == 2 * sh.r * sh.d_qk + sh.n_ang,
         "olala: unexpected Mamba projection sizes {} / {}",
         ps.len(),
         pd.len()
     );
+    Ok(())
+}
 
-    // Assemble the five F32 constant tensors into the flat layouts used by the
-    // scalar recurrence (norm `[2R,Dqk]`, bias `[H,2R,Dqk]`, mxz `[H,Dv,2R]`,
-    // mimo_o `[H,Dv,R]`, misc `[H]`). The GGUF order is `(Dqk,R,H)` /
-    // `(Dv,R,H)` / `(H,...)`, so bias and mxz need transposing per head; the
-    // packed `ssm_m3_*` copies are deliberately ignored.
+/// The per-layer constant tensors, assembled into the flat layouts used by the
+/// scalar recurrence (norm `[2R,Dqk]`, bias `[H,2R,Dqk]`, mxz `[H,Dv,2R]`,
+/// mimo_o `[H,Dv,R]`, misc `[H]`). Loaded once per chunk instead of per token.
+struct MambaParams {
+    norm: Vec<f32>,
+    bias: Vec<f32>,
+    mxz: Vec<f32>,
+    mo: Vec<f32>,
+    dt_bias: Vec<f32>,
+    d_skip: Vec<f32>,
+}
+
+fn mamba_params(g: &Gguf, layer: usize, sh: MambaShape) -> Result<MambaParams> {
+    let MambaShape {
+        h, d_v, d_qk, r, ..
+    } = sh;
+    let p = format!("blk.{layer}.");
+    // The GGUF order is `(Dqk,R,H)` / `(Dv,R,H)` / `(H,...)`, so bias and mxz
+    // need transposing per head; the packed `ssm_m3_*` copies are ignored.
     let b_norm = f32_vec(g, &format!("{p}ssm_b_norm.weight"))?;
     let c_norm = f32_vec(g, &format!("{p}ssm_c_norm.weight"))?;
     ensure!(
@@ -192,17 +198,108 @@ pub fn mamba_forward(
         dt_bias.len(),
         d_skip.len()
     );
+    Ok(MambaParams {
+        norm,
+        bias,
+        mxz,
+        mo,
+        dt_bias,
+        d_skip,
+    })
+}
+
+/// The two input projections of one token. Both read the same `x`; one Rayon
+/// dispatch covers both.
+fn mamba_project(g: &Gguf, layer: usize, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+    let p = format!("blk.{layer}.");
+    match matvec2_many(
+        g,
+        &[
+            &format!("{p}ssm_in.weight"),
+            &format!("{p}ssm_in_dyn.weight"),
+        ],
+        x,
+    )? {
+        Some(mut outs) => {
+            let pd = outs.pop().expect("olala: missing ssm_in_dyn");
+            let ps = outs.pop().expect("olala: missing ssm_in");
+            Ok((ps, pd))
+        }
+        None => Ok((
+            matvec2(g, &format!("{p}ssm_in.weight"), x)?,
+            matvec2(g, &format!("{p}ssm_in_dyn.weight"), x)?,
+        )),
+    }
+}
+
+/// [`mamba_project`] for a whole chunk: each weight row is decoded once and
+/// dotted against every token. `None` when the experimental quantized-dot path
+/// is active; callers then fall back to the per-token projection.
+fn mamba_project_batch(
+    g: &Gguf,
+    layer: usize,
+    xs: &[&[f32]],
+) -> Result<Option<Vec<(Vec<f32>, Vec<f32>)>>> {
+    let p = format!("blk.{layer}.");
+    let (Some(ps), Some(pd)) = (
+        matvec2_batch(g, &format!("{p}ssm_in.weight"), xs)?,
+        matvec2_batch(g, &format!("{p}ssm_in_dyn.weight"), xs)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(ps.into_iter().zip(pd).collect()))
+}
+
+/// One Mamba3-MIMO mixer token: projections, recurrence and `attn_output`.
+///
+/// `x` is the residual stream input (length `cfg.hidden`); the returned vector
+/// is the mixer output (also `cfg.hidden`), before the geodesic residual.
+pub fn mamba_forward(
+    g: &Gguf,
+    layer: usize,
+    x: &[f32],
+    state: &mut MambaState,
+    cfg: &OlalaConfig,
+) -> Result<Vec<f32>> {
+    let sh = mamba_shape(cfg)?;
+    ensure!(
+        x.len() == cfg.hidden,
+        "olala: mixer input {} vs hidden {}",
+        x.len(),
+        cfg.hidden
+    );
+    check_mamba_state(state, sh)?;
+
+    let (ps, pd) = mamba_project(g, layer, x)?;
+    check_mamba_proj(&ps, &pd, sh)?;
+    let prm = mamba_params(g, layer, sh)?;
 
     let (s_new, k_new, v_new, ang_new, y) = mamba_step(
-        &ps, &pd, &norm, &bias, &mxz, &mo, &dt_bias, &d_skip, &state.s, &state.k, &state.v,
-        &state.ang, h, d_v, d_qk, r, n_ang, cfg.eps,
+        &ps,
+        &pd,
+        &prm.norm,
+        &prm.bias,
+        &prm.mxz,
+        &prm.mo,
+        &prm.dt_bias,
+        &prm.d_skip,
+        &state.s,
+        &state.k,
+        &state.v,
+        &state.ang,
+        sh.h,
+        sh.d_v,
+        sh.d_qk,
+        sh.r,
+        sh.n_ang,
+        cfg.eps,
     );
     state.s = s_new;
     state.k = k_new;
     state.v = v_new;
     state.ang = ang_new;
 
-    let mixer = matvec2(g, &format!("{p}attn_output.weight"), &y)?;
+    let mixer = matvec2(g, &format!("blk.{layer}.attn_output.weight"), &y)?;
     ensure!(
         mixer.len() == cfg.hidden,
         "olala: mixer output {} vs hidden {}",
@@ -212,6 +309,68 @@ pub fn mamba_forward(
     Ok(mixer)
 }
 
+/// A chunk of Mamba3-MIMO mixer tokens. The state recurrence is serial in token
+/// order, but the input and output projections are independent per token, so
+/// they run once for the whole chunk (each weight row decoded once). Every
+/// per-token step is [`mamba_step`] with the same inputs as the n == 1 path.
+pub fn mamba_forward_batch(
+    g: &Gguf,
+    layer: usize,
+    xs: &[&[f32]],
+    state: &mut MambaState,
+    cfg: &OlalaConfig,
+) -> Result<Vec<Vec<f32>>> {
+    if xs.len() <= 1 {
+        return xs
+            .iter()
+            .map(|x| mamba_forward(g, layer, x, state, cfg))
+            .collect();
+    }
+    let sh = mamba_shape(cfg)?;
+    for x in xs {
+        ensure!(
+            x.len() == cfg.hidden,
+            "olala: mixer input {} vs hidden {}",
+            x.len(),
+            cfg.hidden
+        );
+    }
+    check_mamba_state(state, sh)?;
+
+    let prm = mamba_params(g, layer, sh)?;
+    let projs = match mamba_project_batch(g, layer, xs)? {
+        Some(projs) => projs,
+        None => xs
+            .iter()
+            .map(|x| mamba_project(g, layer, x))
+            .collect::<Result<Vec<_>>>()?,
+    };
+
+    let mut ys = Vec::with_capacity(xs.len());
+    for (ps, pd) in &projs {
+        check_mamba_proj(ps, pd, sh)?;
+    }
+    ys.extend(mamba_step_batch(&projs, &prm, state, sh, cfg.eps));
+
+    let name = format!("blk.{layer}.attn_output.weight");
+    let yrefs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
+    let outs = match matvec2_batch(g, &name, &yrefs)? {
+        Some(outs) => outs,
+        None => yrefs
+            .iter()
+            .map(|y| matvec2(g, &name, y))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    for o in &outs {
+        ensure!(
+            o.len() == cfg.hidden,
+            "olala: mixer output {} vs hidden {}",
+            o.len(),
+            cfg.hidden
+        );
+    }
+    Ok(outs)
+}
 #[allow(clippy::too_many_arguments)]
 fn mamba_step(
     ps: &[f32],
@@ -419,6 +578,239 @@ fn mamba_step(
             }
         });
     (s_new, k_new, v_new, ang_new, y)
+}
+
+/// [`mamba_step`] over a chunk: one Rayon dispatch per layer, each head walking
+/// its tokens in order. The per-head recurrence stays serial in token order;
+/// only the per-token dispatch and the head-independent preparation are shared.
+/// Every per-token f32 expression sequence is the one in [`mamba_step`].
+fn mamba_step_batch(
+    projs: &[(Vec<f32>, Vec<f32>)],
+    params: &MambaParams,
+    state: &mut MambaState,
+    sh: MambaShape,
+    eps: f32,
+) -> Vec<Vec<f32>> {
+    let MambaShape {
+        h,
+        d_v,
+        d_qk,
+        r,
+        n_ang,
+    } = sh;
+    let per_head = 2 * d_v + 3;
+    let per_group = r * d_qk;
+    let half = d_qk / 2;
+    let n = projs.len();
+    let MambaParams {
+        norm,
+        bias,
+        mxz,
+        mo,
+        dt_bias,
+        d_skip,
+    } = params;
+
+    // Head-independent preparation per token, exactly as `mamba_step`.
+    let mut bcn_all = Vec::with_capacity(n);
+    let mut tanp_all = Vec::with_capacity(n);
+    for (_, pd) in projs {
+        let mut bcn = vec![0.0f32; 2 * r * d_qk];
+        for g in 0..2 * r {
+            let src = &pd[g * d_qk..(g + 1) * d_qk];
+            let ssq: f32 = src.iter().map(|v| v * v).sum();
+            let scale = 1.0 / (ssq / d_qk as f32 + eps).sqrt();
+            for d in 0..d_qk {
+                bcn[g * d_qk + d] = src[d] * scale * norm[g * d_qk + d];
+            }
+        }
+        let mut tanp = vec![0.0f32; n_ang];
+        for a in 0..n_ang {
+            tanp[a] = pd[2 * per_group + a].tanh() * PI;
+        }
+        bcn_all.push(bcn);
+        tanp_all.push(tanp);
+    }
+
+    // Head-major output scratch: `y_hm[(hd * n + token) * d_v + p]`.
+    let mut y_hm = vec![0.0f32; h * n * d_v];
+    let MambaState { s, k, v, ang } = state;
+    s.par_chunks_mut(d_v * d_qk)
+        .zip(k.par_chunks_mut(r * d_qk))
+        .zip(v.par_chunks_mut(r * d_v))
+        .zip(ang.par_chunks_mut(n_ang))
+        .zip(y_hm.par_chunks_mut(n * d_v))
+        .enumerate()
+        .for_each(|(hd, ((((so, ko), vo), ao), yo))| {
+            let mut cs = vec![0.0f32; n_ang];
+            let mut sn = vec![0.0f32; n_ang];
+            let mut kb = vec![0.0f32; r * d_qk];
+            let mut qb = vec![0.0f32; r * d_qk];
+            let mut vp = vec![0.0f32; d_v * r];
+            let mut zp = vec![0.0f32; d_v * r];
+            let mut acc = vec![0.0f32; r];
+            let mut old_k = vec![0.0f32; r * d_qk];
+            let mut old_v = vec![0.0f32; r * d_v];
+            #[cfg(target_arch = "aarch64")]
+            let mut accv: Vec<std::arch::aarch64::float32x4_t> =
+                (0..r).map(|_| unsafe { vdupq_n_f32(0.0f32) }).collect();
+
+            for ti in 0..n {
+                let ph = &projs[ti].0[hd * per_head..(hd + 1) * per_head];
+                let bcn = &bcn_all[ti];
+                let tanp = &tanp_all[ti];
+                let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
+                // `dt = softplus(dt_raw + dt_bias)`; `A_neg = -max(softplus(A_raw), floor)`.
+                let dt = softplus(ph[2 * d_v] + dt_bias[hd]);
+                let a_neg = (-softplus(ph[2 * d_v + 1])).min(-A_FLOOR);
+                let alpha = (a_neg * dt).exp();
+                let trap = 1.0 / (1.0 + (-ph[2 * d_v + 2]).exp());
+                let beta = (1.0 - trap) * dt * alpha;
+                let gamma = trap * dt;
+
+                // Cumulative, wrapped rotary angles shared by K and Q.
+                for a in 0..n_ang {
+                    let rot = ao[a] + tanp[a] * dt;
+                    let rot = rot - (rot / (2.0 * PI)).round() * (2.0 * PI);
+                    ao[a] = rot;
+                    cs[a] = rot.cos();
+                    sn[a] = rot.sin();
+                }
+
+                old_k.copy_from_slice(ko);
+                old_v.copy_from_slice(vo);
+                // B/C share the dynamic projection and are normalized per (group,
+                // row) with the RMS over Dqk, then scaled by the norm weight and
+                // biased per head. Rotary is halved: only pairs (t, t+half) for
+                // t < n_ang rotate.
+                for g in 0..2 * r {
+                    let src = &bcn[g * d_qk..(g + 1) * d_qk];
+                    let dst = if g < r { &mut kb } else { &mut qb };
+                    let gr = if g < r { g } else { g - r };
+                    for d in 0..d_qk {
+                        let val = src[d] + bias[hd * 2 * r * d_qk + g * d_qk + d];
+                        if d < n_ang {
+                            let d2 = d + half;
+                            let val2 = src[d2] + bias[hd * 2 * r * d_qk + g * d_qk + d2];
+                            dst[gr * d_qk + d] = val * cs[d] - val2 * sn[d];
+                            dst[gr * d_qk + d2] = val * sn[d] + val2 * cs[d];
+                            continue;
+                        }
+                        if d >= half && d < half + n_ang {
+                            continue; // already written as the rotated upper half
+                        }
+                        dst[gr * d_qk + d] = val;
+                    }
+                }
+
+                // Rank-4 MIMO projections: (Dv,R) layout, unlike the (R,Dv) state.
+                for rr in 0..r {
+                    for pp in 0..d_v {
+                        let m = hd * d_v * 2 * r + pp * 2 * r + rr;
+                        vp[pp * r + rr] = ph[d_v + pp] * mxz[m];
+                        zp[pp * r + rr] = ph[pp] * mxz[m + r];
+                    }
+                }
+
+                ko.copy_from_slice(&kb);
+                for pp in 0..d_v {
+                    acc.fill(0.0f32);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // Four state dimensions per vector; the reduction over r
+                        // and the order of the alpha/beta/gamma terms are
+                        // unchanged.
+                        assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
+                        let av = unsafe { vdupq_n_f32(alpha) };
+                        let bv = unsafe { vdupq_n_f32(beta) };
+                        let gv = unsafe { vdupq_n_f32(gamma) };
+                        for x in accv.iter_mut() {
+                            *x = unsafe { vdupq_n_f32(0.0f32) };
+                        }
+                        let mut d = 0usize;
+                        while d + 4 <= d_qk {
+                            let mut prev = unsafe { vdupq_n_f32(0.0f32) };
+                            let mut curr = unsafe { vdupq_n_f32(0.0f32) };
+                            for rr in 0..r {
+                                let khv = unsafe { vld1q_f32(old_k.as_ptr().add(rr * d_qk + d)) };
+                                let kbv = unsafe { vld1q_f32(kb.as_ptr().add(rr * d_qk + d)) };
+                                prev = unsafe {
+                                    vaddq_f32(
+                                        prev,
+                                        vmulq_f32(khv, vdupq_n_f32(old_v[rr * d_v + pp])),
+                                    )
+                                };
+                                curr = unsafe {
+                                    vaddq_f32(curr, vmulq_f32(kbv, vdupq_n_f32(vp[pp * r + rr])))
+                                };
+                            }
+                            let shv = unsafe { vld1q_f32(so.as_ptr().add(pp * d_qk + d)) };
+                            let sv = unsafe {
+                                vaddq_f32(
+                                    vaddq_f32(vmulq_f32(av, shv), vmulq_f32(bv, prev)),
+                                    vmulq_f32(gv, curr),
+                                )
+                            };
+                            unsafe { vst1q_f32(so.as_mut_ptr().add(pp * d_qk + d), sv) };
+                            for rr in 0..r {
+                                let qv = unsafe { vld1q_f32(qb.as_ptr().add(rr * d_qk + d)) };
+                                accv[rr] = unsafe { vaddq_f32(accv[rr], vmulq_f32(sv, qv)) };
+                            }
+                            d += 4;
+                        }
+                        for (a, &vv) in acc.iter_mut().zip(&accv) {
+                            *a = unsafe { vaddvq_f32(vv) };
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        for d in 0..d_qk {
+                            let mut prev = 0.0f32;
+                            let mut curr = 0.0f32;
+                            for rr in 0..r {
+                                prev += old_k[rr * d_qk + d] * old_v[rr * d_v + pp];
+                                curr += kb[rr * d_qk + d] * vp[pp * r + rr];
+                            }
+                            let sv = alpha * so[pp * d_qk + d] + beta * prev + gamma * curr;
+                            so[pp * d_qk + d] = sv;
+                            for rr in 0..r {
+                                acc[rr] += sv * qb[rr * d_qk + d];
+                            }
+                        }
+                    }
+                    let mut out = 0.0f32;
+                    for rr in 0..r {
+                        // Conditional SiLU is the numerically stable form.
+                        let z = zp[pp * r + rr];
+                        let silu = if z >= 0.0 {
+                            z / (1.0 + (-z).exp())
+                        } else {
+                            let e = z.exp();
+                            z * e / (1.0 + e)
+                        };
+                        let o = acc[rr] + d_skip[hd] * vp[pp * r + rr];
+                        out += o * silu * mo[hd * d_v * r + pp * r + rr];
+                    }
+                    yo[ti * d_v + pp] = out;
+                }
+
+                // Store V in (R,Dv) order: Vstate[h,r,p] = v_proj[h,p,r].
+                for rr in 0..r {
+                    for pp in 0..d_v {
+                        vo[rr * d_v + pp] = vp[pp * r + rr];
+                    }
+                }
+            }
+        });
+
+    let mut y = vec![vec![0.0f32; h * d_v]; n];
+    for hd in 0..h {
+        for ti in 0..n {
+            let src = &y_hm[(hd * n + ti) * d_v..(hd * n + ti + 1) * d_v];
+            y[ti][hd * d_v..(hd + 1) * d_v].copy_from_slice(src);
+        }
+    }
+    y
 }
 
 #[cfg(test)]

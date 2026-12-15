@@ -909,6 +909,33 @@ fn dot_row_many(
     }
 }
 
+/// [`dot_row_many`] with the activations transposed: `xt[k * n + t]` is token
+/// `t`'s element `k`. The weight row is decoded once and the inner loop runs
+/// over contiguous per-token accumulators, so it vectorizes across tokens.
+/// Each `out[t]` still accumulates its own products in ascending `k` order
+/// with a single f32 accumulator, so it is bit-identical to
+/// `dot_exact(dequant(ty, src), xs[t])`.
+fn dot_row_many_t(
+    ty: GgmlType,
+    src: &[u8],
+    xt: &[f32],
+    n: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) {
+    debug_assert_eq!(out.len(), n);
+    let cols = xt.len() / n;
+    debug_assert_eq!(xt.len(), cols * n);
+    quant::dequant(ty, src, &mut scratch[..cols]);
+    out.fill(0.0);
+    for (k, &a) in scratch[..cols].iter().enumerate() {
+        let xk = &xt[k * n..(k + 1) * n];
+        for (o, &b) in out.iter_mut().zip(xk) {
+            *o += a * b;
+        }
+    }
+}
+
 /// Batch `matvec2` over several inputs of the same weight: `out[t]` is
 /// bit-identical to `matvec2(g, name, xs[t])`. One Rayon dispatch covers every
 /// row, and each row is dequantized/decoded once for the whole token batch.
@@ -933,6 +960,19 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
     let raw = g.bytes(t);
     let fast = fast_active();
     let n = xs.len();
+    // The exact path shares the decoded row across tokens; transpose the
+    // activations once so its inner loop is contiguous per token.
+    let share_row =
+        !(fast && fused_enabled() && fused_supported(t.ty) && fast_neon_supported(t.ty));
+    let mut xt = Vec::new();
+    if share_row {
+        xt = vec![0.0f32; cols * n];
+        for k in 0..cols {
+            for (t, x) in xs.iter().enumerate() {
+                xt[k * n + t] = x[k];
+            }
+        }
+    }
     let per_row: Vec<Vec<f32>> = (0..rows)
         .into_par_iter()
         .with_min_len(rayon_min_len())
@@ -940,7 +980,11 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
             || (vec![0.0f32; cols], vec![0.0f32; n]),
             |(scratch, vals), r| {
                 let src = &raw[r * rb..(r + 1) * rb];
-                dot_row_many(t.ty, src, xs, vals, fast, scratch);
+                if share_row {
+                    dot_row_many_t(t.ty, src, &xt, n, vals, scratch);
+                } else {
+                    dot_row_many(t.ty, src, xs, vals, fast, scratch);
+                }
                 vals.clone()
             },
         )
@@ -1526,5 +1570,50 @@ mod tests {
         let want = dot_exact(&w, &x);
         let got = fused_dot(GgmlType::Q5K, &raw, &x);
         assert_eq!(got.to_bits(), want.to_bits(), "{got} != {want}");
+    }
+
+    #[test]
+    fn transposed_row_dots_match_per_token_exact() {
+        // Same synthetic Q5_K row as the fused-dot test: finite scales and a
+        // full 512-element activation block.
+        let mut raw = vec![0u8; 2 * 176];
+        let mut seed = 0x1234_5678u32;
+        for b in raw.chunks_exact_mut(176) {
+            for (i, v) in b.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = (seed >> 24) as u8;
+                if i == 0 || i == 2 {
+                    *v = 0x00;
+                } else if i == 1 {
+                    *v = 0x3c;
+                } else if i == 3 {
+                    *v = 0x38;
+                }
+            }
+        }
+        // Odd token count: the transposed inner loop has a vector remainder.
+        let n = 5;
+        let xs: Vec<Vec<f32>> = (0..n)
+            .map(|t| {
+                (0..512)
+                    .map(|i| ((i + 13 * t) as f32) * 0.001 - 0.25)
+                    .collect()
+            })
+            .collect();
+        let mut xt = vec![0.0f32; 512 * n];
+        for k in 0..512 {
+            for (t, x) in xs.iter().enumerate() {
+                xt[k * n + t] = x[k];
+            }
+        }
+        let mut w = vec![0.0f32; 512];
+        quant::dequant(GgmlType::Q5K, &raw, &mut w).unwrap();
+        let want: Vec<f32> = xs.iter().map(|x| dot_exact(&w, x)).collect();
+        let mut got = vec![0.0f32; n];
+        let mut scratch = vec![0.0f32; 512];
+        dot_row_many_t(GgmlType::Q5K, &raw, &xt, n, &mut got, &mut scratch);
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "token {i}: {a} != {b}");
+        }
     }
 }
