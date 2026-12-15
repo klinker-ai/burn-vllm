@@ -883,6 +883,13 @@ fn fast_neon_supported(ty: GgmlType) -> bool {
         )
 }
 
+/// Whether the decoded weight row can be shared across the token batch. Only
+/// when every token would take the same NEON kernel; otherwise each token keeps
+/// its own kernel and the row is not reused.
+fn can_share_row(fast: bool, ty: GgmlType) -> bool {
+    !(fast && fused_enabled() && fused_supported(ty) && fast_neon_supported(ty))
+}
+
 /// One weight row dotted against several activation vectors. `out[t]` is
 /// bit-identical to `dot_row(ty, src, xs[t])`: whenever the row cannot be
 /// shared (the NEON kernels accumulate in their own lane order), the exact
@@ -896,7 +903,7 @@ fn dot_row_many(
     scratch: &mut [f32],
 ) {
     debug_assert_eq!(out.len(), xs.len());
-    if fast && fused_enabled() && fused_supported(ty) && fast_neon_supported(ty) {
+    if !can_share_row(fast, ty) {
         for (o, x) in out.iter_mut().zip(xs) {
             *o = fused_dot_fast(ty, src, x);
         }
@@ -1028,8 +1035,7 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
     let n = xs.len();
     // The exact path shares the decoded row across tokens; pack the activations
     // once so its weight stream stays contiguous per token block.
-    let share_row =
-        !(fast && fused_enabled() && fused_supported(t.ty) && fast_neon_supported(t.ty));
+    let share_row = can_share_row(fast, t.ty);
     let xp = if share_row {
         pack_activations(xs, cols)
     } else {
@@ -1130,30 +1136,76 @@ pub fn matvec3_batch(
             _ => groups.push((experts[i], vec![i])),
         }
     }
-    let results: Vec<(Vec<usize>, Vec<Vec<f32>>)> = groups
+    // Task space: (expert group, row block). A group alone can be several times
+    // the fair share of one thread, and a whole group's activation block can
+    // exceed L2, so both the rows and the tokens are blocked inside a task.
+    // 32 rows keeps a task well under a thread's fair share while still
+    // amortizing per-task setup; 64 tokens keeps the activation block in L2.
+    const ROW_TASK: usize = 32;
+    const TOK_TASK: usize = 64;
+    let mut task_group: Vec<usize> = Vec::new();
+    let mut task_row: Vec<usize> = Vec::new();
+    for (gi, _) in groups.iter().enumerate() {
+        for r0 in (0..rows).step_by(ROW_TASK) {
+            task_group.push(gi);
+            task_row.push(r0);
+        }
+    }
+    let share_row = can_share_row(fast, t.ty);
+    let parts: Vec<(usize, usize, Vec<f32>)> = (0..task_group.len())
         .into_par_iter()
-        .map(|(expert, ids)| {
+        .map(|ti| {
+            let gi = task_group[ti];
+            let r0 = task_row[ti];
+            let (expert, ids) = &groups[gi];
+            let rn = ROW_TASK.min(rows - r0);
+            let nids = ids.len();
             let gx: Vec<&[f32]> = ids.iter().map(|&i| xs[i]).collect();
-            let base = expert * per;
-            let mut by_row = vec![vec![0.0f32; ids.len()]; rows];
-            let mut scratch = vec![0.0f32; cols];
-            for (r, vals) in by_row.iter_mut().enumerate() {
-                let start = base + r * rb;
-                dot_row_many(t.ty, &raw[start..start + rb], &gx, vals, fast, &mut scratch);
-            }
-            let mut by_pair = vec![vec![0.0f32; rows]; ids.len()];
-            for (r, vals) in by_row.iter().enumerate() {
-                for (p, &v) in vals.iter().enumerate() {
-                    by_pair[p][r] = v;
+            let base = expert * per + r0 * rb;
+            let mut vals = vec![0.0f32; rn * nids];
+            if share_row {
+                let mut scratch = vec![0.0f32; cols];
+                for i in 0..rn {
+                    let start = base + i * rb;
+                    dot_row_many(
+                        t.ty,
+                        &raw[start..start + rb],
+                        &gx,
+                        &mut vals[i * nids..(i + 1) * nids],
+                        fast,
+                        &mut scratch,
+                    );
+                }
+            } else {
+                // Token block outermost: its activation block stays in L2 while
+                // every row streams past, instead of re-reading the whole group
+                // from L3 once per row. Each value is still one fused_dot_fast.
+                for t0 in (0..nids).step_by(TOK_TASK) {
+                    let t1 = (t0 + TOK_TASK).min(nids);
+                    for i in 0..rn {
+                        let start = base + i * rb;
+                        let row = &raw[start..start + rb];
+                        let out = &mut vals[i * nids + t0..i * nids + t1];
+                        for (o, x) in out.iter_mut().zip(&gx[t0..t1]) {
+                            *o = fused_dot_fast(t.ty, row, x);
+                        }
+                    }
                 }
             }
-            (ids, by_pair)
+            (gi, r0, vals)
         })
         .collect();
-    let mut out = vec![Vec::new(); experts.len()];
-    for (ids, mut vals) in results {
-        for (p, id) in ids.into_iter().enumerate() {
-            out[id] = std::mem::take(&mut vals[p]);
+    let mut out: Vec<Vec<f32>> = vec![Vec::new(); experts.len()];
+    for (gi, r0, vals) in parts {
+        let ids = &groups[gi].1;
+        let nids = ids.len();
+        for (i, chunk) in vals.chunks(nids).enumerate() {
+            for (p, &id) in ids.iter().enumerate() {
+                if out[id].is_empty() {
+                    out[id] = vec![0.0f32; rows];
+                }
+                out[id][r0 + i] = chunk[p];
+            }
         }
     }
     Ok(Some(out))
