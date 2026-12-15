@@ -1070,9 +1070,9 @@ fn dot_row_many(
 }
 
 /// Tokens per packed activation block.
-const TOK_BLK: usize = 16;
+const TOK_BLK: usize = 8;
 /// Weight rows dotted per packed pass.
-const ROW_BLK: usize = 4;
+const ROW_BLK: usize = 8;
 /// Tokens per task in the batched matvecs.
 const TOK_TASK: usize = 64;
 
@@ -1535,7 +1535,9 @@ mod tests {
             "blk.0.ffn_down_shexp.weight",
         ] {
             let cols = g.tensor(name).unwrap().dims[0] as usize;
-            let xs: Vec<Vec<f32>> = (0..7)
+            // 11 tokens: more than one 8-token block, so a multi-block batch
+            // is covered.
+            let xs: Vec<Vec<f32>> = (0..11)
                 .map(|k| {
                     (0..cols)
                         .map(|i| ((i + 7 * k) % 19) as f32 * 0.125 - 1.0)
@@ -1581,7 +1583,8 @@ mod tests {
         assert_eq!(t.ty, GgmlType::Q5K);
         let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
         let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
-        let n = 40;
+        // 43 tokens keeps a short last packed block on the long expert run.
+        let n = 43;
         let xs: Vec<Vec<f32>> = (0..n)
             .map(|k| {
                 (0..cols)
@@ -1589,7 +1592,8 @@ mod tests {
                     .collect()
             })
             .collect();
-        // 32 tokens on expert 0 (two full packed blocks) and 8 on expert 1.
+        // Most tokens on expert 0 and a shorter run on expert 1, so both full
+        // packed blocks and a short last block are compared.
         let experts: Vec<usize> = (0..n).map(|i| usize::from(i % 5 == 4)).collect();
         let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
         let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
