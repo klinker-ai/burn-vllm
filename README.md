@@ -71,6 +71,7 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 | File | Contents |
 |---|---|
 | `crates/model-loader` | backend-neutral mmap GGUF (v2/v3) and safetensors readers, GGML block layouts, f32 dequantizer, strict error & session validation |
+| `src/bin/hf-download.rs` | resumable Hugging Face downloader: API listing, Range resume, sha256 verification, timeouts and retries |
 | `src/olmicro.rs` | Olmicro (HF safetensors) CPU forward: hybrid Gated DeltaNet + NoPE attention |
 | `docs/kernel-specs.md` | backend-neutral kernel specs (inputs/outputs, reduction order, numeric contracts, negative controls) |
 | `src/quant.rs` | CubeCL GPU repacking into 4-byte-aligned kernel layouts (re-exporting `GgmlType` and dequant from `model-loader`) |
