@@ -30,6 +30,13 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 - `qmatmul` vs CPU `f32` reference: max abs diff $\le 10^{-4}$ (tiled `f32` GEMM with TF32 tensor cores: $\le 5 \times 10^{-3}$).
 - `VecBackend::dot_q8` (per-32-block symmetric `i8` activation quantization) vs `f32` reference: $\le 10^{-2}$.
 
+### Q8_K dequant reference (`cpu_moe::dot_q8k`)
+- Activation: one `Q8_K` block per 256 elements, `iscale = -127 / max`, `d = 1 / iscale`, `q_j = clamp(nearest_int(iscale * x_j), -127, 127)`; an all-zero block gets `d = 0`, `q_j = 0`. (The code applies only `.min(127)`; the lower bound follows from `iscale = -127 / max`.)
+- Weight: each GGML block of `src` is dequantized to `f32` (`GgmlType::layout`), then
+  $$s = \sum_{k=0}^{K-1} w_k \cdot (d_{\lfloor k/256 \rfloor} \cdot q_k)$$
+  in ascending `k` with exactly one `f32` accumulator (no per-block partial sums, no `f32` reassociation).
+- Contract: bit-identical to that reference loop; within `Q8_K` activation-quantization error of the full-precision dequant-then-dot (the unit test allows $0.05 \cdot \max(|\text{exact}|, 1)$, i.e. an absolute 0.05 for small values). `K` must be a multiple of 256 (asserted by the caller); block sizes smaller than 256 index the activation block by `k / 256`, which relies on every GGML block size dividing 256.
+
 ### Negative-Control Cases
 - `K` not divisible by format `block_size` must be rejected at load/layout time (`LayoutError::BlockAlignment`).
 - `M == 0` or `N == 0` must be a no-op without out-of-bounds writes.

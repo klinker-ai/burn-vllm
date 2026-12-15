@@ -400,6 +400,32 @@ pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Exact dequant-then-dot against a Q8_K activation: each weight block is
+/// dequantized to f32 and multiplied by the dequantized activation in ascending
+/// order with one f32 accumulator. This is the reference the Q8_K-based kernels
+/// (Q3_K and the IQ types among them) must reproduce.
+pub(crate) fn dot_q8k(ty: GgmlType, src: &[u8], a: &Q8K) -> f32 {
+    let (be, bb) = ty.block();
+    debug_assert_eq!(src.len() % bb, 0);
+    debug_assert_eq!(a.qs.len(), src.len() / bb * be);
+    debug_assert_eq!(a.d.len(), src.len() / bb);
+    let mut w = vec![0.0f32; be];
+    let mut sum = 0.0f32;
+    for (bi, b) in src.chunks_exact(bb).enumerate() {
+        crate::quant::dequant(ty, b, &mut w)
+            .unwrap_or_else(|e| panic!("dot_q8k: {ty:?} block {bi}: {e:?}"));
+        let base = bi * be;
+        let ab = base / 256;
+        let off = base % 256;
+        let d = a.d[ab];
+        let qs = &a.qs[ab * 256 + off..ab * 256 + off + be];
+        for (&wk, &q) in w.iter().zip(qs) {
+            sum += wk * (d * q as f32);
+        }
+    }
+    sum
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
@@ -5147,5 +5173,59 @@ pub unsafe fn dot_q8_multi16(
     unsafe {
         dot_q8_multi8(ty, src, &lo, &xs[..8 * cols], out, stride);
         dot_q8_multi8(ty, src, &hi, &xs[8 * cols..], out.add(8 * stride), stride);
+    }
+}
+
+/// Architecture-neutral tests: `dot_q8k` is pure scalar, so it must not live
+/// behind the aarch64 gate of the `neon` test module.
+#[cfg(test)]
+mod q8k_tests {
+    use super::*;
+
+    fn sample_dot(ty: GgmlType, blocks: usize) -> (Vec<u8>, Vec<f32>) {
+        let (be, bb) = ty.block();
+        let mut state = 0x5bf0_36a8_5eb3_7f11u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let src: Vec<u8> = (0..blocks * bb).map(|_| next() as u8).collect();
+        let x: Vec<f32> = (0..blocks * be)
+            .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) - 0.5)
+            .collect();
+        (src, x)
+    }
+
+    #[test]
+    fn q8k_dot_matches_dequant_then_dot() {
+        // The formats the qwen35 direct path routes through `dot_q8k`.
+        for &ty in &[
+            GgmlType::Q3K,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq2Xxs,
+        ] {
+            let (src, x) = sample_dot(ty, 4);
+            let a = quantize_q8_k(&x);
+            let mut w = vec![0.0f32; x.len()];
+            crate::quant::dequant(ty, &src, &mut w).unwrap();
+            let want: f32 = w
+                .iter()
+                .enumerate()
+                .map(|(k, &wk)| wk * (a.d[k / 256] * a.qs[k] as f32))
+                .sum();
+            let got = dot_q8k(ty, &src, &a);
+            assert_eq!(got.to_bits(), want.to_bits(), "{ty:?}: {got} vs {want}");
+
+            // And it stays within Q8_K activation-quantization error of the
+            // full-precision dequant-then-dot.
+            let exact = dot_scalar(ty, &src, &x);
+            assert!(
+                (got - exact).abs() <= 0.05 * exact.abs().max(1.0),
+                "{ty:?}: q8k={got} f32={exact}"
+            );
+        }
     }
 }
