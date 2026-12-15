@@ -19,8 +19,9 @@
 
 use crate::{
     olala::{
-        OlalaConfig, geodesic::geodesic, mamba::mamba_forward, moe::moe_forward,
-        moe::moe_forward_batch, q8dots, state::OlalaState, tpa::tpa_forward, util,
+        OlalaConfig, geodesic::geodesic, mamba::mamba_forward, mamba::mamba_forward_batch,
+        moe::moe_forward, moe::moe_forward_batch, q8dots, state::OlalaState, tpa::tpa_forward,
+        tpa::tpa_forward_batch, util,
     },
     quant::{self, GgmlType},
 };
@@ -195,9 +196,10 @@ impl<'a> Model<'a> {
         self.step_inner(state, token, None).map(|_| ())
     }
 
-    /// Prefill a chunk: the stateful mixer still advances one token at a time,
-    /// but each layer's MoE FFN is dispatched once for the whole chunk. Every
-    /// per-token operation is identical to [`Model::forward_hidden`].
+    /// Prefill a chunk: the stateful mixers keep their per-token recurrence, but
+    /// their projections and each layer's MoE FFN are dispatched once for the
+    /// whole chunk. Every per-token operation is identical to
+    /// [`Model::forward_hidden`].
     pub fn forward_chunk_hidden(&self, state: &mut OlalaState, tokens: &[u32]) -> Result<()> {
         if tokens.len() <= 1 {
             for &t in tokens {
@@ -230,19 +232,22 @@ impl<'a> Model<'a> {
             let p = format!("blk.{layer}.");
             let mix_scale = scalar(g, &format!("{p}geo_mixer_scale"))?;
             let mix_bias = scalar(g, &format!("{p}geo_mixer_bias"))?;
-            let mut curs = Vec::with_capacity(n);
-            for (i, x) in xs.iter().enumerate() {
-                let mixer = if is_v {
-                    tpa_forward(g, layer, x, pos0 + i, &mut state.v[v_slot], cfg)?
+            let mixers = {
+                let xrefs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+                if is_v {
+                    tpa_forward_batch(g, layer, &xrefs, pos0, &mut state.v[v_slot], cfg)?
                 } else {
-                    mamba_forward(g, layer, x, &mut state.m[m_slot], cfg)?
-                };
-                curs.push(geodesic(x, &mixer, mix_scale, mix_bias, layer));
-            }
+                    mamba_forward_batch(g, layer, &xrefs, &mut state.m[m_slot], cfg)?
+                }
+            };
             if is_v {
                 v_slot += 1;
             } else {
                 m_slot += 1;
+            }
+            let mut curs = Vec::with_capacity(n);
+            for (x, mixer) in xs.iter().zip(&mixers) {
+                curs.push(geodesic(x, mixer, mix_scale, mix_bias, layer));
             }
 
             let mlp_scale = scalar(g, &format!("{p}geo_mlp_scale"))?;

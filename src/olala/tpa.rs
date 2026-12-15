@@ -15,7 +15,7 @@
 
 use crate::olala::{
     OlalaConfig,
-    util::{f32_vec, matvec2, matvec2_many},
+    util::{f32_vec, matvec2, matvec2_batch, matvec2_many},
 };
 use anyhow::{Result, ensure};
 use lm_loader::Gguf;
@@ -173,20 +173,19 @@ fn parallel_attention(
     attn
 }
 
-/// Run one differential-TPA V-layer mixer step for a single token.
-///
-/// Returns the mixer vector (`n_embd` floats) to be fed into geodesic #1.
-/// `pos` is the absolute 0-based token position; `state` belongs to this
-/// `layer` only. At `pos == 0` the shift gates are zeroed and the cache is
-/// reset, so a fresh sequence needs no special handling here.
-pub fn tpa_forward(
-    g: &Gguf,
-    layer: usize,
-    x: &[f32],
-    pos: usize,
-    state: &mut TpaState,
-    cfg: &OlalaConfig,
-) -> Result<Vec<f32>> {
+/// Geometry of the differential-TPA mixer, validated once per call.
+#[derive(Clone, Copy)]
+struct TpaShape {
+    h: usize,
+    hn: usize,
+    hs: usize,
+    rank: usize,
+    dh: usize,
+    group: usize,
+    snr: usize,
+}
+
+fn tpa_shape(cfg: &OlalaConfig) -> Result<TpaShape> {
     let h = cfg.attn_n_heads;
     let hn = cfg.attn_n_heads_kv;
     let hs = cfg.attn_n_signal;
@@ -211,29 +210,47 @@ pub fn tpa_forward(
         "olala: head group {group} != snr+1 ({})",
         snr + 1
     );
-    ensure!(
-        x.len() == cfg.hidden,
-        "olala: TPA input {} != hidden {}",
-        x.len(),
-        cfg.hidden
-    );
+    Ok(TpaShape {
+        h,
+        hn,
+        hs,
+        rank,
+        dh,
+        group,
+        snr,
+    })
+}
 
+/// The nine per-token projections, in the fork's `wlist` order.
+struct TpaProj {
+    q: Vec<f32>,
+    ak: Vec<f32>,
+    av: Vec<f32>,
+    bk: Vec<f32>,
+    bv: Vec<f32>,
+    sk: Vec<f32>,
+    sv: Vec<f32>,
+    el: Vec<f32>,
+    gt: Vec<f32>,
+}
+
+/// `wq, wa_k/v, wb_k/v, shift_k/v, lambda, gate`: the nine weights every token
+/// projects through, paired with the output sizes checked below.
+const TPA_PROJ_NAMES: [&str; 9] = [
+    "attn_q.weight",       // h*dh
+    "attn_wa_k.weight",    // hn*rank
+    "attn_wa_v.weight",    // hn*rank
+    "attn_wb_k.weight",    // rank*dh
+    "attn_wb_v.weight",    // rank*dh
+    "attn_shift_k.weight", // hn
+    "attn_shift_v.weight", // hn
+    "attn_lambda.weight",  // hn
+    "attn_gate.weight",    // hs*dh
+];
+
+fn tpa_project(g: &Gguf, layer: usize, x: &[f32]) -> Result<TpaProj> {
     let p = format!("blk.{layer}.");
-    // Nine projections; order matches the fork's `wlist` (wq, wa_k/v, wb_k/v,
-    // shift_k/v, lambda, gate). The output projection is applied at the end.
-    // All nine read the same `x`, so they share one Rayon dispatch.
-    let names = [
-        "attn_q.weight",       // h*dh
-        "attn_wa_k.weight",    // hn*rank
-        "attn_wa_v.weight",    // hn*rank
-        "attn_wb_k.weight",    // rank*dh
-        "attn_wb_v.weight",    // rank*dh
-        "attn_shift_k.weight", // hn
-        "attn_shift_v.weight", // hn
-        "attn_lambda.weight",  // hn
-        "attn_gate.weight",    // hs*dh
-    ];
-    let names: Vec<String> = names.iter().map(|suffix| format!("{p}{suffix}")).collect();
+    let names: Vec<String> = TPA_PROJ_NAMES.iter().map(|s| format!("{p}{s}")).collect();
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut proj_iter = match matvec2_many(g, &name_refs, x)? {
         Some(outs) => outs.into_iter(),
@@ -243,46 +260,142 @@ pub fn tpa_forward(
             .collect::<Result<Vec<_>>>()?
             .into_iter(),
     };
-    let q = proj_iter.next().expect("olala: missing attn_q"); // h*dh
-    let ak = proj_iter.next().expect("olala: missing attn_wa_k"); // hn*rank
-    let av = proj_iter.next().expect("olala: missing attn_wa_v"); // hn*rank
-    let bk = proj_iter.next().expect("olala: missing attn_wb_k"); // rank*dh
-    let bv = proj_iter.next().expect("olala: missing attn_wb_v"); // rank*dh
-    let sk = proj_iter.next().expect("olala: missing attn_shift_k"); // hn
-    let sv = proj_iter.next().expect("olala: missing attn_shift_v"); // hn
-    let el = proj_iter.next().expect("olala: missing attn_lambda"); // hn
-    let gt = proj_iter.next().expect("olala: missing attn_gate"); // hs*dh
-    let q_norm = f32_vec(g, &format!("{p}attn_q_norm.weight"))?; // dh
-    let k_norm = f32_vec(g, &format!("{p}attn_k_norm.weight"))?; // dh
-    let scaler = f32_vec(g, &format!("{p}attn_softmax_scaler"))?; // h
+    let mut next = |what: &str| {
+        proj_iter
+            .next()
+            .unwrap_or_else(|| panic!("olala: missing {what}"))
+    };
+    Ok(TpaProj {
+        q: next("attn_q"),
+        ak: next("attn_wa_k"),
+        av: next("attn_wa_v"),
+        bk: next("attn_wb_k"),
+        bv: next("attn_wb_v"),
+        sk: next("attn_shift_k"),
+        sv: next("attn_shift_v"),
+        el: next("attn_lambda"),
+        gt: next("attn_gate"),
+    })
+}
 
+/// [`tpa_project`] for a whole chunk: each weight row is decoded once and
+/// dotted against every token. `None` when the experimental quantized-dot path
+/// is active; callers then fall back to the per-token projection.
+fn tpa_project_batch(g: &Gguf, layer: usize, xs: &[&[f32]]) -> Result<Option<Vec<TpaProj>>> {
+    let p = format!("blk.{layer}.");
+    let mut cols: [Vec<Vec<f32>>; 9] = std::array::from_fn(|_| Vec::new());
+    for (i, suffix) in TPA_PROJ_NAMES.iter().enumerate() {
+        match matvec2_batch(g, &format!("{p}{suffix}"), xs)? {
+            Some(vals) => cols[i] = vals,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(
+        (0..xs.len())
+            .map(|t| {
+                let mut take = |i: usize| std::mem::take(&mut cols[i][t]);
+                TpaProj {
+                    q: take(0),
+                    ak: take(1),
+                    av: take(2),
+                    bk: take(3),
+                    bv: take(4),
+                    sk: take(5),
+                    sv: take(6),
+                    el: take(7),
+                    gt: take(8),
+                }
+            })
+            .collect(),
+    ))
+}
+
+fn check_tpa_proj(proj: &TpaProj, layer: usize, sh: TpaShape) -> Result<()> {
+    let TpaShape {
+        h,
+        hn,
+        hs,
+        rank,
+        dh,
+        ..
+    } = sh;
     ensure!(
-        q.len() == h * dh,
+        proj.q.len() == h * dh,
         "olala: {} wrong q shape {}",
         layer,
-        q.len()
+        proj.q.len()
     );
     ensure!(
-        ak.len() == hn * rank && av.len() == hn * rank,
+        proj.ak.len() == hn * rank && proj.av.len() == hn * rank,
         "olala: {layer} wrong TPA A shape"
     );
     ensure!(
-        bk.len() == rank * dh && bv.len() == rank * dh,
+        proj.bk.len() == rank * dh && proj.bv.len() == rank * dh,
         "olala: {layer} wrong TPA B shape"
     );
     ensure!(
-        sk.len() == hn && sv.len() == hn && el.len() == hn,
+        proj.sk.len() == hn && proj.sv.len() == hn && proj.el.len() == hn,
         "olala: {layer} wrong gate shape"
     );
     ensure!(
-        gt.len() == hs * dh,
+        proj.gt.len() == hs * dh,
         "olala: {layer} wrong gate projection shape"
     );
+    Ok(())
+}
+
+/// The per-layer constant tensors, loaded once per chunk instead of per token.
+struct TpaConsts {
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    scaler: Vec<f32>,
+}
+
+fn tpa_consts(g: &Gguf, layer: usize, sh: TpaShape) -> Result<TpaConsts> {
+    let p = format!("blk.{layer}.");
+    let q_norm = f32_vec(g, &format!("{p}attn_q_norm.weight"))?; // dh
+    let k_norm = f32_vec(g, &format!("{p}attn_k_norm.weight"))?; // dh
+    let scaler = f32_vec(g, &format!("{p}attn_softmax_scaler"))?; // h
     ensure!(
-        q_norm.len() == dh && k_norm.len() == dh,
+        q_norm.len() == sh.dh && k_norm.len() == sh.dh,
         "olala: {layer} wrong norm shape"
     );
-    ensure!(scaler.len() == h, "olala: {layer} wrong scaler shape");
+    ensure!(scaler.len() == sh.h, "olala: {layer} wrong scaler shape");
+    Ok(TpaConsts {
+        q_norm,
+        k_norm,
+        scaler,
+    })
+}
+
+/// Serial per-token preparation: rank factorization, token shift, K/Q norm and
+/// the causal cache append. Returns the scaled Q vector that attention reads.
+fn tpa_prep(
+    proj: &TpaProj,
+    consts: &TpaConsts,
+    pos: usize,
+    state: &mut TpaState,
+    cfg: &OlalaConfig,
+    sh: TpaShape,
+) -> Vec<f32> {
+    let TpaShape {
+        h, hn, rank, dh, ..
+    } = sh;
+    let TpaProj {
+        q,
+        ak,
+        av,
+        bk,
+        bv,
+        sk,
+        sv,
+        ..
+    } = proj;
+    let TpaConsts {
+        q_norm,
+        k_norm,
+        scaler,
+    } = consts;
 
     let kv = hn * dh;
     // Rank-4 (rank-R generally) factorization: K0[h,d] = (1/R) * sum_r A[h,r]*B[r,d].
@@ -365,12 +478,21 @@ pub fn tpa_forward(
     }
     state.keys.push(k_cell);
     state.vals.push(vtil);
+    qs
+}
 
-    // Causal attention over cached cells. Score scale is 1/head_dim, NOT
-    // 1/sqrt(head_dim); there is no sliding-window mask (the window only caps
-    // the log above). Softcap is applied after scaling.
-    let attn = parallel_attention(h, group, dh, cfg.softcap, &qs, &state.keys, &state.vals);
-
+/// Differential combine and gate for one token, from its attention output.
+fn tpa_combine(proj: &TpaProj, attn: &[f32], cfg: &OlalaConfig, sh: TpaShape) -> Vec<f32> {
+    let TpaShape {
+        hn,
+        hs,
+        dh,
+        group,
+        snr,
+        ..
+    } = sh;
+    let el = &proj.el;
+    let gt = &proj.gt;
     // Differential combine per noise head: 3 signal slabs - sigmoid(lambda) *
     // the 4th (noise) slab, followed by the block-level stable SiLU gate.
     let mut y = vec![0.0f32; hs * dh];
@@ -386,8 +508,138 @@ pub fn tpa_forward(
             }
         }
     }
+    y
+}
 
-    matvec2(g, &format!("{p}attn_output.weight"), &y)
+/// One token's prep, attention and combine. Returns `y`, the input of the final
+/// `attn_output` projection.
+fn tpa_core(
+    proj: &TpaProj,
+    consts: &TpaConsts,
+    pos: usize,
+    state: &mut TpaState,
+    cfg: &OlalaConfig,
+    sh: TpaShape,
+) -> Vec<f32> {
+    let qs = tpa_prep(proj, consts, pos, state, cfg, sh);
+    // Causal attention over cached cells. Score scale is 1/head_dim, NOT
+    // 1/sqrt(head_dim); there is no sliding-window mask (the window only caps
+    // the log above). Softcap is applied after scaling.
+    let attn = parallel_attention(
+        sh.h,
+        sh.group,
+        sh.dh,
+        cfg.softcap,
+        &qs,
+        &state.keys,
+        &state.vals,
+    );
+    tpa_combine(proj, &attn, cfg, sh)
+}
+
+/// Run one differential-TPA V-layer mixer step for a single token.
+///
+/// Returns the mixer vector (`n_embd` floats) to be fed into geodesic #1.
+/// `pos` is the absolute 0-based token position; `state` belongs to this
+/// `layer` only. At `pos == 0` the shift gates are zeroed and the cache is
+/// reset, so a fresh sequence needs no special handling here.
+pub fn tpa_forward(
+    g: &Gguf,
+    layer: usize,
+    x: &[f32],
+    pos: usize,
+    state: &mut TpaState,
+    cfg: &OlalaConfig,
+) -> Result<Vec<f32>> {
+    let sh = tpa_shape(cfg)?;
+    ensure!(
+        x.len() == cfg.hidden,
+        "olala: TPA input {} != hidden {}",
+        x.len(),
+        cfg.hidden
+    );
+    let proj = tpa_project(g, layer, x)?;
+    check_tpa_proj(&proj, layer, sh)?;
+    let consts = tpa_consts(g, layer, sh)?;
+    let y = tpa_core(&proj, &consts, pos, state, cfg, sh);
+    matvec2(g, &format!("blk.{layer}.attn_output.weight"), &y)
+}
+
+/// A chunk of differential-TPA V-layer mixer tokens. The token-shift cache and
+/// the causal cell cache are recurrent in token order, so preparation runs
+/// serially per token; the nine input projections, the attention over each
+/// token's causal prefix and the output projection are independent per token
+/// and run once for the whole chunk. Every per-token value is what the n == 1
+/// path computes.
+pub fn tpa_forward_batch(
+    g: &Gguf,
+    layer: usize,
+    xs: &[&[f32]],
+    pos0: usize,
+    state: &mut TpaState,
+    cfg: &OlalaConfig,
+) -> Result<Vec<Vec<f32>>> {
+    if xs.len() <= 1 {
+        return xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| tpa_forward(g, layer, x, pos0 + i, state, cfg))
+            .collect();
+    }
+    let sh = tpa_shape(cfg)?;
+    for x in xs {
+        ensure!(
+            x.len() == cfg.hidden,
+            "olala: TPA input {} != hidden {}",
+            x.len(),
+            cfg.hidden
+        );
+    }
+    let consts = tpa_consts(g, layer, sh)?;
+    let projs = match tpa_project_batch(g, layer, xs)? {
+        Some(projs) => projs,
+        None => xs
+            .iter()
+            .map(|x| tpa_project(g, layer, x))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let mut qs_all = Vec::with_capacity(projs.len());
+    for (i, proj) in projs.iter().enumerate() {
+        check_tpa_proj(proj, layer, sh)?;
+        qs_all.push(tpa_prep(proj, &consts, pos0 + i, state, cfg, sh));
+    }
+    // The cell cache is complete now; token `t` attends exactly the prefix it
+    // saw in the per-token path (positions 0..=pos0+t).
+    let scale = 1.0 / sh.dh as f32;
+    let heads: Vec<Vec<f32>> = (0..projs.len() * sh.h)
+        .into_par_iter()
+        .map(|idx| {
+            let ti = idx / sh.h;
+            let head = idx % sh.h;
+            let cells = pos0 + ti + 1;
+            attention_head(
+                head,
+                sh.group,
+                sh.dh,
+                scale,
+                cfg.softcap,
+                &qs_all[ti],
+                &state.keys[..cells],
+                &state.vals[..cells],
+            )
+        })
+        .collect();
+    let mut ys = Vec::with_capacity(projs.len());
+    for (i, proj) in projs.iter().enumerate() {
+        let attn: Vec<f32> = heads[i * sh.h..(i + 1) * sh.h].concat();
+        ys.push(tpa_combine(proj, &attn, cfg, sh));
+    }
+    let name = format!("blk.{layer}.attn_output.weight");
+    let yrefs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
+    match matvec2_batch(g, &name, &yrefs)? {
+        Some(outs) => Ok(outs),
+        None => yrefs.iter().map(|y| matvec2(g, &name, y)).collect(),
+    }
 }
 
 #[cfg(test)]
