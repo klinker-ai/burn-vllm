@@ -13,10 +13,10 @@
 //! types keep the old path.
 //!
 //! The default AArch64 fused path uses one four-wide f32 accumulator over K
-//! with a horizontal sum at the end (including Q6_K). It changes the reduction
-//! order (so it is **not** bit-identical to the reference) but passes all BF16
-//! oracle gates. `OLALA_NO_FAST_DOTS=1` restores the bit-exact scalar path for
-//! A/B.
+//! with a horizontal sum at the end (including Q6_K and Q5_K). It changes the
+//! reduction order (so it is **not** bit-identical to the reference) but passes
+//! all BF16 oracle gates. `OLALA_NO_FAST_DOTS=1` restores the bit-exact scalar
+//! path for A/B; `OLALA_NO_Q5K_NEON=1` does the same for Q5_K alone.
 
 // Public helpers for the P2 mixer/MoE lanes; the P1 binary itself only validates.
 #![allow(dead_code)]
@@ -67,8 +67,10 @@ pub fn fused_enabled() -> bool {
     })
 }
 
-/// Types with a bit-identical fused kernel. Everything else keeps the exact
-/// `quant::dequant` + `dot_exact` path even when the gate is on.
+/// Types with a fused kernel. Every type but Q5_K is bit-identical to
+/// `quant::dequant` + `dot_exact`; Q5_K's NEON kernel changes the reduction
+/// order and fuses the multiply-add. Everything else keeps the exact path even
+/// when the gate is on.
 pub(crate) fn fused_supported(ty: GgmlType) -> bool {
     matches!(
         ty,
@@ -201,6 +203,18 @@ fn fast_active() -> bool {
     fast_enabled() && !q8dots::enabled()
 }
 
+/// `OLALA_NO_Q5K_NEON=1` (or `OLALA_Q5K_NEON=0`) keeps Q5_K on the exact scalar
+/// dot while every other type keeps its NEON kernel, so this one kernel can be
+/// A/B'd on the same build.
+static Q5K_NEON: OnceLock<bool> = OnceLock::new();
+
+fn q5k_neon_enabled() -> bool {
+    *Q5K_NEON.get_or_init(|| {
+        std::env::var("OLALA_Q5K_NEON").as_deref() != Ok("0")
+            && std::env::var_os("OLALA_NO_Q5K_NEON").is_none()
+    })
+}
+
 /// Single entry point used by every fused matvec helper. With the flag off this
 /// is exactly `fused_dot`, so default behavior is unchanged.
 pub fn dot_row(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
@@ -222,6 +236,7 @@ pub fn fused_dot_fast(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
             GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q6K => {
                 fused_dot_neon(ty, src, x)
             }
+            GgmlType::Q5K if q5k_neon_enabled() => fused_dot_neon(ty, src, x),
             _ => fused_dot(ty, src, x),
         }
     }
@@ -292,6 +307,68 @@ unsafe fn q6k_16(
             vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), sv),
             vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), sv),
             vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), sv),
+        ];
+        for (i, wi) in w.into_iter().enumerate() {
+            *acc = vfmaq_f32(*acc, wi, vld1q_f32(x.add(4 * i)));
+        }
+    }
+}
+
+/// Decode 16 consecutive Q5_K elements into four f32x4 words and FMA them into
+/// `acc`. `ql` holds the 16 packed 4-bit lows, `qh` the matching 16 high bits,
+/// `x` 16 activations, and `d1`/`m1` are `d * sc` / `dmin * m` for this
+/// sub-block. Each weight keeps the scalar expression
+/// `(d1 * q as f32) - m1` with the same two roundings; the reduction order
+/// differs and the multiply-add is fused.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn q5k_16(
+    acc: &mut std::arch::aarch64::float32x4_t,
+    ql: *const u8,
+    qh: *const u8,
+    x: *const f32,
+    d1: f32,
+    m1: f32,
+    high_nibble: bool,
+    hshift: u32,
+) {
+    use std::arch::aarch64::{
+        vandq_u8, vcvtq_f32_u32, vdupq_n_f32, vdupq_n_s8, vdupq_n_u8, vfmaq_f32, vget_high_u8,
+        vget_high_u16, vget_low_u8, vget_low_u16, vld1q_f32, vld1q_u8, vmovl_u8, vmovl_u16,
+        vmulq_f32, vorrq_u8, vshlq_n_u8, vshlq_u8, vshrq_n_u8, vsubq_f32,
+    };
+
+    unsafe {
+        let raw = vld1q_u8(ql);
+        let nib = vandq_u8(
+            if high_nibble { vshrq_n_u8(raw, 4) } else { raw },
+            vdupq_n_u8(0x0F),
+        );
+        // The high bit is bit `s` of qh; a variable right shift is fine here.
+        let h = vshlq_u8(vld1q_u8(qh), vdupq_n_s8(-(hshift as i8)));
+        let hb = vshlq_n_u8(vandq_u8(h, vdupq_n_u8(1)), 4);
+        let q = vorrq_u8(nib, hb);
+        let lo = vmovl_u8(vget_low_u8(q));
+        let hi = vmovl_u8(vget_high_u8(q));
+        let d1v = vdupq_n_f32(d1);
+        let m1v = vdupq_n_f32(m1);
+        let w = [
+            vsubq_f32(
+                vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo))), d1v),
+                m1v,
+            ),
+            vsubq_f32(
+                vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo))), d1v),
+                m1v,
+            ),
+            vsubq_f32(
+                vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi))), d1v),
+                m1v,
+            ),
+            vsubq_f32(
+                vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi))), d1v),
+                m1v,
+            ),
         ];
         for (i, wi) in w.into_iter().enumerate() {
             *acc = vfmaq_f32(*acc, wi, vld1q_f32(x.add(4 * i)));
@@ -442,6 +519,48 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                                     2 * k as u32,
                                 );
                             }
+                        }
+                    }
+                }
+                neon_sum(accs[0]) + neon_sum(accs[1]) + neon_sum(accs[2]) + neon_sum(accs[3])
+            }
+            GgmlType::Q5K => {
+                // 176-byte blocks: d, dmin (f16), scales[12], qh[32], qs[128].
+                // Each of the 8 sub-blocks is 32 elements: the 4-bit low nibble
+                // comes from qs, the high bit from qh, and the sub-block's 6-bit
+                // scale/min from `scale_min_k4`. Decode 16 elements at a time
+                // into f32x4 words and rotate four accumulators across the 16
+                // half-blocks of a superblock to shorten the FMA chain. The
+                // per-element expression matches the scalar kernel; the
+                // reduction order differs and the multiply-add is fused.
+                let mut accs = [
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                    vdupq_n_f32(0.0),
+                ];
+                for (blk, xs) in src.chunks_exact(176).zip(x.chunks_exact(256)) {
+                    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                    let scales = &blk[4..16];
+                    let qh = blk.as_ptr().add(16);
+                    let qs = blk.as_ptr().add(48);
+                    for s in 0..8usize {
+                        let (sc, m) = scale_min_k4(s, scales);
+                        let (d1, m1) = (d * sc as f32, dmin * m as f32);
+                        let ql = qs.add(32 * (s / 2));
+                        let acc = &mut accs[s % 4];
+                        for half in 0..2usize {
+                            q5k_16(
+                                acc,
+                                ql.add(16 * half),
+                                qh.add(16 * half),
+                                xs.as_ptr().add(s * 32 + 16 * half),
+                                d1,
+                                m1,
+                                s & 1 == 1,
+                                s as u32,
+                            );
                         }
                     }
                 }
@@ -891,9 +1010,10 @@ fn can_share_row(fast: bool, ty: GgmlType) -> bool {
 }
 
 /// One weight row dotted against several activation vectors. `out[t]` is
-/// bit-identical to `dot_row(ty, src, xs[t])`: whenever the row cannot be
-/// shared (the NEON kernels accumulate in their own lane order), the exact
-/// per-token kernel is called instead.
+/// bit-identical to `dot_row(ty, src, xs[t])` for every type but Q5_K: when the
+/// row cannot be shared (the NEON kernels accumulate in their own lane order),
+/// the exact per-token kernel is called instead, and Q5_K's NEON kernel is
+/// never selected here.
 fn dot_row_many(
     ty: GgmlType,
     src: &[u8],
@@ -1010,9 +1130,11 @@ fn dot_tail_packed(w: &[f32], x: &[f32], tn: usize, out: &mut [f32], t0: usize) 
 }
 
 /// Batch `matvec2` over several inputs of the same weight: `out[t]` is
-/// bit-identical to `matvec2(g, name, xs[t])`. One Rayon dispatch covers every
-/// row, and each row is dequantized/decoded once for the whole token batch.
-/// Returns `None` when the experimental `OLALA_Q8_DOTS` path is active.
+/// bit-identical to `matvec2(g, name, xs[t])` except for Q5_K, whose per-token
+/// NEON kernel is not (the batch keeps the exact path). One Rayon dispatch
+/// covers every row, and each row is dequantized/decoded once for the whole
+/// token batch. Returns `None` when the experimental `OLALA_Q8_DOTS` path is
+/// active.
 pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
     if xs.is_empty() || q8dots::enabled() {
         return Ok(None);
@@ -1094,8 +1216,9 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
 
 /// Batch `matvec3` over `(expert, input)` pairs, grouping the pairs of one
 /// expert so its weight rows are decoded once and shared. `out[i]` is
-/// bit-identical to `matvec3(g, name, experts[i], xs[i])`. Returns `None` when
-/// `OLALA_Q8_DOTS` is active.
+/// bit-identical to `matvec3(g, name, experts[i], xs[i])` except for Q5_K,
+/// whose per-token NEON kernel is not (the batch keeps the exact path). Returns
+/// `None` when `OLALA_Q8_DOTS` is active.
 pub fn matvec3_batch(
     g: &Gguf,
     name: &str,
@@ -1351,6 +1474,59 @@ mod tests {
         }
     }
 
+    /// Q5_K's per-token NEON kernel changes the reduction order and fuses the
+    /// multiply-add, so compare it with the exact path by drift, not bits.
+    fn assert_q5k_close(exact: &[f32], fast: &[f32]) {
+        let (mut aa, mut bb, mut ab, mut dd) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in exact.iter().zip(fast) {
+            let (a, b) = (a as f64, b as f64);
+            aa += a * a;
+            bb += b * b;
+            ab += a * b;
+            dd += (a - b) * (a - b);
+        }
+        let cos = ab / (aa * bb).sqrt().max(1e-30);
+        let rel = dd.sqrt() / aa.sqrt().max(1e-30);
+        eprintln!("Q5K per-token vs exact: cos {cos:.10} rel_l2 {rel:.3e}");
+        assert!(cos >= 0.999_999, "Q5K per-token cosine drift: {cos}");
+        assert!(rel < 1e-5, "Q5K per-token relative drift: {rel:.3e}");
+    }
+
+    /// Q5_K is the exception to the batch's bit-identity: the batch shares the
+    /// decoded row through the exact path, while the per-token kernel may be
+    /// NEON. Pin both halves of that relationship on one pinned tensor.
+    #[test]
+    fn q5k_batch_is_exact_and_per_token_is_close() {
+        if q8dots::enabled() {
+            eprintln!("skipping: OLALA_Q8_DOTS is not batched");
+            return;
+        }
+        let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q5_k_m.gguf");
+        if !path.exists() {
+            eprintln!("skipping: pinned Q5_K GGUF not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let name = "blk.0.ffn_latent_down.weight";
+        let t = g.tensor(name).unwrap();
+        assert_eq!(t.ty, GgmlType::Q5K);
+        let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+        let xs: Vec<Vec<f32>> = (0..9)
+            .map(|k| {
+                (0..cols)
+                    .map(|i| ((i + 7 * k) % 23) as f32 * 0.0625 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let got = matvec2_batch(&g, name, &refs).unwrap().unwrap();
+        for (k, x) in xs.iter().enumerate() {
+            let exact = serial_rows(t.ty, g.bytes(t), cols, rows, 0, x);
+            assert_bits_eq(&got[k], &exact);
+            assert_q5k_close(&exact, &matvec2(&g, name, x).unwrap());
+        }
+    }
+
     /// Reference: the exact pre-fused path, one dequantized row + one accumulator.
     fn dequant_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> f32 {
         let mut w = vec![0.0f32; x.len()];
@@ -1447,6 +1623,7 @@ mod tests {
             GgmlType::Bf16,
             GgmlType::Q8_0,
             GgmlType::Q6K,
+            GgmlType::Q5K,
         ];
         let (cols, rows) = (256usize, 64usize);
         // Non-power-of-two factors make the f32 products inexact so the two
@@ -1499,6 +1676,14 @@ mod tests {
                         for b in raw.chunks_exact_mut(bb) {
                             let d = half::f16::from_f32(((ti as f32) + 1.0) * 0.00513725);
                             b[208..210].copy_from_slice(&d.to_le_bytes());
+                        }
+                    }
+                    GgmlType::Q5K => {
+                        for b in raw.chunks_exact_mut(bb) {
+                            let d = half::f16::from_f32(((ti as f32) + 1.0) * 0.00213725);
+                            let dmin = half::f16::from_f32(((ti as f32) + 1.0) * 0.00113725);
+                            b[..2].copy_from_slice(&d.to_le_bytes());
+                            b[2..4].copy_from_slice(&dmin.to_le_bytes());
                         }
                     }
                     _ => unreachable!(),
@@ -1603,6 +1788,96 @@ mod tests {
             cols
         );
         assert!(cos >= 0.999, "pinned Q6K fast dot drift: cos {cos}");
+    }
+
+    /// Q5_K gets a four-wide NEON accumulator in the fast path. Report the
+    /// numeric impact against the scalar kernel: max abs/rel error and how many
+    /// of the row dots differ at all. The reduction order differs by design, so
+    /// this checks agreement, not bit equality.
+    #[test]
+    fn fast_q5k_dot_agrees_with_scalar() {
+        fn report(tag: &str, scalar: &[f32], fast: &[f32]) -> (f64, usize) {
+            let dot: f64 = scalar
+                .iter()
+                .zip(fast)
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+            let sa: f64 = scalar.iter().map(|&v| v as f64 * v as f64).sum();
+            let sb: f64 = fast.iter().map(|&v| v as f64 * v as f64).sum();
+            let cos = dot / (sa * sb).sqrt().max(1e-30);
+            let (mut max_abs, mut max_rel, mut differ) = (0.0f64, 0.0f64, 0usize);
+            for (&a, &b) in scalar.iter().zip(fast) {
+                let err = (a - b).abs() as f64;
+                max_abs = max_abs.max(err);
+                max_rel = max_rel.max(err / (a.abs() as f64).max(1e-30));
+                differ += usize::from(a.to_bits() != b.to_bits());
+            }
+            eprintln!(
+                "FAST Q5K {tag}: cos {cos:.10} max_abs {max_abs:.3e} max_rel {max_rel:.3e} \
+                 differ {differ}/{}",
+                scalar.len()
+            );
+            assert!(cos >= 0.999, "{tag}: Q5K fast dot drift: cos {cos}");
+            assert!(
+                max_rel < 1e-3,
+                "{tag}: Q5K fast dot drift: max_rel {max_rel:.3e}"
+            );
+            (max_rel, differ)
+        }
+
+        let x: Vec<f32> = (0..256)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.0712304)
+            .collect();
+
+        let mut scalar = Vec::new();
+        let mut fast = Vec::new();
+        for r in 0..64usize {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_add(r as u64);
+            let mut raw = vec![0u8; 176];
+            for b in &mut raw {
+                *b = lcg_byte(&mut seed);
+            }
+            let d = half::f16::from_f32(0.00313725);
+            let dmin = half::f16::from_f32(0.00113725);
+            raw[..2].copy_from_slice(&d.to_le_bytes());
+            raw[2..4].copy_from_slice(&dmin.to_le_bytes());
+            scalar.push(fused_dot(GgmlType::Q5K, &raw, &x));
+            fast.push(fused_dot_fast(GgmlType::Q5K, &raw, &x));
+        }
+        let (_, differ) = report("synthetic", &scalar, &fast);
+        if cfg!(target_arch = "aarch64") && q5k_neon_enabled() {
+            assert!(
+                differ > 0,
+                "synthetic Q5K NEON path matched the scalar bits"
+            );
+        }
+
+        let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q5_k_m.gguf");
+        if !path.exists() {
+            eprintln!("skipping: pinned Q5_K GGUF {path:?} not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let t = g.tensor("blk.4.ffn_down_exps.weight").unwrap();
+        assert_eq!(t.ty, GgmlType::Q5K);
+        assert!(t.dims.len() >= 2 && t.dims[0] as usize % 256 == 0);
+        let cols = t.dims[0] as usize;
+        let raw = g.bytes(t);
+        let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
+        let rows = t.dims[1..].iter().fold(1usize, |a, d| a * *d as usize);
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.125).collect();
+        let mut scalar = Vec::new();
+        let mut fast = Vec::new();
+        for r in (0..rows).step_by((rows / 64).max(1)).take(64) {
+            let row = &raw[r * rb..(r + 1) * rb];
+            scalar.push(fused_dot(GgmlType::Q5K, row, &x));
+            fast.push(fused_dot_fast(GgmlType::Q5K, row, &x));
+        }
+        report(
+            &format!("pinned {} rows ({}x{})", scalar.len(), rows, cols),
+            &scalar,
+            &fast,
+        );
     }
 
     #[test]
