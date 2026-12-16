@@ -114,34 +114,60 @@ fn phase_pool(slot: &'static OnceLock<PhasePool>, width: usize) -> &'static Phas
     pool
 }
 
-fn olala_install_prefill<T, F>(f: F) -> T
-where
-    F: FnOnce() -> T + Send,
-    T: Send,
-{
-    match pool_mode() {
-        PoolMode::Global => f(),
-        PoolMode::Dedicated => phase_pool(&OLALA_PREFILL_POOL, olala_rayon_share()).install(f),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Prefill,
+    Decode,
+}
+
+thread_local! {
+    /// Nesting depth of [`install_phase`] on this thread. The phase pools are
+    /// phase-exclusive, so installing a phase from inside another is a bug.
+    static PHASE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct PhaseGuard;
+
+impl PhaseGuard {
+    fn enter() -> Self {
+        PHASE_DEPTH.with(|depth| {
+            debug_assert_eq!(depth.get(), 0, "olala: nested phase install");
+            depth.set(depth.get() + 1);
+        });
+        Self
     }
 }
 
-fn olala_install_decode<T, F>(f: F) -> T
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        PHASE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+fn install_phase<T, F>(phase: Phase, f: F) -> T
 where
     F: FnOnce() -> T + Send,
     T: Send,
 {
-    match pool_mode() {
-        PoolMode::Global => f(),
-        PoolMode::Dedicated => phase_pool(
+    let run = || {
+        let _guard = PhaseGuard::enter();
+        f()
+    };
+    match (pool_mode(), phase) {
+        (PoolMode::Global, _) => run(),
+        (PoolMode::Dedicated, Phase::Prefill) => {
+            phase_pool(&OLALA_PREFILL_POOL, olala_rayon_share()).install(run)
+        }
+        (PoolMode::Dedicated, Phase::Decode) => phase_pool(
             &OLALA_DECODE_POOL,
             threads::decode_phase_threads(olala_rayon_share()),
         )
-        .install(f),
+        .install(run),
     }
 }
 #[cfg(feature = "cubecl")]
 use burn_cubecl::cubecl;
-use std::{io::Write, net::SocketAddr, path::PathBuf, time::Instant};
+use std::{cell::Cell, io::Write, net::SocketAddr, path::PathBuf, time::Instant};
 use winnow_args::Args;
 
 const DEFAULT_MODEL: &str = "/home/theo/.cache/huggingface/hub/models--unsloth--Qwen3.5-35B-A3B-GGUF/snapshots/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-MXFP4_MOE.gguf";
@@ -521,8 +547,10 @@ fn main() -> Result<()> {
                 CpuAdapter {
                     model,
                     new_state: |m: &olala::model::Model| olala::state::OlalaState::new(m.config()),
-                    prefill: |m, st, chunk| olala_install_prefill(|| m.forward_prompt(st, chunk)),
-                    decode: |m, st, t| olala_install_decode(|| m.forward(st, t)),
+                    prefill: |m, st, chunk| {
+                        install_phase(Phase::Prefill, || m.forward_prompt(st, chunk))
+                    },
+                    decode: |m, st, t| install_phase(Phase::Decode, || m.forward(st, t)),
                 },
                 tok,
                 cpu_options(&args, addr, "burn-vllm-olala"),
@@ -530,7 +558,7 @@ fn main() -> Result<()> {
         }
         let mut st = olala::state::OlalaState::new(model.config());
         let started = Instant::now();
-        let mut logits = olala_install_prefill(|| model.forward_prompt(&mut st, &prompt))?;
+        let mut logits = install_phase(Phase::Prefill, || model.forward_prompt(&mut st, &prompt))?;
         eprintln!(
             "olala: prefill {} tokens in {:.2}s ({:.2} tok/s)",
             prompt.len(),
@@ -547,7 +575,7 @@ fn main() -> Result<()> {
                 .unwrap_or(0);
             print!("{} ", next);
             std::io::stdout().flush().ok();
-            logits = olala_install_decode(|| model.forward(&mut st, next))?;
+            logits = install_phase(Phase::Decode, || model.forward(&mut st, next))?;
         }
         println!();
         let secs = decode.elapsed().as_secs_f64();
@@ -1112,8 +1140,8 @@ mod tests {
     #[test]
     fn phase_pools_are_wired_to_their_widths() {
         let share = olala_rayon_share();
-        let prefill = olala_install_prefill(rayon::current_num_threads);
-        let decode = olala_install_decode(rayon::current_num_threads);
+        let prefill = install_phase(Phase::Prefill, rayon::current_num_threads);
+        let decode = install_phase(Phase::Decode, rayon::current_num_threads);
         assert_eq!(prefill, share);
         assert_eq!(decode, threads::decode_phase_threads(share));
     }
