@@ -43,35 +43,75 @@ use anyhow::{Result, bail};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::OnceLock;
 
-/// Enter one dedicated Rayon pool per phase instead of once per matvec.
-/// Measured ~18% faster on aarch64 with identical tokens; `OLALA_NO_POOL_INSTALL=1`
-/// restores the global-pool path for A/B. Prefill is throughput-bound and keeps
-/// the whole budget; decode is latency-bound and runs on a smaller pool (see
+/// How Olala phase work is scheduled, parsed once from the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolMode {
+    Dedicated,
+    Global,
+}
+
+/// Parsed once: both `OLALA_NO_POOL_INSTALL` (any value) and `OLALA_POOL_INSTALL=0`
+/// keep working, but a mid-run change no longer flips scheduling.
+fn pool_mode() -> PoolMode {
+    static MODE: OnceLock<PoolMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let global = std::env::var_os("OLALA_NO_POOL_INSTALL").is_some()
+            || std::env::var("OLALA_POOL_INSTALL").as_deref() == Ok("0");
+        if global {
+            PoolMode::Global
+        } else {
+            PoolMode::Dedicated
+        }
+    })
+}
+
+/// A dedicated pool together with the width it was built with. The width is fixed
+/// at construction: a later call asking for a different one is a bug, not a resize.
+///
+/// Entering one pool per phase instead of once per matvec measured ~18% faster on
+/// aarch64 with identical tokens; `OLALA_NO_POOL_INSTALL=1` restores the
+/// global-pool path for A/B. Prefill is throughput-bound and keeps the whole
+/// budget; decode is latency-bound and runs on a smaller pool (see
 /// [`threads::decode_phase_threads`]).
-static OLALA_PREFILL_POOL: OnceLock<ThreadPool> = OnceLock::new();
-static OLALA_DECODE_POOL: OnceLock<ThreadPool> = OnceLock::new();
+struct PhasePool {
+    pool: ThreadPool,
+    width: usize,
+}
+
+impl PhasePool {
+    fn new(width: usize) -> Self {
+        Self {
+            pool: ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .expect("olala: build dedicated pool"),
+            width,
+        }
+    }
+
+    fn install<T, F>(&self, f: F) -> T
+    where
+        F: FnOnce() -> T + Send,
+        T: Send,
+    {
+        self.pool.install(f)
+    }
+}
+
+static OLALA_PREFILL_POOL: OnceLock<PhasePool> = OnceLock::new();
+static OLALA_DECODE_POOL: OnceLock<PhasePool> = OnceLock::new();
 
 fn olala_rayon_share() -> usize {
     threads::CpuBudget::resolved().decode
 }
 
-fn olala_install<T, F>(slot: &'static OnceLock<ThreadPool>, threads: usize, f: F) -> T
-where
-    F: FnOnce() -> T + Send,
-    T: Send,
-{
-    if std::env::var_os("OLALA_NO_POOL_INSTALL").is_some()
-        || std::env::var("OLALA_POOL_INSTALL").as_deref() == Ok("0")
-    {
-        return f();
-    }
-    let pool = slot.get_or_init(|| {
-        ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .expect("olala: build dedicated pool")
-    });
-    pool.install(f)
+fn phase_pool(slot: &'static OnceLock<PhasePool>, width: usize) -> &'static PhasePool {
+    let pool = slot.get_or_init(|| PhasePool::new(width));
+    debug_assert_eq!(
+        pool.width, width,
+        "olala: phase pool width changed after construction"
+    );
+    pool
 }
 
 fn olala_install_prefill<T, F>(f: F) -> T
@@ -79,8 +119,10 @@ where
     F: FnOnce() -> T + Send,
     T: Send,
 {
-    let threads = olala_rayon_share();
-    olala_install(&OLALA_PREFILL_POOL, threads, f)
+    match pool_mode() {
+        PoolMode::Global => f(),
+        PoolMode::Dedicated => phase_pool(&OLALA_PREFILL_POOL, olala_rayon_share()).install(f),
+    }
 }
 
 fn olala_install_decode<T, F>(f: F) -> T
@@ -88,8 +130,14 @@ where
     F: FnOnce() -> T + Send,
     T: Send,
 {
-    let threads = threads::decode_phase_threads(olala_rayon_share());
-    olala_install(&OLALA_DECODE_POOL, threads, f)
+    match pool_mode() {
+        PoolMode::Global => f(),
+        PoolMode::Dedicated => phase_pool(
+            &OLALA_DECODE_POOL,
+            threads::decode_phase_threads(olala_rayon_share()),
+        )
+        .install(f),
+    }
 }
 #[cfg(feature = "cubecl")]
 use burn_cubecl::cubecl;
