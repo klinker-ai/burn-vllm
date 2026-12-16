@@ -348,43 +348,40 @@ fn q6k_decoded_dot(w: &[f32], x: &[f32]) -> f32 {
 }
 
 /// Decode 16 consecutive Q5_K elements into four f32x4 words and FMA them into
-/// `acc`. `ql` holds the 16 packed 4-bit lows, `qh` the matching 16 high bits,
-/// `x` 16 activations, and `d1`/`m1` are `d * sc` / `dmin * m` for this
-/// sub-block. Each weight keeps the scalar expression
-/// `(d1 * q as f32) - m1` with the same two roundings; the reduction order
-/// differs and the multiply-add is fused.
+/// `acc`. `ql` holds the 16 packed 4-bit lows, `h` the matching 16 high bits
+/// loaded once per half-block, `x` 16 activations, and `d1v`/`m1v` are the
+/// broadcast `d * sc` / `dmin * m` for this sub-block. Each weight keeps the
+/// scalar expression `(d1 * q as f32) - m1` with the same two roundings; the
+/// reduction order differs and the multiply-add is fused.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn q5k_16(
     acc: &mut std::arch::aarch64::float32x4_t,
     ql: *const u8,
-    qh: *const u8,
+    h: std::arch::aarch64::uint8x16_t,
     x: *const f32,
-    d1: f32,
-    m1: f32,
+    d1v: std::arch::aarch64::float32x4_t,
+    m1v: std::arch::aarch64::float32x4_t,
     high_nibble: bool,
-    hshift: u32,
+    hshift: std::arch::aarch64::int8x16_t,
 ) {
     use std::arch::aarch64::{
-        vandq_u8, vcvtq_f32_u32, vdupq_n_f32, vdupq_n_s8, vdupq_n_u8, vfmaq_f32, vget_high_u8,
-        vget_high_u16, vget_low_u8, vget_low_u16, vld1q_f32, vld1q_u8, vmovl_u8, vmovl_u16,
-        vmulq_f32, vorrq_u8, vshlq_n_u8, vshlq_u8, vshrq_n_u8, vsubq_f32,
+        vandq_u8, vcvtq_f32_u32, vdupq_n_u8, vfmaq_f32, vget_high_u8, vget_high_u16, vget_low_u8,
+        vget_low_u16, vld1q_f32, vld1q_u8, vmovl_u8, vmovl_u16, vmulq_f32, vshlq_u8, vshrq_n_u8,
+        vsliq_n_u8, vsubq_f32,
     };
 
     unsafe {
         let raw = vld1q_u8(ql);
-        let nib = vandq_u8(
-            if high_nibble { vshrq_n_u8(raw, 4) } else { raw },
-            vdupq_n_u8(0x0F),
-        );
-        // The high bit is bit `s` of qh; a variable right shift is fine here.
-        let h = vshlq_u8(vld1q_u8(qh), vdupq_n_s8(-(hshift as i8)));
-        let hb = vshlq_n_u8(vandq_u8(h, vdupq_n_u8(1)), 4);
-        let q = vorrq_u8(nib, hb);
+        let nib = if high_nibble { vshrq_n_u8(raw, 4) } else { raw };
+        // Bit `s` of qh becomes bit 4 of the weight index; SLI inserts it over
+        // the low nibble, folding the mask and the OR into one instruction:
+        // equivalent to `(nib & 0x0F) | (bit << 4)`. The hoisted loads and
+        // broadcasts only remove redundant work; the FMA sequence is unchanged.
+        let hi_bit = vandq_u8(vshlq_u8(h, hshift), vdupq_n_u8(1));
+        let q = vsliq_n_u8(nib, hi_bit, 4);
         let lo = vmovl_u8(vget_low_u8(q));
         let hi = vmovl_u8(vget_high_u8(q));
-        let d1v = vdupq_n_f32(d1);
-        let m1v = vdupq_n_f32(m1);
         let w = [
             vsubq_f32(
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo))), d1v),
@@ -412,9 +409,9 @@ unsafe fn q5k_16(
 #[cfg(target_arch = "aarch64")]
 fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     use std::arch::aarch64::{
-        float32x4_t, vcvtq_f32_s32, vdupq_n_f32, vfmaq_f32, vget_high_s16, vget_high_u16,
-        vget_low_s8, vget_low_s16, vget_low_u16, vld1q_f32, vld1q_s8, vld1q_u16, vmovl_s8,
-        vmovl_s16, vmovl_u16, vmulq_f32, vreinterpretq_f32_u32, vshlq_n_u32,
+        float32x4_t, vcvtq_f32_s32, vdupq_n_f32, vdupq_n_s8, vfmaq_f32, vget_high_s16,
+        vget_high_u16, vget_low_s8, vget_low_s16, vget_low_u16, vld1q_f32, vld1q_s8, vld1q_u8,
+        vld1q_u16, vmovl_s8, vmovl_s16, vmovl_u16, vmulq_f32, vreinterpretq_f32_u32, vshlq_n_u32,
     };
 
     unsafe {
@@ -578,23 +575,39 @@ fn fused_dot_neon(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
                     let scales = &blk[4..16];
                     let qh = blk.as_ptr().add(16);
                     let qs = blk.as_ptr().add(48);
+                    // The high-bit bytes and the per-sub-block broadcasts depend
+                    // only on `s` (or not at all), so they are hoisted out of the
+                    // two 16-element halves.
+                    let h0 = vld1q_u8(qh);
+                    let h1 = vld1q_u8(qh.add(16));
                     for s in 0..8usize {
                         let (sc, m) = scale_min_k4(s, scales);
                         let (d1, m1) = (d * sc as f32, dmin * m as f32);
+                        let d1v = vdupq_n_f32(d1);
+                        let m1v = vdupq_n_f32(m1);
+                        let hshift = vdupq_n_s8(-(s as i8));
                         let ql = qs.add(32 * (s / 2));
                         let acc = &mut accs[s % 4];
-                        for half in 0..2usize {
-                            q5k_16(
-                                acc,
-                                ql.add(16 * half),
-                                qh.add(16 * half),
-                                xs.as_ptr().add(s * 32 + 16 * half),
-                                d1,
-                                m1,
-                                s & 1 == 1,
-                                s as u32,
-                            );
-                        }
+                        q5k_16(
+                            acc,
+                            ql,
+                            h0,
+                            xs.as_ptr().add(s * 32),
+                            d1v,
+                            m1v,
+                            s & 1 == 1,
+                            hshift,
+                        );
+                        q5k_16(
+                            acc,
+                            ql.add(16),
+                            h1,
+                            xs.as_ptr().add(s * 32 + 16),
+                            d1v,
+                            m1v,
+                            s & 1 == 1,
+                            hshift,
+                        );
                     }
                 }
                 neon_sum(accs[0]) + neon_sum(accs[1]) + neon_sum(accs[2]) + neon_sum(accs[3])
