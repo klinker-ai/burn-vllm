@@ -52,14 +52,7 @@ static OLALA_PREFILL_POOL: OnceLock<ThreadPool> = OnceLock::new();
 static OLALA_DECODE_POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 fn olala_rayon_share() -> usize {
-    static SHARE: OnceLock<usize> = OnceLock::new();
-    *SHARE.get_or_init(|| {
-        std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(rayon::current_num_threads)
-    })
+    threads::CpuBudget::resolved().decode
 }
 
 fn olala_install<T, F>(slot: &'static OnceLock<ThreadPool>, threads: usize, f: F) -> T
@@ -446,9 +439,7 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
     }
     // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
-    threads::CpuBudget::from_env()
-        .with_total(args.cpu_threads)
-        .init();
+    threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
