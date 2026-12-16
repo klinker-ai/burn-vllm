@@ -45,9 +45,9 @@ fn dot_exact(w: &[f32], x: &[f32]) -> f32 {
 /// restores the old path for A/B checks; `OLALA_FUSED_DOTS=0` does the same.
 static FUSED_DOTS: OnceLock<bool> = OnceLock::new();
 
-/// Rayon minimum task length for row-parallel matvecs. 16 measured ~11% faster
-/// than 8 on aarch64 (fewer, coarser tasks: less crossbeam pin/steal per token);
-/// `OLALA_MIN_LEN` overrides it for experiments.
+/// Rayon minimum task length for row-parallel matvecs. 48 measured fastest on
+/// aarch64 at both 32 and 64 threads (bigger chunks: less crossbeam pin/steal
+/// per token); `OLALA_MIN_LEN` overrides it for experiments.
 static MIN_LEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 pub fn rayon_min_len() -> usize {
@@ -56,7 +56,7 @@ pub fn rayon_min_len() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(16)
+            .unwrap_or(48)
     })
 }
 
@@ -840,23 +840,6 @@ fn matvec3_impl(g: &Gguf, name: &str, expert: usize, x: &[f32], fast: bool) -> R
     Ok(out)
 }
 
-/// One row of a batched dispatch. Mirrors `matvec2_impl`'s kernel selection:
-/// fused (fast or scalar) when supported, otherwise dequant-to-scratch +
-/// `dot_exact`. `scratch` must be at least `cols` long.
-fn batch_dot_row(ty: GgmlType, src: &[u8], x: &[f32], fast: bool, scratch: &mut [f32]) -> f32 {
-    if fused_enabled() && fused_supported(ty) {
-        if fast {
-            fused_dot_fast(ty, src, x)
-        } else {
-            fused_dot(ty, src, x)
-        }
-    } else {
-        let cols = x.len();
-        quant::dequant(ty, src, &mut scratch[..cols]);
-        dot_exact(&scratch[..cols], x)
-    }
-}
-
 /// Pre-quantized activation for one batched dispatch. The experimental
 /// `OLALA_Q8_DOTS` path must quantize once per dispatch, not once per row.
 enum ActPlan {
@@ -888,10 +871,25 @@ fn batched_dot(
     src: &[u8],
     x: &[f32],
     fast: bool,
-    scratch: &mut [f32],
+    scratch: &mut Vec<f32>,
 ) -> f32 {
     match plan {
-        ActPlan::Exact => batch_dot_row(ty, src, x, fast, scratch),
+        ActPlan::Exact => {
+            if fused_enabled() && fused_supported(ty) {
+                if fast {
+                    fused_dot_fast(ty, src, x)
+                } else {
+                    fused_dot(ty, src, x)
+                }
+            } else {
+                let cols = x.len();
+                if scratch.len() < cols {
+                    scratch.resize(cols, 0.0);
+                }
+                quant::dequant(ty, src, &mut scratch[..cols]);
+                dot_exact(&scratch[..cols], x)
+            }
+        }
         ActPlan::Q80(q, mode) => q8dots::dot_q8_0(src, q, *mode).expect("olala: batched Q8_0 dot"),
         ActPlan::Q8K(q, scalar) => {
             let mut sum = 0.0f32;
@@ -922,7 +920,6 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
     let mut starts = Vec::with_capacity(names.len() + 1);
     starts.push(0usize);
     let mut total = 0usize;
-    let mut max_cols = 0usize;
     for name in names {
         let t = g.tensor(name)?;
         ensure!(
@@ -938,22 +935,18 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
         plans.push((t.ty, g.bytes(t), rows, rb, make_act_plan(t.ty, x)?));
         total += rows;
         starts.push(total);
-        max_cols = max_cols.max(cols);
     }
 
     let values: Vec<f32> = (0..total)
         .into_par_iter()
         .with_min_len(rayon_min_len())
-        .map_init(
-            || vec![0.0f32; max_cols],
-            |scratch, global| {
-                let i = starts.partition_point(|&s| s <= global) - 1;
-                let (ty, raw, _rows, rb, act) = &plans[i];
-                let r = global - starts[i];
-                let src = &raw[r * rb..(r + 1) * rb];
-                batched_dot(act, *ty, src, x, fast, scratch)
-            },
-        )
+        .map_init(Vec::new, |scratch, global| {
+            let i = starts.partition_point(|&s| s <= global) - 1;
+            let (ty, raw, _rows, rb, act) = &plans[i];
+            let r = global - starts[i];
+            let src = &raw[r * rb..(r + 1) * rb];
+            batched_dot(act, *ty, src, x, fast, scratch)
+        })
         .collect();
 
     let outs = starts
@@ -1006,16 +999,13 @@ pub fn matvec3_many(
     let values: Vec<f32> = (0..total)
         .into_par_iter()
         .with_min_len(rayon_min_len())
-        .map_init(
-            || vec![0.0f32; cols],
-            |scratch, global| {
-                let ei = global / rows;
-                let r = global % rows;
-                let base = experts[ei] * per;
-                let src = &raw[base + r * rb..base + (r + 1) * rb];
-                batched_dot(&plans[ei], t.ty, src, xs[ei], fast, scratch)
-            },
-        )
+        .map_init(Vec::new, |scratch, global| {
+            let ei = global / rows;
+            let r = global % rows;
+            let base = experts[ei] * per;
+            let src = &raw[base + r * rb..base + (r + 1) * rb];
+            batched_dot(&plans[ei], t.ty, src, xs[ei], fast, scratch)
+        })
         .collect();
     Ok(Some(
         (0..experts.len())

@@ -33,6 +33,8 @@ pub struct MambaState {
     k: Vec<f32>,
     v: Vec<f32>,
     ang: Vec<f32>,
+    /// Per-layer constant tensors, loaded on the first token and reused after.
+    params: Option<MambaParams>,
 }
 
 impl MambaState {
@@ -48,6 +50,7 @@ impl MambaState {
             k: vec![0.0; h * r * d_qk],
             v: vec![0.0; h * r * d_v],
             ang: vec![0.0; h * n_ang],
+            params: None,
         }
     }
 }
@@ -113,8 +116,12 @@ fn check_mamba_proj(ps: &[f32], pd: &[f32], sh: MambaShape) -> Result<()> {
 
 /// The per-layer constant tensors, assembled into the flat layouts used by the
 /// scalar recurrence (norm `[2R,Dqk]`, bias `[H,2R,Dqk]`, mxz `[H,Dv,2R]`,
-/// mimo_o `[H,Dv,R]`, misc `[H]`). Loaded once per chunk instead of per token.
+/// mimo_o `[H,Dv,R]`, misc `[H]`). Loaded once per layer and cached in
+/// [`MambaState`].
 struct MambaParams {
+    /// Layer these constants belong to. The cache lives in a per-layer state,
+    /// so a slot mix-up would otherwise go unnoticed.
+    layer: usize,
     norm: Vec<f32>,
     bias: Vec<f32>,
     mxz: Vec<f32>,
@@ -199,6 +206,7 @@ fn mamba_params(g: &Gguf, layer: usize, sh: MambaShape) -> Result<MambaParams> {
         d_skip.len()
     );
     Ok(MambaParams {
+        layer,
         norm,
         bias,
         mxz,
@@ -272,7 +280,22 @@ pub fn mamba_forward(
 
     let (ps, pd) = mamba_project(g, layer, x)?;
     check_mamba_proj(&ps, &pd, sh)?;
-    let prm = mamba_params(g, layer, sh)?;
+
+    let MambaState {
+        s,
+        k,
+        v,
+        ang,
+        params,
+    } = state;
+    if params.is_none() {
+        *params = Some(mamba_params(g, layer, sh)?);
+    }
+    let prm = params.as_ref().expect("olala: mamba params");
+    debug_assert_eq!(
+        prm.layer, layer,
+        "olala: cached mamba params for the wrong layer"
+    );
 
     let (s_new, k_new, v_new, ang_new, y) = mamba_step(
         &ps,
@@ -283,10 +306,10 @@ pub fn mamba_forward(
         &prm.mo,
         &prm.dt_bias,
         &prm.d_skip,
-        &state.s,
-        &state.k,
-        &state.v,
-        &state.ang,
+        s,
+        k,
+        v,
+        ang,
         sh.h,
         sh.d_v,
         sh.d_qk,
@@ -294,10 +317,10 @@ pub fn mamba_forward(
         sh.n_ang,
         cfg.eps,
     );
-    state.s = s_new;
-    state.k = k_new;
-    state.v = v_new;
-    state.ang = ang_new;
+    *s = s_new;
+    *k = k_new;
+    *v = v_new;
+    *ang = ang_new;
 
     let mixer = matvec2(g, &format!("blk.{layer}.attn_output.weight"), &y)?;
     ensure!(
@@ -337,7 +360,21 @@ pub fn mamba_forward_batch(
     }
     check_mamba_state(state, sh)?;
 
-    let prm = mamba_params(g, layer, sh)?;
+    let MambaState {
+        s,
+        k,
+        v,
+        ang,
+        params,
+    } = state;
+    if params.is_none() {
+        *params = Some(mamba_params(g, layer, sh)?);
+    }
+    let prm = params.as_ref().expect("olala: mamba params");
+    debug_assert_eq!(
+        prm.layer, layer,
+        "olala: cached mamba params for the wrong layer"
+    );
     let projs = match mamba_project_batch(g, layer, xs)? {
         Some(projs) => projs,
         None => xs
@@ -350,7 +387,7 @@ pub fn mamba_forward_batch(
     for (ps, pd) in &projs {
         check_mamba_proj(ps, pd, sh)?;
     }
-    ys.extend(mamba_step_batch(&projs, &prm, state, sh, cfg.eps));
+    ys.extend(mamba_step_batch(&projs, prm, s, k, v, ang, sh, cfg.eps));
 
     let name = format!("blk.{layer}.attn_output.weight");
     let yrefs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
@@ -371,6 +408,36 @@ pub fn mamba_forward_batch(
     }
     Ok(outs)
 }
+/// Per-worker temporaries of [`mamba_step`], reused across the heads a Rayon
+/// job processes instead of allocated per head and per `pp`.
+struct StepScratch {
+    cs: Vec<f32>,
+    sn: Vec<f32>,
+    kb: Vec<f32>,
+    qb: Vec<f32>,
+    vp: Vec<f32>,
+    zp: Vec<f32>,
+    acc: Vec<f32>,
+    #[cfg(target_arch = "aarch64")]
+    accv: Vec<std::arch::aarch64::float32x4_t>,
+}
+
+impl StepScratch {
+    fn new(d_v: usize, d_qk: usize, r: usize, n_ang: usize) -> Self {
+        Self {
+            cs: vec![0.0; n_ang],
+            sn: vec![0.0; n_ang],
+            kb: vec![0.0; r * d_qk],
+            qb: vec![0.0; r * d_qk],
+            vp: vec![0.0; d_v * r],
+            zp: vec![0.0; d_v * r],
+            acc: vec![0.0; r],
+            #[cfg(target_arch = "aarch64")]
+            accv: vec![unsafe { std::arch::aarch64::vdupq_n_f32(0.0) }; r],
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mamba_step(
     ps: &[f32],
@@ -429,154 +496,151 @@ fn mamba_step(
         .zip(ang_new.par_chunks_mut(n_ang))
         .zip(y.par_chunks_mut(d_v))
         .enumerate()
-        .for_each(|(hd, ((((so, ko), vo), ao), yo))| {
-            let cs = &mut vec![0.0f32; n_ang];
-            let sn = &mut vec![0.0f32; n_ang];
+        .for_each_init(
+            || StepScratch::new(d_v, d_qk, r, n_ang),
+            |sc, (hd, ((((so, ko), vo), ao), yo))| {
+                let ph = &ps[hd * per_head..(hd + 1) * per_head];
+                let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
+                // `dt = softplus(dt_raw + dt_bias)`; `A_neg = -max(softplus(A_raw), floor)`.
+                let dt = softplus(ph[2 * d_v] + dt_bias[hd]);
+                let a_neg = (-softplus(ph[2 * d_v + 1])).min(-A_FLOOR);
+                let alpha = (a_neg * dt).exp();
+                let trap = 1.0 / (1.0 + (-ph[2 * d_v + 2]).exp());
+                let beta = (1.0 - trap) * dt * alpha;
+                let gamma = trap * dt;
 
-            let ph = &ps[hd * per_head..(hd + 1) * per_head];
-            let softplus = |v: f32| v.max(0.0) + (1.0 + (-v.abs()).exp()).ln();
-            // `dt = softplus(dt_raw + dt_bias)`; `A_neg = -max(softplus(A_raw), floor)`.
-            let dt = softplus(ph[2 * d_v] + dt_bias[hd]);
-            let a_neg = (-softplus(ph[2 * d_v + 1])).min(-A_FLOOR);
-            let alpha = (a_neg * dt).exp();
-            let trap = 1.0 / (1.0 + (-ph[2 * d_v + 2]).exp());
-            let beta = (1.0 - trap) * dt * alpha;
-            let gamma = trap * dt;
-
-            // Cumulative, wrapped rotary angles shared by K and Q.
-            let ah = &ang_state[hd * n_ang..(hd + 1) * n_ang];
-            for t in 0..n_ang {
-                let a = ah[t] + tanp[t] * dt;
-                let a = a - (a / (2.0 * PI)).round() * (2.0 * PI);
-                ao[t] = a;
-                cs[t] = a.cos();
-                sn[t] = a.sin();
-            }
-
-            // B/C share the dynamic projection and are normalized per (group, row)
-            // with the RMS over Dqk, then scaled by the norm weight and biased per
-            // head. Rotary is halved: only pairs (t, t+half) for t < n_ang rotate.
-            let mut kb = vec![0.0f32; r * d_qk];
-            let mut qb = vec![0.0f32; r * d_qk];
-            for g in 0..2 * r {
-                let src = &bcn[g * d_qk..(g + 1) * d_qk];
-                let dst = if g < r { &mut kb } else { &mut qb };
-                let gr = if g < r { g } else { g - r };
-                for d in 0..d_qk {
-                    let v = src[d] + bias[hd * 2 * r * d_qk + g * d_qk + d];
-                    if d < n_ang {
-                        let d2 = d + half;
-                        let v2 = src[d2] + bias[hd * 2 * r * d_qk + g * d_qk + d2];
-                        dst[gr * d_qk + d] = v * cs[d] - v2 * sn[d];
-                        dst[gr * d_qk + d2] = v * sn[d] + v2 * cs[d];
-                        continue;
-                    }
-                    if d >= half && d < half + n_ang {
-                        continue; // already written as the rotated upper half
-                    }
-                    dst[gr * d_qk + d] = v;
+                // Cumulative, wrapped rotary angles shared by K and Q.
+                let ah = &ang_state[hd * n_ang..(hd + 1) * n_ang];
+                for t in 0..n_ang {
+                    let a = ah[t] + tanp[t] * dt;
+                    let a = a - (a / (2.0 * PI)).round() * (2.0 * PI);
+                    ao[t] = a;
+                    sc.cs[t] = a.cos();
+                    sc.sn[t] = a.sin();
                 }
-            }
 
-            // Rank-4 MIMO projections: (Dv,R) layout, unlike the (R,Dv) state.
-            let mut vp = vec![0.0f32; d_v * r];
-            let mut zp = vec![0.0f32; d_v * r];
-            for rr in 0..r {
-                for pp in 0..d_v {
-                    let m = hd * d_v * 2 * r + pp * 2 * r + rr;
-                    vp[pp * r + rr] = ph[d_v + pp] * mxz[m];
-                    zp[pp * r + rr] = ph[pp] * mxz[m + r];
-                }
-            }
-
-            let sh = &s_state[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
-            let kh = &k_state[hd * r * d_qk..(hd + 1) * r * d_qk];
-            let vh = &v_state[hd * r * d_v..(hd + 1) * r * d_v];
-            ko.copy_from_slice(&kb);
-
-            for pp in 0..d_v {
-                let mut acc: Vec<f32> = vec![0.0f32; r];
-                #[cfg(target_arch = "aarch64")]
-                {
-                    // Four state dimensions per vector; the reduction over r and
-                    // the order of the alpha/beta/gamma terms are unchanged.
-                    assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
-                    let av = unsafe { vdupq_n_f32(alpha) };
-                    let bv = unsafe { vdupq_n_f32(beta) };
-                    let gv = unsafe { vdupq_n_f32(gamma) };
-                    let mut accv: Vec<std::arch::aarch64::float32x4_t> =
-                        (0..r).map(|_| unsafe { vdupq_n_f32(0.0f32) }).collect();
-                    let mut d = 0usize;
-                    while d + 4 <= d_qk {
-                        let mut prev = unsafe { vdupq_n_f32(0.0f32) };
-                        let mut curr = unsafe { vdupq_n_f32(0.0f32) };
-                        for rr in 0..r {
-                            let khv = unsafe { vld1q_f32(kh.as_ptr().add(rr * d_qk + d)) };
-                            let kbv = unsafe { vld1q_f32(kb.as_ptr().add(rr * d_qk + d)) };
-                            prev = unsafe {
-                                vaddq_f32(prev, vmulq_f32(khv, vdupq_n_f32(vh[rr * d_v + pp])))
-                            };
-                            curr = unsafe {
-                                vaddq_f32(curr, vmulq_f32(kbv, vdupq_n_f32(vp[pp * r + rr])))
-                            };
-                        }
-                        let shv = unsafe { vld1q_f32(sh.as_ptr().add(pp * d_qk + d)) };
-                        let sv = unsafe {
-                            vaddq_f32(
-                                vaddq_f32(vmulq_f32(av, shv), vmulq_f32(bv, prev)),
-                                vmulq_f32(gv, curr),
-                            )
-                        };
-                        unsafe { vst1q_f32(so.as_mut_ptr().add(pp * d_qk + d), sv) };
-                        for rr in 0..r {
-                            let qv = unsafe { vld1q_f32(qb.as_ptr().add(rr * d_qk + d)) };
-                            accv[rr] = unsafe { vaddq_f32(accv[rr], vmulq_f32(sv, qv)) };
-                        }
-                        d += 4;
-                    }
-                    for (a, &v) in acc.iter_mut().zip(&accv) {
-                        *a = unsafe { vaddvq_f32(v) };
-                    }
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
+                // B/C share the dynamic projection and are normalized per (group, row)
+                // with the RMS over Dqk, then scaled by the norm weight and biased per
+                // head. Rotary is halved: only pairs (t, t+half) for t < n_ang rotate.
+                for g in 0..2 * r {
+                    let src = &bcn[g * d_qk..(g + 1) * d_qk];
+                    let dst = if g < r { &mut sc.kb } else { &mut sc.qb };
+                    let gr = if g < r { g } else { g - r };
                     for d in 0..d_qk {
-                        let mut prev = 0.0f32;
-                        let mut curr = 0.0f32;
-                        for rr in 0..r {
-                            prev += kh[rr * d_qk + d] * vh[rr * d_v + pp];
-                            curr += kb[rr * d_qk + d] * vp[pp * r + rr];
+                        let v = src[d] + bias[hd * 2 * r * d_qk + g * d_qk + d];
+                        if d < n_ang {
+                            let d2 = d + half;
+                            let v2 = src[d2] + bias[hd * 2 * r * d_qk + g * d_qk + d2];
+                            dst[gr * d_qk + d] = v * sc.cs[d] - v2 * sc.sn[d];
+                            dst[gr * d_qk + d2] = v * sc.sn[d] + v2 * sc.cs[d];
+                            continue;
                         }
-                        let sv = alpha * sh[pp * d_qk + d] + beta * prev + gamma * curr;
-                        so[pp * d_qk + d] = sv;
-                        for rr in 0..r {
-                            acc[rr] += sv * qb[rr * d_qk + d];
+                        if d >= half && d < half + n_ang {
+                            continue; // already written as the rotated upper half
                         }
+                        dst[gr * d_qk + d] = v;
                     }
                 }
-                let mut out = 0.0f32;
-                for rr in 0..r {
-                    // Conditional SiLU is the numerically stable form.
-                    let z = zp[pp * r + rr];
-                    let silu = if z >= 0.0 {
-                        z / (1.0 + (-z).exp())
-                    } else {
-                        let e = z.exp();
-                        z * e / (1.0 + e)
-                    };
-                    let o = acc[rr] + d_skip[hd] * vp[pp * r + rr];
-                    out += o * silu * mimo_o[hd * d_v * r + pp * r + rr];
-                }
-                yo[pp] = out;
-            }
 
-            // Store V in (R,Dv) order: Vstate[h,r,p] = v_proj[h,p,r].
-            for rr in 0..r {
-                for pp in 0..d_v {
-                    vo[rr * d_v + pp] = vp[pp * r + rr];
+                // Rank-4 MIMO projections: (Dv,R) layout, unlike the (R,Dv) state.
+                for rr in 0..r {
+                    for pp in 0..d_v {
+                        let m = hd * d_v * 2 * r + pp * 2 * r + rr;
+                        sc.vp[pp * r + rr] = ph[d_v + pp] * mxz[m];
+                        sc.zp[pp * r + rr] = ph[pp] * mxz[m + r];
+                    }
                 }
-            }
-        });
+
+                let sh = &s_state[hd * d_v * d_qk..(hd + 1) * d_v * d_qk];
+                let kh = &k_state[hd * r * d_qk..(hd + 1) * r * d_qk];
+                let vh = &v_state[hd * r * d_v..(hd + 1) * r * d_v];
+                ko.copy_from_slice(&sc.kb);
+
+                for pp in 0..d_v {
+                    sc.acc.fill(0.0);
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // Four state dimensions per vector; the reduction over r and
+                        // the order of the alpha/beta/gamma terms are unchanged.
+                        assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
+                        let av = unsafe { vdupq_n_f32(alpha) };
+                        let bv = unsafe { vdupq_n_f32(beta) };
+                        let gv = unsafe { vdupq_n_f32(gamma) };
+                        for x in sc.accv.iter_mut() {
+                            *x = unsafe { vdupq_n_f32(0.0f32) };
+                        }
+                        let mut d = 0usize;
+                        while d + 4 <= d_qk {
+                            let mut prev = unsafe { vdupq_n_f32(0.0f32) };
+                            let mut curr = unsafe { vdupq_n_f32(0.0f32) };
+                            for rr in 0..r {
+                                let khv = unsafe { vld1q_f32(kh.as_ptr().add(rr * d_qk + d)) };
+                                let kbv = unsafe { vld1q_f32(sc.kb.as_ptr().add(rr * d_qk + d)) };
+                                prev = unsafe {
+                                    vaddq_f32(prev, vmulq_f32(khv, vdupq_n_f32(vh[rr * d_v + pp])))
+                                };
+                                curr = unsafe {
+                                    vaddq_f32(curr, vmulq_f32(kbv, vdupq_n_f32(sc.vp[pp * r + rr])))
+                                };
+                            }
+                            let shv = unsafe { vld1q_f32(sh.as_ptr().add(pp * d_qk + d)) };
+                            let sv = unsafe {
+                                vaddq_f32(
+                                    vaddq_f32(vmulq_f32(av, shv), vmulq_f32(bv, prev)),
+                                    vmulq_f32(gv, curr),
+                                )
+                            };
+                            unsafe { vst1q_f32(so.as_mut_ptr().add(pp * d_qk + d), sv) };
+                            for rr in 0..r {
+                                let qv = unsafe { vld1q_f32(sc.qb.as_ptr().add(rr * d_qk + d)) };
+                                sc.accv[rr] = unsafe { vaddq_f32(sc.accv[rr], vmulq_f32(sv, qv)) };
+                            }
+                            d += 4;
+                        }
+                        for (a, &v) in sc.acc.iter_mut().zip(&sc.accv) {
+                            *a = unsafe { vaddvq_f32(v) };
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        for d in 0..d_qk {
+                            let mut prev = 0.0f32;
+                            let mut curr = 0.0f32;
+                            for rr in 0..r {
+                                prev += kh[rr * d_qk + d] * vh[rr * d_v + pp];
+                                curr += sc.kb[rr * d_qk + d] * sc.vp[pp * r + rr];
+                            }
+                            let sv = alpha * sh[pp * d_qk + d] + beta * prev + gamma * curr;
+                            so[pp * d_qk + d] = sv;
+                            for rr in 0..r {
+                                sc.acc[rr] += sv * sc.qb[rr * d_qk + d];
+                            }
+                        }
+                    }
+                    let mut out = 0.0f32;
+                    for rr in 0..r {
+                        // Conditional SiLU is the numerically stable form.
+                        let z = sc.zp[pp * r + rr];
+                        let silu = if z >= 0.0 {
+                            z / (1.0 + (-z).exp())
+                        } else {
+                            let e = z.exp();
+                            z * e / (1.0 + e)
+                        };
+                        let o = sc.acc[rr] + d_skip[hd] * sc.vp[pp * r + rr];
+                        out += o * silu * mimo_o[hd * d_v * r + pp * r + rr];
+                    }
+                    yo[pp] = out;
+                }
+
+                // Store V in (R,Dv) order: Vstate[h,r,p] = v_proj[h,p,r].
+                for rr in 0..r {
+                    for pp in 0..d_v {
+                        vo[rr * d_v + pp] = sc.vp[pp * r + rr];
+                    }
+                }
+            },
+        );
     (s_new, k_new, v_new, ang_new, y)
 }
 
@@ -587,7 +651,10 @@ fn mamba_step(
 fn mamba_step_batch(
     projs: &[(Vec<f32>, Vec<f32>)],
     params: &MambaParams,
-    state: &mut MambaState,
+    s: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+    ang: &mut [f32],
     sh: MambaShape,
     eps: f32,
 ) -> Vec<Vec<f32>> {
@@ -609,6 +676,7 @@ fn mamba_step_batch(
         mo,
         dt_bias,
         d_skip,
+        ..
     } = params;
 
     // Head-independent preparation per token, exactly as `mamba_step`.
@@ -634,7 +702,6 @@ fn mamba_step_batch(
 
     // Head-major output scratch: `y_hm[(hd * n + token) * d_v + p]`.
     let mut y_hm = vec![0.0f32; h * n * d_v];
-    let MambaState { s, k, v, ang } = state;
     s.par_chunks_mut(d_v * d_qk)
         .zip(k.par_chunks_mut(r * d_qk))
         .zip(v.par_chunks_mut(r * d_v))
