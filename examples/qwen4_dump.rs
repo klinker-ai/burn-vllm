@@ -23,6 +23,9 @@ mod q8k;
 mod quant;
 #[path = "../src/qwen4.rs"]
 mod qwen4;
+#[path = "../src/rowpool.rs"]
+#[allow(dead_code, clippy::all)]
+mod rowpool;
 #[path = "../src/tokenizer.rs"]
 #[allow(dead_code, clippy::all)]
 mod tokenizer;

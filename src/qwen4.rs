@@ -284,28 +284,13 @@ struct SpecMeta {
     act: Act,
 }
 
-/// Fixed worker pool for the row-parallel matvec batches.
-///
-/// rayon re-enters its scheduler (and crossbeam-epoch's reclamation domain) for
-/// every split and steal, and a batch dispatch happens hundreds of times per
-/// token, so that bookkeeping ends up a large fraction of the profile. Here the
-/// workers stay alive across dispatches: the caller publishes one job, bumps a
-/// generation counter, and everybody (caller included) pulls row batches from a
-/// shared atomic cursor until it is exhausted.
+/// Row-parallel matvec batches on the shared parked pool
+/// ([`crate::rowpool`]): one dispatch per batch, most expensive row chunk
+/// first, with the caller participating.
 mod rowpool {
-    use std::any::Any;
-    use std::cell::RefCell;
-    use std::panic::{self, AssertUnwindSafe};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
-    use std::thread::{self, JoinHandle};
-
     use super::{
         Act, MatSpec, SpecMeta, dot_kquant_row, dot_kquant_row_multi, q8_0_row_multi, row_dot_exact,
     };
-
-    /// Never exceed this many threads, however many CPUs the host reports.
-    const MAX_THREADS: usize = 32;
 
     pub(super) struct RowJob<'a> {
         pub specs: &'a [MatSpec<'a>],
@@ -392,200 +377,25 @@ mod rowpool {
                 }
             }
         }
-
-        fn run(&self, w: &mut Vec<f32>, next: &AtomicUsize, _threads: usize) {
-            let need = self.max_cols.max(self.max_n * 9);
-            if w.len() < need {
-                w.resize(need, 0.0);
-            }
-            loop {
-                let u = next.fetch_add(1, Ordering::Relaxed);
-                if u >= self.units.len() {
-                    break;
-                }
-                let (si, start, end) = self.units[u];
-                self.segment(si, start, end, w);
-            }
-        }
-    }
-
-    struct Inner {
-        generation: Padded<AtomicU64>,
-        next_row: Padded<AtomicUsize>,
-        done: Padded<AtomicUsize>,
-        /// `*const RowJob` as a usize; valid until `done` reaches `workers`.
-        job: Padded<AtomicUsize>,
-        /// Thread waiting for the current dispatch, tagged with its generation
-        /// so a straggler from the previous dispatch cannot consume it.
-        caller: Mutex<Option<(u64, thread::Thread)>>,
-        panic: Mutex<Option<Box<dyn Any + Send>>>,
-        workers: usize,
-    }
-
-    /// Keep each hot atomic on its own cache line: the caller polls `done`
-    /// while every worker hammers `next_row`, and sharing a line turns those
-    /// loads into a coherence storm.
-    #[repr(align(64))]
-    struct Padded<T>(T);
-
-    impl<T> std::ops::Deref for Padded<T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            &self.0
-        }
-    }
-
-    struct Pool {
-        inner: Arc<Inner>,
-        handles: Vec<JoinHandle<()>>,
-    }
-
-    fn thread_count() -> usize {
-        std::env::var("BURN_CPU_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .or_else(|| {
-                std::env::var("RAYON_NUM_THREADS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-            })
-            .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
-            .unwrap_or(8)
-            .clamp(1, MAX_THREADS)
-    }
-
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    /// Serializes dispatches: there is one published job at a time.
-    static GATE: Mutex<()> = Mutex::new(());
-
-    thread_local! {
-        static CALLER_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-    }
-
-    struct DoneGuard<'a> {
-        inner: &'a Inner,
-        generation: u64,
-    }
-    impl Drop for DoneGuard<'_> {
-        fn drop(&mut self) {
-            if self.inner.done.fetch_add(1, Ordering::Release) + 1 != self.inner.workers {
-                return;
-            }
-            let mut slot = self.inner.caller.lock().unwrap();
-            if slot.as_ref().is_some_and(|(g, _)| *g == self.generation) {
-                let (_, t) = slot.take().unwrap();
-                drop(slot);
-                t.unpark();
-            }
-        }
-    }
-
-    impl Pool {
-        fn new(threads: usize) -> Self {
-            // The caller participates, so only `threads - 1` extra threads.
-            let workers = threads - 1;
-            let inner = Arc::new(Inner {
-                generation: Padded(AtomicU64::new(0)),
-                next_row: Padded(AtomicUsize::new(0)),
-                done: Padded(AtomicUsize::new(0)),
-                job: Padded(AtomicUsize::new(0)),
-                caller: Mutex::new(None),
-                panic: Mutex::new(None),
-                workers,
-            });
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                let inner = Arc::clone(&inner);
-                handles.push(
-                    thread::Builder::new()
-                        .name("qwen4-row".into())
-                        .spawn(move || worker(inner))
-                        .expect("spawn row worker"),
-                );
-            }
-            Pool { inner, handles }
-        }
-
-        fn run(&self, job: &RowJob<'_>) {
-            let _gate = GATE.lock().unwrap();
-            let inner = &*self.inner;
-            inner.next_row.store(0, Ordering::Relaxed);
-            inner.done.store(0, Ordering::Relaxed);
-            inner
-                .job
-                .store(std::ptr::from_ref(job) as usize, Ordering::Release);
-            let generation = inner.generation.load(Ordering::Relaxed) + 1;
-            *inner.caller.lock().unwrap() = Some((generation, thread::current()));
-            inner.generation.fetch_add(1, Ordering::Release);
-            for h in &self.handles {
-                h.thread().unpark();
-            }
-            let result = CALLER_SCRATCH.with(|s| {
-                let mut w = s.borrow_mut();
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    job.run(&mut w, &inner.next_row, inner.workers + 1)
-                }))
-            });
-            let mut spins = 0u32;
-            while inner.done.load(Ordering::Acquire) < inner.workers {
-                if spins < 1024 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
-                    thread::park();
-                    spins = 0;
-                }
-            }
-            // Every worker has stopped touching `job`, so it may be dropped.
-            std::hint::black_box(job);
-            let worker_panic = inner.panic.lock().unwrap().take();
-            if let Some(p) = worker_panic {
-                panic::resume_unwind(p);
-            }
-            if let Err(p) = result {
-                panic::resume_unwind(p);
-            }
-        }
-    }
-
-    fn worker(inner: Arc<Inner>) {
-        let mut w: Vec<f32> = Vec::new();
-        let mut seen = 0u64;
-        loop {
-            let mut spins = 0u32;
-            loop {
-                let g = inner.generation.load(Ordering::Acquire);
-                if g != seen {
-                    seen = g;
-                    break;
-                }
-                if spins < 64 {
-                    std::hint::spin_loop();
-                    spins += 1;
-                } else {
-                    thread::park();
-                    spins = 0;
-                }
-            }
-            let job = unsafe { &*(inner.job.load(Ordering::Acquire) as *const RowJob<'_>) };
-            let guard = DoneGuard {
-                inner: &inner,
-                generation: seen,
-            };
-            let res = panic::catch_unwind(AssertUnwindSafe(|| {
-                job.run(&mut w, &inner.next_row, inner.workers + 1)
-            }));
-            if let Err(p) = res
-                && let Ok(mut slot) = inner.panic.lock()
-            {
-                slot.get_or_insert(p);
-            }
-            drop(guard);
-        }
     }
 
     pub(super) fn run(job: &RowJob<'_>) {
-        POOL.get_or_init(|| Pool::new(thread_count())).run(job);
+        crate::rowpool::install(crate::rowpool::width(), || {
+            crate::rowpool::for_each_init(
+                job.units.len(),
+                || vec![0.0; job.max_cols.max(job.max_n * 9)],
+                |w, u| {
+                    // The scratch is reused across dispatches, so a wider
+                    // dispatch has to grow it first.
+                    let need = job.max_cols.max(job.max_n * 9);
+                    if w.len() < need {
+                        w.resize(need, 0.0);
+                    }
+                    let (si, start, end) = job.units[u];
+                    job.segment(si, start, end, w);
+                },
+            );
+        });
     }
 }
 
@@ -2121,6 +1931,31 @@ mod tests {
             );
             assert_eq!(out[ti].to_bits(), want.to_bits(), "token {ti}");
         }
+    }
+
+    /// The parked pool keeps one scratch row per thread across dispatches, so
+    /// a second, wider dispatch on the same thread must grow it rather than
+    /// index past the end. A dedicated thread starts with an empty cache.
+    #[test]
+    fn scratch_grows_across_dispatches() {
+        std::thread::spawn(|| {
+            let run = |cols: usize| {
+                let x = vec![1.0f32; cols];
+                let raw = vec![0u8; 2 * cols * 4];
+                let spec = MatSpec {
+                    ty: GgmlType::F32,
+                    raw: &raw,
+                    rows: 2,
+                    cols,
+                    x: &x,
+                };
+                dispatch_specs(&[spec]).expect("dispatch")
+            };
+            assert_eq!(run(64), vec![vec![0.0; 2]]);
+            assert_eq!(run(256), vec![vec![0.0; 2]]);
+        })
+        .join()
+        .expect("wider second dispatch must not panic");
     }
 
     #[test]

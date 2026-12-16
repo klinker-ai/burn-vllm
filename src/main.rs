@@ -31,6 +31,7 @@ mod qwen35;
 mod qwen4;
 #[cfg(feature = "cubecl")]
 mod radix;
+mod rowpool;
 mod sampler;
 #[cfg(feature = "cubecl")]
 mod selftest;
