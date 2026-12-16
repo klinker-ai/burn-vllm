@@ -16,12 +16,18 @@
 //! are phase-exclusive, so only one of them runs work at a time and their OS
 //! threads do not add concurrent workers to the per-component shares below.
 
+use std::sync::OnceLock;
+
 const TOTAL_VAR: &str = "BURN_CPU_BUDGET";
 /// Overrides [`CpuBudget::decode`]. It is a budget, not a promise: a latency-bound
 /// phase may use less (see [`decode_phase_threads`]).
 const DECODE_VAR: &str = "BURN_DECODE_THREADS";
 const MOE_VAR: &str = "BURN_CPU_THREADS";
 const SERVER_VAR: &str = "BURN_SERVER_THREADS";
+
+/// The budget resolved once by [`CpuBudget::init`]. Consumers that run later read
+/// this instead of re-deriving it from the environment.
+static BUDGET: OnceLock<CpuBudget> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuBudget {
@@ -39,11 +45,13 @@ pub struct CpuBudget {
 }
 
 impl CpuBudget {
-    /// Compute a budget from explicit overrides. `None` means "use the default".
-    /// Shares are clamped so the three pools together never exceed `total`.
-    /// `BURN_DECODE_ALL_THREADS=1` gives the whole budget to `decode`; this is
-    /// useful for CPU-only model paths that never touch the MoE or server pools.
-    pub fn compute(
+    /// Resolve a budget from the CLI total and explicit overrides. `None` means
+    /// "use the default". Every override is passed together so a total cannot
+    /// silently discard one. Shares are clamped so the three pools together never
+    /// exceed `total`. `BURN_DECODE_ALL_THREADS=1` gives the whole budget to
+    /// `decode`; this is useful for CPU-only model paths that never touch the MoE
+    /// or server pools.
+    pub fn resolve(
         total: Option<usize>,
         decode: Option<usize>,
         moe: Option<usize>,
@@ -92,36 +100,41 @@ impl CpuBudget {
     }
 
     pub fn from_env() -> Self {
-        Self::compute(None, None, None, None)
+        Self::resolve(None, None, None, None)
     }
 
-    /// Override the total budget (e.g. from `--cpu-threads`) before publishing shares.
-    pub fn with_total(mut self, total: Option<usize>) -> Self {
-        if let Some(n) = total {
-            self = Self::compute(Some(n), None, None, None);
-        }
-        self
-    }
-
-    /// Publish the shares through the environment variables each pool already reads.
-    /// Rayon's global pool and `MOE_POOL` are `LazyLock`s, so this must run before either
-    /// is first touched.
+    /// Publish the shares through the environment variables each pool already reads,
+    /// and remember the resolved budget for later consumers. Rayon's global pool and
+    /// `MOE_POOL` are `LazyLock`s, so this must run before either is first touched.
     pub fn init(self) {
+        debug_assert!(
+            BUDGET.get().is_none(),
+            "CpuBudget::init runs once, before any pool reads a share"
+        );
+        let budget = *BUDGET.get_or_init(|| self);
         // SAFETY: called single-threaded at the top of main, before any pool initializes.
         unsafe {
-            std::env::set_var("RAYON_NUM_THREADS", self.decode.to_string());
-            std::env::set_var(MOE_VAR, self.moe.to_string());
-            std::env::set_var(SERVER_VAR, self.server.to_string());
+            std::env::set_var("RAYON_NUM_THREADS", budget.decode.to_string());
+            std::env::set_var(MOE_VAR, budget.moe.to_string());
+            std::env::set_var(SERVER_VAR, budget.server.to_string());
         }
         eprintln!(
             "cpu budget: total={} decode={} moe={} server={}",
-            self.total, self.decode, self.moe, self.server
+            budget.total, budget.decode, budget.moe, budget.server
         );
+    }
+
+    /// The budget [`CpuBudget::init`] resolved. Falls back to re-deriving from the
+    /// environment only when `init` was never called, so direct users (unit tests)
+    /// still work - but that fallback is a guess at the shares, not the width the
+    /// global pools were actually built with.
+    pub fn resolved() -> Self {
+        BUDGET.get().copied().unwrap_or_else(Self::from_env)
     }
 
     /// Tokio reads this at runtime construction, after `init`, so it can use the share.
     pub fn server_workers() -> usize {
-        env_usize(SERVER_VAR).unwrap_or_else(|| Self::from_env().server)
+        Self::resolved().server
     }
 }
 
@@ -148,7 +161,7 @@ mod tests {
 
     #[test]
     fn default_budget_leaves_headroom() {
-        let b = CpuBudget::compute(Some(128), None, None, None);
+        let b = CpuBudget::resolve(Some(128), None, None, None);
         assert_eq!(b.decode, 64);
         assert_eq!(b.moe, 8);
         assert_eq!(b.server, 4);
@@ -157,7 +170,7 @@ mod tests {
 
     #[test]
     fn small_host_partitions_without_oversubscribing() {
-        let b = CpuBudget::compute(Some(8), None, None, None);
+        let b = CpuBudget::resolve(Some(8), None, None, None);
         assert_eq!(b.moe, 1);
         assert_eq!(b.server, 1);
         assert_eq!(b.decode, 6);
@@ -166,10 +179,18 @@ mod tests {
 
     #[test]
     fn overrides_are_honored_and_clamped() {
-        let b = CpuBudget::compute(Some(16), Some(100), Some(2), Some(3));
+        let b = CpuBudget::resolve(Some(16), Some(100), Some(2), Some(3));
         assert_eq!(b.decode, 11); // 16 - 2 - 3
         assert_eq!(b.moe, 2);
         assert_eq!(b.server, 3);
+    }
+
+    #[test]
+    fn cli_total_keeps_explicit_overrides() {
+        let b = CpuBudget::resolve(Some(16), Some(4), Some(2), Some(1));
+        assert_eq!(b.decode, 4);
+        assert_eq!(b.moe, 2);
+        assert_eq!(b.server, 1);
     }
 
     #[test]
