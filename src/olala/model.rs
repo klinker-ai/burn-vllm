@@ -11,16 +11,14 @@
 //! Parity status: BF16 is strict-oracle-exact (logit cos >= 0.9998, argmax
 //! [11, 0], 32/32 greedy tokens). Q8_0-safe2 drifts on the exact-dequant path
 //! because ggml quantizes activations into 8-bit blocks before the dot.
-//! `OLALA_Q8_DOTS=1` enables ggml-style activation quantization + integer dots
-//! (default OFF, so the exact path stays byte-identical): worst hidden cosine
-//! improves from 0.9952 to 0.9992 and token-0 logit cosine from 0.9947 to
-//! 0.9993, but the near-tied token-1 argmax still flips 0 -> 1, so the q8
-//! greedy chain is not yet exact. See `olala::q8dots` for A/B variants.
+//! Batched prefill quantizes activations per tensor for Q8_0/Q6_K (and Q5_K
+//! through the batched paths only), which moves each projection closer to
+//! ggml's arithmetic; it is a deliberate approximation, not a parity gate.
 
 use crate::{
     olala::{
         OlalaConfig, geodesic::geodesic, mamba::mamba_forward, mamba::mamba_forward_batch,
-        moe::moe_forward, moe::moe_forward_batch, q8dots, state::OlalaState, tpa::tpa_forward,
+        moe::moe_forward, moe::moe_forward_batch, state::OlalaState, tpa::tpa_forward,
         tpa::tpa_forward_batch, util,
     },
     quant::{self, GgmlType},
@@ -362,20 +360,6 @@ fn matvec2_reuse(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Result<Vec<f32>> {
     ensure!(cols % be == 0, "olala: output.weight row width {cols}");
     let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
     ensure!(raw.len() >= rows * rb, "olala: output.weight truncated");
-    if q8dots::enabled() && q8dots::head_mode().enabled() {
-        let y = match t.ty {
-            GgmlType::Q8_0 if q8dots::q8_0_enabled() => {
-                Some(q8dots::matvec_q8_0(raw, cols, rows, x, q8dots::head_mode()))
-            }
-            GgmlType::Q6K if q8dots::q6_k_enabled() => {
-                Some(q8dots::matvec_q6_k(raw, cols, rows, x))
-            }
-            _ => None,
-        };
-        if let Some(y) = y {
-            return Ok(y.map_err(anyhow::Error::msg)?);
-        }
-    }
     if util::fused_enabled() && util::fused_supported(t.ty) {
         return Ok((0..rows)
             .into_par_iter()
@@ -572,7 +556,7 @@ mod tests {
                     argmax(a),
                     argmax(b)
                 );
-                if strict || q8dots::enabled() {
+                if strict {
                     if cos < 0.999 {
                         bad.push(format!("{ref_path} token {t} cos {cos} < 0.999"));
                     }
@@ -586,8 +570,7 @@ mod tests {
                         ));
                     }
                 } else {
-                    // Diagnostic only: exact-dequant q8_0 dots drift; with
-                    // OLALA_Q8_DOTS=1 this becomes a strict parity gate.
+                    // Diagnostic only: exact-dequant q8_0 dots drift.
                     eprintln!(
                         "known q8 divergence at token {t}: cos {cos:.7} argmax {} / {}",
                         argmax(a),
@@ -663,7 +646,7 @@ mod tests {
             "{tag} worst block hidden cos {:.7} at block {} token {}",
             worst.0, worst.1, worst.2
         );
-        if strict || q8dots::enabled() {
+        if strict {
             assert!(worst.0 >= 0.997, "{tag} block hidden cos {worst:?} < 0.997");
         } else {
             eprintln!("known q8 hidden divergence: worst cos {:.7}", worst.0);
@@ -766,5 +749,44 @@ mod tests {
             checked = true;
         }
         assert!(checked, "skipping: no olala GGUF/greedy oracles installed");
+    }
+
+    /// KL harness: dump one next-token logits row per prompt position by
+    /// re-prefilling every prefix, so each step goes through the same batched
+    /// path as the benchmark. `OLALA_LOGITS_MODEL` and `OLALA_LOGITS_PROMPT`
+    /// (comma-separated ids) select the input, `OLALA_LOGITS_DIR` the output;
+    /// `step_NNN.bin` is `u32 n_vocab` followed by the f32 logits. Run with
+    /// `cargo test --release --no-default-features dump_step_logits -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dump_step_logits() {
+        let (Ok(model_path), Ok(dir), Ok(ids)) = (
+            std::env::var("OLALA_LOGITS_MODEL"),
+            std::env::var("OLALA_LOGITS_DIR"),
+            std::env::var("OLALA_LOGITS_PROMPT"),
+        ) else {
+            eprintln!("skipping: set OLALA_LOGITS_MODEL/DIR/PROMPT");
+            return;
+        };
+        let prompt: Vec<u32> = ids
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if prompt.is_empty() {
+            return;
+        }
+        let g = Gguf::open(&model_path).unwrap();
+        let model = Model::new(&g).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        for l in 1..=prompt.len() {
+            let mut st = OlalaState::new(model.config());
+            let logits = model.forward_prompt(&mut st, &prompt[..l]).unwrap();
+            let mut bytes = Vec::with_capacity(4 + 4 * logits.len());
+            bytes.extend_from_slice(&(logits.len() as u32).to_le_bytes());
+            for v in logits {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(format!("{dir}/step_{:03}.bin", l - 1), bytes).unwrap();
+        }
     }
 }

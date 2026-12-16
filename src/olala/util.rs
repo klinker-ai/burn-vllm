@@ -3,9 +3,11 @@
 //! Convention: GGUF `dims[0]` is contiguous, so a 2-D tensor with `dims = [cols,
 //! rows]` is row-major with `rows` output rows of `cols` elements. 3-D expert stacks
 //! have `dims = [cols, rows, n_expert]`; expert `e` occupies rows `e*rows..(e+1)*rows`.
-//! By default all dots are exact f32 dequant followed by a **single** f32
-//! accumulator per output row, matching the summation order used by the
-//! reference CPU port.
+//! Every dot is exact f32 dequant followed by a **single** f32 accumulator per
+//! output row, matching the summation order used by the reference CPU port -
+//! with one deliberate exception: on AArch64 the batched matvecs dot a
+//! quantized activation for Q8_0, Q6_K and Q5_K weights (see
+//! [`q8_batch_enabled`]), which changes the arithmetic for those types only.
 //!
 //! Fused dequant+dot is the default for F32/F16/BF16/Q8_0/Q6_K: it skips the
 //! dequant-to-scratch round trip without changing any rounding or summation
@@ -196,11 +198,35 @@ pub fn fast_enabled() -> bool {
     })
 }
 
-/// `OLALA_Q8_DOTS` is an independent accuracy experiment with known reference
-/// divergences; keep its diagnostics exactly as they were by leaving the dot
-/// kernel alone when that flag is on.
+/// The fast kernels are independent of the quantized-activation dots: a weight
+/// now picks its dot per type inside the same dispatch, so one tensor no longer
+/// turns the fused kernels off for the whole model.
 fn fast_active() -> bool {
-    fast_enabled() && !q8dots::enabled()
+    fast_enabled()
+}
+
+/// Batched paths whose weight dot uses a quantized activation: Q8_0 with
+/// Q8_0 blocks (32 elements, f16 scale, exactly ggml's `vec_dot_type`), Q5_K
+/// and Q6_K with Q8_K blocks (256 elements, f32 scale). The vector kernels
+/// behind them are AArch64-only, so other targets keep the exact path.
+fn q8_batch_enabled(ty: GgmlType, cols: usize) -> bool {
+    if !cfg!(target_arch = "aarch64") {
+        return false;
+    }
+    match ty {
+        GgmlType::Q8_0 => cols.is_multiple_of(32) && q8dots::q8_0_enabled(),
+        GgmlType::Q5K => cols.is_multiple_of(crate::q8k::QK_K) && q5_k_enabled(),
+        GgmlType::Q6K => cols.is_multiple_of(crate::q8k::QK_K) && q8dots::q6_k_enabled(),
+        _ => false,
+    }
+}
+
+/// `OLALA_Q8_DOTS_Q5K=0` keeps Q5_K on the exact f32 kernels for A/B. It only
+/// applies to the batched paths: the single-token row kernels are slower for
+/// Q5_K, so decode never takes it.
+fn q5_k_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q5K").as_deref() != Ok("0"))
 }
 
 /// `OLALA_NO_Q5K_NEON=1` (or `OLALA_Q5K_NEON=0`) keeps Q5_K on the exact scalar
@@ -614,91 +640,6 @@ fn check_row(t: &TensorInfo, cols: usize) -> Result<()> {
     Ok(())
 }
 
-/// With `OLALA_Q8_DOTS=1`, route a quantized weight through ggml's
-/// 8-bit-activation dot instead of exact f32 dequantization. F32/F16/BF16 and
-/// all other weights always take the exact path; when the gate is off this
-/// helper returns `None` before touching any bytes.
-fn q8_dot_row(
-    t: &TensorInfo,
-    raw: &[u8],
-    cols: usize,
-    rows: usize,
-    x: &[f32],
-) -> Result<Option<Vec<f32>>> {
-    if !q8dots::enabled() {
-        return Ok(None);
-    }
-    if let Ok(max) = std::env::var("OLALA_Q8_DOTS_MAX_LAYER")
-        && let Some(rest) = t.name.strip_prefix("blk.")
-        && let Some(n) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok())
-        && n > max.parse::<usize>().unwrap_or(usize::MAX)
-    {
-        return Ok(None);
-    }
-    // Diagnostics: keep the MoE router/latent bottleneck on exact f32 dequant.
-    if std::env::var("OLALA_Q8_DOTS_ROUTER_EXACT").is_ok()
-        && (t.name.contains("ffn_gate_inp") || t.name.contains("ffn_latent_down"))
-    {
-        return Ok(None);
-    }
-    let mut mode = q8dots::mode();
-    // Diagnostics: force the NEON dot for one projection family while the rest
-    // of the 2-D weights keep the selected mode.
-    if let Ok(split) = std::env::var("OLALA_Q8_DOTS_SPLIT") {
-        let family = match split.as_str() {
-            "mamba" => t.name.contains("ssm_") || t.name.contains("attn_output"),
-            "tpa" => t.name.contains("attn_") && !t.name.contains("attn_output"),
-            "moe" => t.name.contains("ffn_"),
-            _ => false,
-        };
-        if family {
-            mode = q8dots::Q8Dots::Neon;
-        }
-    }
-    let y = match t.ty {
-        GgmlType::Q8_0 if q8dots::q8_0_enabled() => q8dots::matvec_q8_0(raw, cols, rows, x, mode),
-        GgmlType::Q6K if q8dots::q6_k_enabled() => q8dots::matvec_q6_k(raw, cols, rows, x),
-        _ => return Ok(None),
-    }
-    .map_err(anyhow::Error::msg)?;
-    Ok(Some(y))
-}
-
-fn q8_dot_expert(
-    t: &TensorInfo,
-    raw: &[u8],
-    cols: usize,
-    rows: usize,
-    expert: usize,
-    x: &[f32],
-) -> Result<Option<Vec<f32>>> {
-    if !q8dots::enabled() {
-        return Ok(None);
-    }
-    if let Ok(max) = std::env::var("OLALA_Q8_DOTS_MAX_LAYER")
-        && let Some(rest) = t.name.strip_prefix("blk.")
-        && let Some(n) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok())
-        && n > max.parse::<usize>().unwrap_or(usize::MAX)
-    {
-        return Ok(None);
-    }
-    let mode = q8dots::expert_mode();
-    if !mode.enabled() {
-        return Ok(None);
-    }
-    let y = match t.ty {
-        GgmlType::Q8_0 if q8dots::q8_0_enabled() => {
-            q8dots::matvec_q8_0_expert(raw, cols, rows, expert, x, mode)
-        }
-        GgmlType::Q6K if q8dots::q6_k_enabled() => {
-            q8dots::matvec_q6_k_expert(raw, cols, rows, expert, x)
-        }
-        _ => return Ok(None),
-    }
-    .map_err(anyhow::Error::msg)?;
-    Ok(Some(y))
-}
-
 /// Dequantize one contiguous row (`dims[0]` elements) of a tensor, where `row`
 /// is flattened over `dims[1..]`.
 pub fn dequant_row(g: &Gguf, name: &str, row: usize) -> Result<Vec<f32>> {
@@ -756,9 +697,6 @@ fn matvec2_impl(g: &Gguf, name: &str, x: &[f32], fast: bool) -> Result<Vec<f32>>
     check_row(t, cols)?;
     let rb = t.ty.row_bytes(cols)?;
     let raw = g.bytes(t);
-    if let Some(y) = q8_dot_row(t, raw, cols, rows, x)? {
-        return Ok(y);
-    }
     if fused_enabled() && fused_supported(t.ty) {
         let dot = if fast { fused_dot_fast } else { fused_dot };
         // No scratch round trip; `with_min_len` amortizes Rayon scheduling over
@@ -811,9 +749,6 @@ fn matvec3_impl(g: &Gguf, name: &str, expert: usize, x: &[f32], fast: bool) -> R
     check_row(t, cols)?;
     let rb = t.ty.row_bytes(cols)?;
     let raw = g.bytes(t);
-    if let Some(y) = q8_dot_expert(t, raw, cols, rows, expert, x)? {
-        return Ok(y);
-    }
     let base = expert * rows * rb;
     if fused_enabled() && fused_supported(t.ty) {
         let dot = if fast { fused_dot_fast } else { fused_dot };
@@ -840,75 +775,116 @@ fn matvec3_impl(g: &Gguf, name: &str, expert: usize, x: &[f32], fast: bool) -> R
     Ok(out)
 }
 
-/// Pre-quantized activation for one batched dispatch. The experimental
-/// `OLALA_Q8_DOTS` path must quantize once per dispatch, not once per row.
+/// Pre-quantized activation for one batched dispatch, token-major: the blocks
+/// of token `t` start at `t * nb`. Q8_0 weights take Q8_0 blocks, Q5_K/Q6_K
+/// weights Q8_K blocks; everything else stays exact.
 enum ActPlan {
     Exact,
-    Q80(Vec<q8dots::Q80>, q8dots::Q8Dots),
-    Q8K(Vec<crate::q8k::Q8K>, bool),
+    Q80(Vec<q8dots::Q80>),
+    Q8K(Vec<crate::q8k::Q8K>),
 }
 
-fn make_act_plan(ty: GgmlType, x: &[f32]) -> Result<ActPlan> {
-    if ty == GgmlType::Q8_0 && q8dots::q8_0_enabled() {
-        let mode = q8dots::mode();
-        return Ok(ActPlan::Q80(
-            q8dots::quantize_activation_q8_0(x, mode).map_err(anyhow::Error::msg)?,
-            mode,
-        ));
+impl ActPlan {
+    fn new(ty: GgmlType, xs: &[&[f32]], fast: bool) -> Result<Self> {
+        let cols = xs.first().map_or(0, |x| x.len());
+        if !fast || !q8_batch_enabled(ty, cols) {
+            return Ok(Self::Exact);
+        }
+        // One quantization per token, spread over the pool: at prefill widths
+        // it is a measurable serial section in front of the row loop.
+        match ty {
+            GgmlType::Q8_0 => {
+                let per: Vec<Vec<q8dots::Q80>> = xs
+                    .par_iter()
+                    .map(|x| {
+                        q8dots::quantize_activation_q8_0(x, q8dots::Q8Dots::Neon)
+                            .map_err(anyhow::Error::msg)
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(Self::Q80(per.concat()))
+            }
+            GgmlType::Q5K | GgmlType::Q6K => {
+                let per: Vec<Vec<crate::q8k::Q8K>> = xs
+                    .par_iter()
+                    .map(|x| crate::q8k::quantize_q8_k_blocks(x))
+                    .collect::<Result<_>>()?;
+                Ok(Self::Q8K(per.concat()))
+            }
+            _ => Ok(Self::Exact),
+        }
     }
-    if ty == GgmlType::Q6K && q8dots::q6_k_enabled() {
-        return Ok(ActPlan::Q8K(
-            q8dots::quantize_activation_q8_k(x).map_err(anyhow::Error::msg)?,
-            q8dots::q6_k_scalar_enabled(),
-        ));
+
+    fn quantized(&self) -> bool {
+        !matches!(self, Self::Exact)
     }
-    Ok(ActPlan::Exact)
+
+    /// Activation blocks per token in this plan.
+    fn nb(&self, cols: usize) -> usize {
+        match self {
+            Self::Q80(_) => cols / 32,
+            Self::Q8K(_) => cols / crate::q8k::QK_K,
+            Self::Exact => 0,
+        }
+    }
+
+    /// Dot tokens `t0..t1` of one weight row of type `ty` into `out[..t1 - t0]`.
+    /// `scratch` needs `8 * (t1 - t0)` floats for the K-quant kernels.
+    fn dot(
+        &self,
+        ty: GgmlType,
+        src: &[u8],
+        cols: usize,
+        t0: usize,
+        t1: usize,
+        out: &mut [f32],
+        scratch: &mut [f32],
+    ) {
+        let nb = self.nb(cols);
+        let n = t1 - t0;
+        match self {
+            Self::Q80(q) => q8dots::dot_q8_0_q8_0_multi(src, &q[t0 * nb..t1 * nb], n, out),
+            Self::Q8K(q) => match ty {
+                GgmlType::Q5K => {
+                    crate::q8k::dot_q5_k_q8_k_row_multi_vdot(src, &q[t0 * nb..t1 * nb], n, out)
+                        .expect("olala: Q5_K multi-row dot")
+                }
+                GgmlType::Q6K => {
+                    crate::q8k::dot_q6_k_q8_k_row_multi(src, &q[t0 * nb..t1 * nb], n, out, scratch)
+                        .expect("olala: Q6_K multi-row dot")
+                }
+                _ => unreachable!("olala: Q8_K plan for {ty:?}"),
+            },
+            Self::Exact => unreachable!("olala: exact plan has no quantized dot"),
+        }
+    }
 }
 
-fn batched_dot(
-    plan: &ActPlan,
+/// One row of a batched exact matvec: the fused kernel, or dequant-to-scratch
+/// plus the reference dot for types without one.
+fn batched_dot_exact(
     ty: GgmlType,
     src: &[u8],
     x: &[f32],
     fast: bool,
     scratch: &mut Vec<f32>,
 ) -> f32 {
-    match plan {
-        ActPlan::Exact => {
-            if fused_enabled() && fused_supported(ty) {
-                if fast {
-                    fused_dot_fast(ty, src, x)
-                } else {
-                    fused_dot(ty, src, x)
-                }
-            } else {
-                let cols = x.len();
-                if scratch.len() < cols {
-                    scratch.resize(cols, 0.0);
-                }
-                quant::dequant(ty, src, &mut scratch[..cols]);
-                dot_exact(&scratch[..cols], x)
-            }
+    if fused_enabled() && fused_supported(ty) {
+        if fast {
+            fused_dot_fast(ty, src, x)
+        } else {
+            fused_dot(ty, src, x)
         }
-        ActPlan::Q80(q, mode) => q8dots::dot_q8_0(src, q, *mode).expect("olala: batched Q8_0 dot"),
-        ActPlan::Q8K(q, scalar) => {
-            let mut sum = 0.0f32;
-            for (b, qb) in src.chunks_exact(210).zip(q) {
-                sum += if *scalar {
-                    crate::q8k::dot_q6_k_q8_k_scalar(b, qb)
-                } else {
-                    crate::q8k::dot_q6_k_q8_k_neon(b, qb)
-                }
-                .expect("olala: batched Q6_K dot");
-            }
-            sum
+    } else {
+        let cols = x.len();
+        if scratch.len() < cols {
+            scratch.resize(cols, 0.0);
         }
+        quant::dequant(ty, src, &mut scratch[..cols]);
+        dot_exact(&scratch[..cols], x)
     }
 }
 
 /// Batch several 2-D matvecs that share the same input into ONE Rayon dispatch.
-/// Returns `None` when the experimental `OLALA_Q8_DOTS` path is active (its
-/// per-tensor handling is not batched), so callers fall back to `matvec2`.
 /// Row order, per-row kernel selection and collection order match `matvec2`
 /// exactly, so results are bit-identical to separate calls.
 pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Vec<f32>>>> {
@@ -932,7 +908,7 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
         ensure!(cols == x.len(), "olala: {name}: {cols} cols vs {}", x.len());
         check_row(t, cols)?;
         let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
-        plans.push((t.ty, g.bytes(t), rows, rb, make_act_plan(t.ty, x)?));
+        plans.push((t.ty, g.bytes(t), rows, rb));
         total += rows;
         starts.push(total);
     }
@@ -942,10 +918,10 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
         .with_min_len(rayon_min_len())
         .map_init(Vec::new, |scratch, global| {
             let i = starts.partition_point(|&s| s <= global) - 1;
-            let (ty, raw, _rows, rb, act) = &plans[i];
+            let (ty, raw, _rows, rb) = &plans[i];
             let r = global - starts[i];
             let src = &raw[r * rb..(r + 1) * rb];
-            batched_dot(act, *ty, src, x, fast, scratch)
+            batched_dot_exact(*ty, src, x, fast, scratch)
         })
         .collect();
 
@@ -958,8 +934,8 @@ pub fn matvec2_many(g: &Gguf, names: &[&str], x: &[f32]) -> Result<Option<Vec<Ve
 
 /// Batch `matvec3` over several experts of one 3-D stack in ONE Rayon dispatch.
 /// `xs[ei]` is the input for `experts[ei]` (pass the same slice repeatedly when
-/// every expert shares one input). Returns `None` when `OLALA_Q8_DOTS` is
-/// active. Results are bit-identical to separate `matvec3` calls.
+/// every expert shares one input). Results are bit-identical to separate
+/// `matvec3` calls on the exact path.
 pub fn matvec3_many(
     g: &Gguf,
     name: &str,
@@ -991,10 +967,6 @@ pub fn matvec3_many(
     }
     check_row(t, cols)?;
     let fast = fast_active();
-    let plans = xs
-        .iter()
-        .map(|xi| make_act_plan(t.ty, xi))
-        .collect::<Result<Vec<_>>>()?;
     let total = experts.len() * rows;
     let values: Vec<f32> = (0..total)
         .into_par_iter()
@@ -1004,7 +976,7 @@ pub fn matvec3_many(
             let r = global % rows;
             let base = experts[ei] * per;
             let src = &raw[base + r * rb..base + (r + 1) * rb];
-            batched_dot(&plans[ei], t.ty, src, xs[ei], fast, scratch)
+            batched_dot_exact(t.ty, src, xs[ei], fast, scratch)
         })
         .collect();
     Ok(Some(
@@ -1154,14 +1126,15 @@ fn dot_tail_packed(w: &[f32], x: &[f32], tn: usize, out: &mut [f32], t0: usize) 
     }
 }
 
-/// Batch `matvec2` over several inputs of the same weight: `out[t]` is
-/// bit-identical to `matvec2(g, name, xs[t])` except for Q5_K, whose per-token
-/// NEON kernel is not (the batch keeps the exact path). One Rayon dispatch
+/// Batch `matvec2` over several inputs of the same weight: one Rayon dispatch
 /// covers every row, and each row is dequantized/decoded once for the whole
-/// token batch. Returns `None` when the experimental `OLALA_Q8_DOTS` path is
-/// active.
+/// token batch. On AArch64, Q8_0, Q6_K and Q5_K quantize each token's
+/// activation once and dot the shared weight row against all of them; their
+/// results are close to, not bit-identical to, per-token `matvec2`. Every
+/// other type keeps the exact path and is bit-identical to separate calls
+/// (Q5_K's per-token NEON kernel is the one exception there).
 pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<Vec<f32>>>> {
-    if xs.is_empty() || q8dots::enabled() {
+    if xs.is_empty() {
         return Ok(None);
     }
     let t = g.tensor(name)?;
@@ -1180,6 +1153,30 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
     let raw = g.bytes(t);
     let fast = fast_active();
     let n = xs.len();
+    if fast && q8_batch_enabled(t.ty, cols) {
+        let plan = ActPlan::new(t.ty, xs, true)?;
+        let per_row: Vec<Vec<f32>> = (0..rows.div_ceil(ROW_BLK))
+            .into_par_iter()
+            .map_init(
+                || vec![0.0f32; 8 * TOK_TASK],
+                |scratch, grp| {
+                    let mut vals = vec![0.0f32; ROW_BLK * n];
+                    let r0 = grp * ROW_BLK;
+                    let rn = ROW_BLK.min(rows - r0);
+                    for i in 0..rn {
+                        let src = &raw[(r0 + i) * rb..(r0 + i + 1) * rb];
+                        let out = &mut vals[i * n..(i + 1) * n];
+                        for t0 in (0..n).step_by(TOK_TASK) {
+                            let t1 = (t0 + TOK_TASK).min(n);
+                            plan.dot(t.ty, src, cols, t0, t1, &mut out[t0..t1], scratch);
+                        }
+                    }
+                    vals
+                },
+            )
+            .collect();
+        return Ok(Some(untranspose_rows(&per_row, rows, n)));
+    }
     // The exact path shares the decoded row across tokens; pack the activations
     // once so its weight stream stays contiguous per token block.
     let share_row = can_share_row(fast, t.ty);
@@ -1249,6 +1246,11 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
             },
         )
         .collect();
+    Ok(Some(untranspose_rows(&per_row, rows, n)))
+}
+
+/// `per_row[grp][i * n + t]` (row-group-major, token-minor) -> `out[t][row]`.
+fn untranspose_rows(per_row: &[Vec<f32>], rows: usize, n: usize) -> Vec<Vec<f32>> {
     let mut out = vec![vec![0.0f32; rows]; n];
     out.par_iter_mut().enumerate().for_each(|(t, o)| {
         for (grp, vals) in per_row.iter().enumerate() {
@@ -1259,21 +1261,23 @@ pub fn matvec2_batch(g: &Gguf, name: &str, xs: &[&[f32]]) -> Result<Option<Vec<V
             }
         }
     });
-    Ok(Some(out))
+    out
 }
 
 /// Batch `matvec3` over `(expert, input)` pairs, grouping the pairs of one
-/// expert so its weight rows are decoded once and shared. `out[i]` is
-/// bit-identical to `matvec3(g, name, experts[i], xs[i])` except for Q5_K,
-/// whose per-token NEON kernel is not (the batch keeps the exact path). Returns
-/// `None` when `OLALA_Q8_DOTS` is active.
+/// expert so its weight rows are decoded once and shared. On AArch64, Q8_0,
+/// Q6_K and Q5_K quantize each group's activations once and dot the shared
+/// weight rows against all of them; their results are close to, not
+/// bit-identical to, per-pair `matvec3`. Every other type keeps the exact path
+/// and is bit-identical to separate calls (Q5_K's per-token NEON kernel is the
+/// one exception there).
 pub fn matvec3_batch(
     g: &Gguf,
     name: &str,
     experts: &[usize],
     xs: &[&[f32]],
 ) -> Result<Option<Vec<Vec<f32>>>> {
-    if experts.is_empty() || q8dots::enabled() {
+    if experts.is_empty() {
         return Ok(None);
     }
     ensure!(
@@ -1322,9 +1326,22 @@ pub fn matvec3_batch(
         }
     }
     let share_row = can_share_row(fast, t.ty);
+    let use_q8 = fast && q8_batch_enabled(t.ty, cols);
+    // Q8 path: quantize each expert group's tokens once, token-major.
+    let qps: Vec<ActPlan> = if use_q8 {
+        groups
+            .iter()
+            .map(|(_, ids)| {
+                let gx: Vec<&[f32]> = ids.iter().map(|&i| xs[i]).collect();
+                ActPlan::new(t.ty, &gx, true)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     // Exact path: a group's tokens all use the same rows, so pack their
     // activations once per group and stream each decoded row block past them.
-    let xps: Vec<Vec<f32>> = if share_row {
+    let xps: Vec<Vec<f32>> = if share_row && !use_q8 {
         groups
             .iter()
             .map(|(_, ids)| {
@@ -1345,7 +1362,25 @@ pub fn matvec3_batch(
             let nids = ids.len();
             let base = expert * per + r0 * rb;
             let mut vals = vec![0.0f32; rn * nids];
-            if share_row {
+            if use_q8 {
+                let plan = &qps[gi];
+                let mut scratch = vec![0.0f32; 8 * TOK_TASK];
+                for t0 in (0..nids).step_by(TOK_TASK) {
+                    let t1 = (t0 + TOK_TASK).min(nids);
+                    for i in 0..rn {
+                        let start = base + i * rb;
+                        plan.dot(
+                            t.ty,
+                            &raw[start..start + rb],
+                            cols,
+                            t0,
+                            t1,
+                            &mut vals[i * nids + t0..i * nids + t1],
+                            &mut scratch,
+                        );
+                    }
+                }
+            } else if share_row {
                 let xp = &xps[gi];
                 let mut scratch = vec![0.0f32; ROW_BLK * cols];
                 let mut i = 0;
@@ -1457,6 +1492,37 @@ mod tests {
         }
     }
 
+    /// Quantized-activation dots change the arithmetic on purpose: compare by
+    /// cosine and relative L2 drift instead of bits.
+    fn assert_close(got: &[f32], want: &[f32], what: &str) {
+        assert_close_with(got, want, what, 0.999, 5e-2);
+    }
+
+    /// Q8_0 activation blocks are only 32 wide with an f16 scale, so a 384-wide
+    /// latent with outliers drifts more than the K-quant paths; this is the one
+    /// case that needs the looser bound.
+    fn assert_close_q80(got: &[f32], want: &[f32], what: &str) {
+        assert_close_with(got, want, what, 0.995, 1e-1);
+    }
+
+    fn assert_close_with(got: &[f32], want: &[f32], what: &str, min_cos: f64, max_rel: f64) {
+        assert_eq!(got.len(), want.len());
+        let (mut dd, mut aa, mut bb, mut ab) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in got.iter().zip(want) {
+            let (a, b) = (a as f64, b as f64);
+            dd += (a - b) * (a - b);
+            aa += a * a;
+            bb += b * b;
+            ab += a * b;
+        }
+        let rel = (dd / bb.max(1e-30)).sqrt();
+        let cos = ab / (aa * bb).sqrt().max(1e-30);
+        assert!(
+            cos >= min_cos && rel < max_rel,
+            "{what}: cos {cos:.6} rel_l2 {rel:.3e}"
+        );
+    }
+
     #[test]
     fn parallel_matvec_is_bit_identical_to_serial() {
         let paths = [
@@ -1475,11 +1541,6 @@ mod tests {
             let t = g.tensor(name).unwrap();
             let cols = t.dims[0] as usize;
             let rows = t.dims[1] as usize;
-            // With the opt-in quantized dot enabled this row takes a different
-            // (non-exact) kernel; compare only the exact dequant + f32 dot path.
-            if q8dots::enabled() && matches!(t.ty, GgmlType::Q8_0 | GgmlType::Q6K) {
-                continue;
-            }
             let x: Vec<f32> = (0..cols).map(|i| ((i % 17) as f32 - 8.0) * 0.125).collect();
             let want = serial_rows(t.ty, g.bytes(t), cols, rows, 0, &x);
             assert_bits_eq(&matvec2_impl(&g, name, &x, false).unwrap(), &want);
@@ -1487,9 +1548,6 @@ mod tests {
 
             let name = "blk.0.ffn_up_exps.weight";
             let t = g.tensor(name).unwrap();
-            if q8dots::enabled() && matches!(t.ty, GgmlType::Q8_0 | GgmlType::Q6K) {
-                continue;
-            }
             let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
             let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
             let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
@@ -1506,11 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_matvec_is_bit_identical_to_per_token() {
-        if q8dots::enabled() {
-            eprintln!("skipping: OLALA_Q8_DOTS is not batched");
-            return;
-        }
+    fn batched_matvec_matches_per_token() {
         let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-bf16.gguf");
         if !path.exists() {
             eprintln!("skipping: pinned GGUF not present");
@@ -1534,10 +1588,15 @@ mod tests {
                 })
                 .collect();
             let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let ty = g.tensor(name).unwrap().ty;
             let got = matvec2_batch(&g, name, &refs).unwrap().unwrap();
             for (k, x) in xs.iter().enumerate() {
                 let want = matvec2(&g, name, x).unwrap();
-                assert_bits_eq(&got[k], &want);
+                if q8_batch_enabled(ty, cols) {
+                    assert_close(&got[k], &want, name);
+                } else {
+                    assert_bits_eq(&got[k], &want);
+                }
             }
         }
 
@@ -1552,10 +1611,15 @@ mod tests {
             .collect();
         let experts = [3usize, 0, 3, 1, 0, 3, 0, 1, 3, 0];
         let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+        let ty = g.tensor(name).unwrap().ty;
         let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
         for i in 0..experts.len() {
             let want = matvec3(&g, name, experts[i], &xs[i]).unwrap();
-            assert_bits_eq(&got[i], &want);
+            if q8_batch_enabled(ty, cols) {
+                assert_close(&got[i], &want, name);
+            } else {
+                assert_bits_eq(&got[i], &want);
+            }
         }
 
         // Q5_K is outside the NEON fast set, so the exact path shares each
@@ -1588,7 +1652,66 @@ mod tests {
         let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
         for i in 0..n {
             let want = serial_rows(t.ty, g.bytes(t), cols, rows, experts[i] * rows * rb, &xs[i]);
-            assert_bits_eq(&got[i], &want);
+            if q8_batch_enabled(t.ty, cols) {
+                assert_close(&got[i], &want, name);
+            } else {
+                assert_bits_eq(&got[i], &want);
+            }
+        }
+
+        // The Q8_0 expert stack and the Q6_K 2-D weight take the quantized
+        // batch paths when their opt-in switches are set; pin both against the
+        // exact rows then.
+        if cfg!(target_arch = "aarch64") {
+            let name = "blk.0.ffn_up_exps.weight";
+            let t = g.tensor(name).unwrap();
+            assert_eq!(t.ty, GgmlType::Q8_0);
+            let (cols, rows, n_exp) = (t.dims[0] as usize, t.dims[1] as usize, t.dims[2] as usize);
+            let rb = t.ty.row_bytes(cols).expect("olala: row_bytes");
+            let n = 10usize;
+            let xs: Vec<Vec<f32>> = (0..n)
+                .map(|k| {
+                    (0..cols)
+                        .map(|i| ((i + 3 * k) % 17) as f32 * 0.125 - 1.0)
+                        .collect()
+                })
+                .collect();
+            let experts: Vec<usize> = (0..n).map(|i| (i * 37) % n_exp).collect();
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            if q8_batch_enabled(t.ty, cols) {
+                let got = matvec3_batch(&g, name, &experts, &refs).unwrap().unwrap();
+                for i in 0..n {
+                    let want =
+                        serial_rows(t.ty, g.bytes(t), cols, rows, experts[i] * rows * rb, &xs[i]);
+                    assert_close_q80(&got[i], &want, name);
+                }
+            } else {
+                eprintln!("skipping: Q8_0 batch path disabled (set OLALA_Q8_DOTS_Q80=1)");
+            }
+
+            let name = "blk.0.ffn_down_shexp.weight";
+            let t = g.tensor(name).unwrap();
+            assert_eq!(t.ty, GgmlType::Q6K);
+            let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+            let xs: Vec<Vec<f32>> = (0..9)
+                .map(|k| {
+                    (0..cols)
+                        .map(|i| ((i + 5 * k) % 13) as f32 * 0.0625 - 0.25)
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            if q8_batch_enabled(t.ty, cols) {
+                let got = matvec2_batch(&g, name, &refs).unwrap().unwrap();
+                for (k, x) in xs.iter().enumerate() {
+                    let want = serial_rows(t.ty, g.bytes(t), cols, rows, 0, x);
+                    assert_close(&got[k], &want, name);
+                }
+            } else {
+                eprintln!("skipping: Q6_K batch path disabled (set OLALA_Q8_DOTS_Q6K=1)");
+            }
+        } else {
+            eprintln!("skipping: quantized batch dots are AArch64-only");
         }
     }
 
@@ -1610,15 +1733,11 @@ mod tests {
         assert!(rel < 1e-5, "Q5K per-token relative drift: {rel:.3e}");
     }
 
-    /// Q5_K is the exception to the batch's bit-identity: the batch shares the
-    /// decoded row through the exact path, while the per-token kernel may be
-    /// NEON. Pin both halves of that relationship on one pinned tensor.
+    /// Pin Q5_K's two approximations on one pinned tensor: the batched path
+    /// (Q8_K activation, or exact when disabled) against the exact dequant
+    /// rows, and the per-token fused NEON kernel against the same exact rows.
     #[test]
-    fn q5k_batch_is_exact_and_per_token_is_close() {
-        if q8dots::enabled() {
-            eprintln!("skipping: OLALA_Q8_DOTS is not batched");
-            return;
-        }
+    fn q5k_batch_matches_exact_and_per_token_is_close() {
         let path = Path::new("/mnt/models/olala-v1-mini/Olala-v1.0-mini-7A1B-q5_k_m.gguf");
         if !path.exists() {
             eprintln!("skipping: pinned Q5_K GGUF not present");
@@ -1640,7 +1759,11 @@ mod tests {
         let got = matvec2_batch(&g, name, &refs).unwrap().unwrap();
         for (k, x) in xs.iter().enumerate() {
             let exact = serial_rows(t.ty, g.bytes(t), cols, rows, 0, x);
-            assert_bits_eq(&got[k], &exact);
+            if q8_batch_enabled(t.ty, cols) {
+                assert_close(&got[k], &exact, name);
+            } else {
+                assert_bits_eq(&got[k], &exact);
+            }
             assert_q5k_close(&exact, &matvec2(&g, name, x).unwrap());
         }
     }

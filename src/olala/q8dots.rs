@@ -1,27 +1,22 @@
-//! ggml-style quantized-activation dots for Olala's quantized weight rows.
+//! Quantized-activation dots for Olala's Q8_0 and Q6_K weight rows.
 //!
 //! `ggml_mul_mat` converts its F32 activation row to the weight's `vec_dot_type`
-//! before calling the kernel: Q8_0 weights use 32-element Q8_0 blocks with an
-//! fp16 block scale, Q6_K weights use 256-element Q8_K blocks with an fp32
-//! scale. The dot then accumulates integer products per block, not dequantized
-//! f32 products. This module reproduces both paths on top of the byte-exact
-//! Q8_K quantizer in [`crate::q8k`].
+//! before calling the kernel: Q8_0 weights take 32-element Q8_0 blocks (fp16
+//! scale), Q6_K weights take 256-element Q8_K blocks (fp32 scale, the
+//! byte-exact quantizer in [`crate::q8k`]). We quantize the activation once per
+//! matvec call and dot it against the weight row: the weight is dequantized
+//! exactly, the products run over ascending k and each output keeps one f32
+//! accumulator fed by exact integer block dots.
 //!
-//! The path is opt-in via `OLALA_Q8_DOTS` (unset/0 keeps the exact
-//! dequantize-then-f32-dot path in `util.rs` untouched). `1` selects ggml's
-//! portable `*_generic` kernels (with ARM NEON's scalar Q6_K accumulation);
-//! `neon`, `avx2`, `lanes4`/`lanes8` are A/B variants used during parity work.
-//!
-//! Status: with `OLALA_Q8_DOTS=neon` the Q8_0 dot is a bit-exact transcription
-//! of ggml's aarch64 nrc=1 kernel (goldens in the tests) and activations are
-//! quantized once per batched dispatch. It restores both logit argmaxes and
-//! matches the oracle for the first 16 tokens of the q8_0-safe2 probe, but
-//! token-0 cosine is 0.9980 (below the strict 0.999 gate) and it is ~1.5x
-//! slower than the default fused-f32 path, so it remains opt-in.
+//! The Q8_0 golden dot variants below (ggml's `generic`, `avx2`, `neon` and
+//! lane-shape transcriptions) are kept as the reference for the block math and
+//! its tests. `OLALA_Q8_DOTS_Q80=1` / `OLALA_Q8_DOTS_Q6K=1` opt one weight
+//! family into the quantized activation dot for experiments (both are off by
+//! default; Q5_K is on by default in the batched paths); there is no global
+//! switch.
 
-use crate::{olala::util::rayon_min_len, q8k};
+use crate::q8k;
 use half::f16;
-use rayon::prelude::*;
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 use std::sync::OnceLock;
@@ -45,105 +40,18 @@ pub enum Q8Dots {
     Lanes8,
 }
 
-impl Q8Dots {
-    pub fn enabled(self) -> bool {
-        self != Self::Off
-    }
-}
-
-/// Parse an `OLALA_Q8_DOTS*` value: `0` (default) = off, `1` = the ggml kernel
-/// for this host (ARM NEON dotprod here), `2` = generic portable, `3` = x86
-/// AVX2, `5` = NEON activation bytes with the generic dot.
-pub fn parse_mode(s: &str) -> Q8Dots {
-    match s {
-        "1" | "true" | "generic" => Q8Dots::Generic,
-        "neon" => {
-            if cfg!(target_arch = "aarch64") {
-                Q8Dots::Neon
-            } else {
-                Q8Dots::Avx2
-            }
-        }
-        "2" => Q8Dots::Generic,
-        "3" | "avx2" => Q8Dots::Avx2,
-        "4" => Q8Dots::Neon,
-        "5" | "neon-generic" => Q8Dots::NeonGenericDot,
-        "6" | "lanes4" => Q8Dots::Lanes4,
-        "7" | "lanes8" => Q8Dots::Lanes8,
-        _ => Q8Dots::Off,
-    }
-}
-
-pub fn mode() -> Q8Dots {
-    static MODE: OnceLock<Q8Dots> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        std::env::var("OLALA_Q8_DOTS")
-            .as_deref()
-            .map(parse_mode)
-            .unwrap_or(Q8Dots::Off)
-    })
-}
-
-/// Optional per-head override (`OLALA_Q8_DOTS_HEAD`) for A/B checks of the
-/// 151936-row output projection.
-pub fn head_mode() -> Q8Dots {
-    static HEAD: OnceLock<Q8Dots> = OnceLock::new();
-    *HEAD.get_or_init(|| {
-        std::env::var("OLALA_Q8_DOTS_HEAD")
-            .map(|s| parse_mode(&s))
-            .unwrap_or_else(|_| mode())
-    })
-}
-
-/// Optional override for the 3-D expert stacks (`ggml_mul_mat_id`).
-pub fn expert_mode() -> Q8Dots {
-    static EXPERTS: OnceLock<Q8Dots> = OnceLock::new();
-    *EXPERTS.get_or_init(|| {
-        std::env::var("OLALA_Q8_DOTS_EXPERTS")
-            .map(|s| parse_mode(&s))
-            .unwrap_or_else(|_| mode())
-    })
-}
-
-pub fn enabled() -> bool {
-    mode().enabled()
-}
-
-/// Diagnostics: allow routing only one weight family through the ggml dot
-/// while the other stays on exact dequant (both default to on when gated).
+/// Per-weight-family opt-in for experiments: Q8_0 and Q6_K activation dots are
+/// off by default because they measured neutral in prefill while carrying real
+/// numeric drift; `OLALA_Q8_DOTS_Q80=1` / `OLALA_Q8_DOTS_Q6K=1` turn one family
+/// on without touching the other. Q5_K is on by default in the batched paths.
 pub fn q8_0_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled() && std::env::var("OLALA_Q8_DOTS_Q80").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q80").as_deref() == Ok("1"))
 }
 
 pub fn q6_k_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled() && std::env::var("OLALA_Q8_DOTS_Q6K").as_deref() != Ok("0"))
-}
-
-/// Use the scalar Q6_K dot instead of the ggml-exact ARM NEON nrc=1 kernel.
-/// Default off (NEON on aarch64, scalar fallback elsewhere); `=1` forces scalar.
-pub fn q6_k_scalar_enabled() -> bool {
-    static SCALAR: OnceLock<bool> = OnceLock::new();
-    *SCALAR.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q6K_SCALAR").as_deref() == Ok("1"))
-}
-
-/// Diagnostic: ggml's `ggml_cpu_bf16_to_fp32` widens BF16 activations by
-/// truncating the low 16 f32 mantissa bits before quantizing to Q8_0/Q8_K.
-fn bf16_activations() -> bool {
-    static BF16: OnceLock<bool> = OnceLock::new();
-    *BF16.get_or_init(|| std::env::var("OLALA_Q8_DOTS_ACT_BF16").as_deref() == Ok("1"))
-}
-
-fn maybe_bf16(x: &[f32]) -> std::borrow::Cow<'_, [f32]> {
-    if !bf16_activations() {
-        return std::borrow::Cow::Borrowed(x);
-    }
-    std::borrow::Cow::Owned(
-        x.iter()
-            .map(|&v| f32::from_bits(v.to_bits() & 0xffff_0000))
-            .collect(),
-    )
+    *ENABLED.get_or_init(|| std::env::var("OLALA_Q8_DOTS_Q6K").as_deref() == Ok("1"))
 }
 
 /// One ggml `block_q8_0`: f16 scale followed by 32 signed quants.
@@ -218,16 +126,9 @@ fn f16_at(b: &[u8], off: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[off], b[off + 1]])).to_f32()
 }
 
-/// Quantize an activation row exactly as ggml does for Q8_0 weights, applying
-/// the optional BF16-truncation diagnostic. Exposed so batched matvecs can
-/// quantize once per dispatch instead of once per tensor.
+/// Quantize an activation row exactly as ggml does for Q8_0 weights.
 pub fn quantize_activation_q8_0(x: &[f32], mode: Q8Dots) -> Result<Vec<Q80>, String> {
-    quantize_q8_0_row(&maybe_bf16(x), mode)
-}
-
-/// Quantize an activation row into ggml Q8_K blocks for Q6_K weights.
-pub fn quantize_activation_q8_k(x: &[f32]) -> Result<Vec<q8k::Q8K>, String> {
-    q8k::quantize_q8_k_blocks(&maybe_bf16(x)).map_err(|e| e.to_string())
+    quantize_q8_0_row(x, mode)
 }
 
 /// One Q8_0 weight row (raw 34-byte blocks) times a pre-quantized activation
@@ -462,125 +363,55 @@ pub fn dot_q8_0(w: &[u8], q: &[Q80], mode: Q8Dots) -> Result<f32, String> {
     }
 }
 
-/// `y = W x` for a raw Q8_0 row-major matrix (`rows` rows of `cols` elements).
-pub fn matvec_q8_0(
-    raw: &[u8],
-    cols: usize,
-    rows: usize,
-    x: &[f32],
-    mode: Q8Dots,
-) -> Result<Vec<f32>, String> {
-    if cols != x.len() {
-        return Err(format!("Q8_0 matvec: {cols} cols vs {} input", x.len()));
+/// One Q8_0 weight row dotted against `n` token-major Q8_0 activation rows
+/// (`q[t * nb + b]` is token `t`'s block `b`). Each token keeps one f32
+/// accumulator fed in ascending block order; the int8 products are exact.
+pub fn dot_q8_0_q8_0_multi(w: &[u8], q: &[Q80], n: usize, out: &mut [f32]) {
+    assert!(n > 0 && q.len().is_multiple_of(n) && out.len() >= n);
+    let nb = q.len() / n;
+    assert_eq!(w.len() / 34, nb, "Q8_0 row vs Q8_0 activation width");
+    out[..n].fill(0.0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: dotprod was detected; block counts were checked above, so
+            // every load stays inside the row and activation slices.
+            unsafe { dot_q8_0_q8_0_multi_neon(w, q, n, nb, out) };
+            return;
+        }
     }
-    let rb = cols / 32 * 34;
-    if raw.len() < rows * rb {
-        return Err(format!("Q8_0 matvec: truncated weight ({})", raw.len()));
-    }
-    let q = quantize_q8_0_row(&maybe_bf16(x), mode)?;
-    (0..rows)
-        .into_par_iter()
-        .with_min_len(rayon_min_len())
-        .map(|r| dot_q8_0(&raw[r * rb..(r + 1) * rb], &q, mode))
-        .collect()
-}
-
-/// `y = W[e] x` for a raw Q8_0 expert stack `[cols, rows, experts]`.
-pub fn matvec_q8_0_expert(
-    raw: &[u8],
-    cols: usize,
-    rows: usize,
-    expert: usize,
-    x: &[f32],
-    mode: Q8Dots,
-) -> Result<Vec<f32>, String> {
-    if cols != x.len() {
-        return Err(format!(
-            "Q8_0 expert matvec: {cols} cols vs {} input",
-            x.len()
-        ));
-    }
-    let rb = cols / 32 * 34;
-    if raw.len() < (expert + 1) * rows * rb {
-        return Err("Q8_0 expert matvec: truncated weight".into());
-    }
-    let q = quantize_q8_0_row(&maybe_bf16(x), mode)?;
-    let base = expert * rows * rb;
-    (0..rows)
-        .into_par_iter()
-        .with_min_len(rayon_min_len())
-        .map(|r| dot_q8_0(&raw[base + r * rb..base + (r + 1) * rb], &q, mode))
-        .collect()
-}
-
-/// `y = W x` for a raw Q6_K row-major matrix. Activations are quantized to
-/// Q8_K exactly as ggml's `quantize_row_q8_K` does; each 256-element block is
-/// dotted with the byte-exact generic `ggml_vec_dot_q6_K_q8_K_generic` kernel.
-pub fn matvec_q6_k(raw: &[u8], cols: usize, rows: usize, x: &[f32]) -> Result<Vec<f32>, String> {
-    if cols != x.len() {
-        return Err(format!("Q6_K matvec: {cols} cols vs {} input", x.len()));
-    }
-    let rb = cols / 256 * 210;
-    if raw.len() < rows * rb {
-        return Err(format!("Q6_K matvec: truncated weight ({})", raw.len()));
-    }
-    let q = q8k::quantize_q8_k_blocks(&maybe_bf16(x)).map_err(|e| e.to_string())?;
-    (0..rows)
-        .into_par_iter()
-        .with_min_len(rayon_min_len())
-        .map(|r| {
-            let row = &raw[r * rb..(r + 1) * rb];
-            let mut sum = 0.0f32;
-            for (b, qb) in row.chunks_exact(210).zip(&q) {
-                sum += if q6_k_scalar_enabled() {
-                    q8k::dot_q6_k_q8_k_scalar(b, qb)
-                } else {
-                    q8k::dot_q6_k_q8_k_neon(b, qb)
-                }
-                .map_err(|e| e.to_string())?;
+    for b in 0..nb {
+        let dw = f16_at(w, 34 * b);
+        for t in 0..n {
+            let act = &q[t * nb + b];
+            let mut isum = 0i32;
+            for j in 0..32 {
+                isum += w[34 * b + 2 + j] as i8 as i32 * act.qs[j] as i32;
             }
-            Ok(sum)
-        })
-        .collect()
+            out[t] += dw * act.d.to_f32() * isum as f32;
+        }
+    }
 }
 
-/// `y = W[e] x` for a raw Q6_K expert stack `[cols, rows, experts]`.
-pub fn matvec_q6_k_expert(
-    raw: &[u8],
-    cols: usize,
-    rows: usize,
-    expert: usize,
-    x: &[f32],
-) -> Result<Vec<f32>, String> {
-    if cols != x.len() {
-        return Err(format!(
-            "Q6_K expert matvec: {cols} cols vs {} input",
-            x.len()
-        ));
+/// NEON form of [`dot_q8_0_q8_0_multi`]: the weight block stays in registers
+/// while every token's quants run through `vdotq_s32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q8_0_q8_0_multi_neon(w: &[u8], q: &[Q80], n: usize, nb: usize, out: &mut [f32]) {
+    let zero = vdupq_n_s32(0);
+    for b in 0..nb {
+        let wp = unsafe { w.as_ptr().add(34 * b) };
+        let dw = f16_at(w, 34 * b);
+        let w0 = unsafe { vld1q_s8(wp.add(2) as *const i8) };
+        let w1 = unsafe { vld1q_s8(wp.add(18) as *const i8) };
+        for t in 0..n {
+            let act = &q[t * nb + b];
+            let x0 = unsafe { vld1q_s8(act.qs.as_ptr()) };
+            let x1 = unsafe { vld1q_s8(act.qs.as_ptr().add(16)) };
+            let isum = vaddvq_s32(vaddq_s32(vdotq_s32(zero, w0, x0), vdotq_s32(zero, w1, x1)));
+            out[t] += dw * act.d.to_f32() * isum as f32;
+        }
     }
-    let rb = cols / 256 * 210;
-    if raw.len() < (expert + 1) * rows * rb {
-        return Err("Q6_K expert matvec: truncated weight".into());
-    }
-    let q = q8k::quantize_q8_k_blocks(&maybe_bf16(x)).map_err(|e| e.to_string())?;
-    let base = expert * rows * rb;
-    (0..rows)
-        .into_par_iter()
-        .with_min_len(rayon_min_len())
-        .map(|r| {
-            let row = &raw[base + r * rb..base + (r + 1) * rb];
-            let mut sum = 0.0f32;
-            for (b, qb) in row.chunks_exact(210).zip(&q) {
-                sum += if q6_k_scalar_enabled() {
-                    q8k::dot_q6_k_q8_k_scalar(b, qb)
-                } else {
-                    q8k::dot_q6_k_q8_k_neon(b, qb)
-                }
-                .map_err(|e| e.to_string())?;
-            }
-            Ok(sum)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -782,12 +613,46 @@ mod tests {
     }
 
     #[test]
-    fn gate_defaults_off_and_parses() {
-        // The gate is read once, so only check the representation of the parsed
-        // values here; the process-wide default is exercised by the other tests.
-        assert!(Q8Dots::Off.enabled() == false);
-        assert!(Q8Dots::Avx2.enabled());
-        assert!(Q8Dots::Generic.enabled());
+    fn q8_0_multi_matches_sum_of_block_dots() {
+        // One Q8_0 row of 16 blocks against three tokens, checked against the
+        // per-block integer dot with the two block scales folded in.
+        let cols = 512;
+        let n = 3;
+        let xs: Vec<Vec<f32>> = (0..n)
+            .map(|t| {
+                (0..cols)
+                    .map(|i| ((i * 7 + 3 * t) % 23) as f32 * 0.125 - 1.0)
+                    .collect()
+            })
+            .collect();
+        let mut q = Vec::new();
+        for x in &xs {
+            q.extend(quantize_q8_0_row(x, Q8Dots::Neon).unwrap());
+        }
+        let mut w = vec![0u8; cols / 32 * 34];
+        for b in 0..cols / 32 {
+            w[34 * b..34 * b + 2]
+                .copy_from_slice(&f16::from_f32(0.01 * (b + 1) as f32).to_bits().to_le_bytes());
+            for j in 0..32 {
+                w[34 * b + 2 + j] = ((b * 31 + j) % 19) as i8 as u8;
+            }
+        }
+        let mut got = vec![0.0f32; n];
+        dot_q8_0_q8_0_multi(&w, &q, n, &mut got);
+        let nb = cols / 32;
+        for t in 0..n {
+            let mut want = 0.0f32;
+            for b in 0..nb {
+                let dw = f16::from_le_bytes([w[34 * b], w[34 * b + 1]]).to_f32();
+                let act = &q[t * nb + b];
+                let mut isum = 0i32;
+                for j in 0..32 {
+                    isum += w[34 * b + 2 + j] as i8 as i32 * act.qs[j] as i32;
+                }
+                want += dw * act.d.to_f32() * isum as f32;
+            }
+            assert_eq!(got[t].to_bits(), want.to_bits(), "token {t}");
+        }
     }
 
     #[test]
@@ -825,15 +690,25 @@ mod tests {
     }
 
     #[test]
-    fn q6_k_matvec_matches_sum_of_q8k_dots() {
+    fn q6_k_multi_matches_sum_of_q8k_dots() {
         let q = q8k::quantize_q8_k(&[0.25f32; 256]).unwrap();
         let mut w = [0u8; 210];
+        let mut s = 0x5eed_1234u64;
+        for b in w.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s >> 33) as u8;
+        }
         w[208..210].copy_from_slice(&f16::from_f32(0.125).to_bits().to_le_bytes());
         let want = q8k::dot_q6_k_q8_k(&w, &q).unwrap();
-        let x = [0.25f32; 256];
-        let got = matvec_q6_k(&w, 256, 1, &x).unwrap();
-        assert_eq!(got.len(), 1);
-        assert!((got[0] - want).abs() <= 1e-5);
+        assert!(want != 0.0, "degenerate golden");
+        let mut got = [0.0f32; 1];
+        q8k::dot_q6_k_q8_k_row_multi(&w, std::slice::from_ref(&q), 1, &mut got, &mut [0.0; 8])
+            .unwrap();
+        assert!(
+            (got[0] - want).abs() <= 1e-4 * want.abs(),
+            "{} vs {want}",
+            got[0]
+        );
     }
     #[test]
     #[cfg(target_arch = "aarch64")]
