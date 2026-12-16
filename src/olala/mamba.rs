@@ -27,6 +27,17 @@ const PI: f32 = std::f32::consts::PI;
 /// `time_step_floor`: `A_neg = -max(softplus(A), 1e-4)` (clamp precedence matters).
 const A_FLOOR: f32 = 1e-4;
 
+/// Conditional SiLU: `z/(1+e^-z)` overflows for very negative `z`, so the
+/// negative branch uses the equivalent `z e^z/(1+e^z)`.
+fn silu(z: f32) -> f32 {
+    if z >= 0.0 {
+        z / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp();
+        z * e / (1.0 + e)
+    }
+}
+
 /// Per-layer recurrent state of the Mamba3-MIMO mixer.
 pub struct MambaState {
     s: Vec<f32>,
@@ -216,6 +227,25 @@ fn mamba_params(g: &Gguf, layer: usize, sh: MambaShape) -> Result<MambaParams> {
     })
 }
 
+/// The cached per-layer constants, loaded on first use. The slot is per layer,
+/// so the debug assert catches a state/geometry mix-up.
+fn mamba_params_cached<'a>(
+    params: &'a mut Option<MambaParams>,
+    g: &Gguf,
+    layer: usize,
+    sh: MambaShape,
+) -> Result<&'a MambaParams> {
+    if params.is_none() {
+        *params = Some(mamba_params(g, layer, sh)?);
+    }
+    let prm = params.as_ref().expect("olala: mamba params");
+    debug_assert_eq!(
+        prm.layer, layer,
+        "olala: cached mamba params for the wrong layer"
+    );
+    Ok(prm)
+}
+
 /// The two input projections of one token. Both read the same `x`; one Rayon
 /// dispatch covers both.
 fn mamba_project(g: &Gguf, layer: usize, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -288,14 +318,7 @@ pub fn mamba_forward(
         ang,
         params,
     } = state;
-    if params.is_none() {
-        *params = Some(mamba_params(g, layer, sh)?);
-    }
-    let prm = params.as_ref().expect("olala: mamba params");
-    debug_assert_eq!(
-        prm.layer, layer,
-        "olala: cached mamba params for the wrong layer"
-    );
+    let prm = mamba_params_cached(params, g, layer, sh)?;
 
     let (s_new, k_new, v_new, ang_new, y) = mamba_step(
         &ps,
@@ -367,14 +390,7 @@ pub fn mamba_forward_batch(
         ang,
         params,
     } = state;
-    if params.is_none() {
-        *params = Some(mamba_params(g, layer, sh)?);
-    }
-    let prm = params.as_ref().expect("olala: mamba params");
-    debug_assert_eq!(
-        prm.layer, layer,
-        "olala: cached mamba params for the wrong layer"
-    );
+    let prm = mamba_params_cached(params, g, layer, sh)?;
     let projs = match mamba_project_batch(g, layer, xs)? {
         Some(projs) => projs,
         None => xs
@@ -383,11 +399,10 @@ pub fn mamba_forward_batch(
             .collect::<Result<Vec<_>>>()?,
     };
 
-    let mut ys = Vec::with_capacity(xs.len());
     for (ps, pd) in &projs {
         check_mamba_proj(ps, pd, sh)?;
     }
-    ys.extend(mamba_step_batch(&projs, prm, s, k, v, ang, sh, cfg.eps));
+    let ys = mamba_step_batch(&projs, prm, s, k, v, ang, sh, cfg.eps);
 
     let name = format!("blk.{layer}.attn_output.weight");
     let yrefs: Vec<&[f32]> = ys.iter().map(Vec::as_slice).collect();
@@ -556,13 +571,14 @@ fn mamba_step(
                 let vh = &v_state[hd * r * d_v..(hd + 1) * r * d_v];
                 ko.copy_from_slice(&sc.kb);
 
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
                 for pp in 0..d_v {
                     sc.acc.fill(0.0);
                     #[cfg(target_arch = "aarch64")]
                     {
                         // Four state dimensions per vector; the reduction over r and
                         // the order of the alpha/beta/gamma terms are unchanged.
-                        assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
                         let av = unsafe { vdupq_n_f32(alpha) };
                         let bv = unsafe { vdupq_n_f32(beta) };
                         let gv = unsafe { vdupq_n_f32(gamma) };
@@ -619,16 +635,9 @@ fn mamba_step(
                     }
                     let mut out = 0.0f32;
                     for rr in 0..r {
-                        // Conditional SiLU is the numerically stable form.
-                        let z = sc.zp[pp * r + rr];
-                        let silu = if z >= 0.0 {
-                            z / (1.0 + (-z).exp())
-                        } else {
-                            let e = z.exp();
-                            z * e / (1.0 + e)
-                        };
+                        let gate = silu(sc.zp[pp * r + rr]);
                         let o = sc.acc[rr] + d_skip[hd] * sc.vp[pp * r + rr];
-                        out += o * silu * mimo_o[hd * d_v * r + pp * r + rr];
+                        out += o * gate * mimo_o[hd * d_v * r + pp * r + rr];
                     }
                     yo[pp] = out;
                 }
@@ -780,6 +789,8 @@ fn mamba_step_batch(
                 }
 
                 ko.copy_from_slice(&kb);
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
                 for pp in 0..d_v {
                     acc.fill(0.0f32);
                     #[cfg(target_arch = "aarch64")]
@@ -787,7 +798,6 @@ fn mamba_step_batch(
                         // Four state dimensions per vector; the reduction over r
                         // and the order of the alpha/beta/gamma terms are
                         // unchanged.
-                        assert_eq!(d_qk % 4, 0, "olala: Mamba NEON needs d_qk % 4 == 0");
                         let av = unsafe { vdupq_n_f32(alpha) };
                         let bv = unsafe { vdupq_n_f32(beta) };
                         let gv = unsafe { vdupq_n_f32(gamma) };
@@ -847,16 +857,9 @@ fn mamba_step_batch(
                     }
                     let mut out = 0.0f32;
                     for rr in 0..r {
-                        // Conditional SiLU is the numerically stable form.
-                        let z = zp[pp * r + rr];
-                        let silu = if z >= 0.0 {
-                            z / (1.0 + (-z).exp())
-                        } else {
-                            let e = z.exp();
-                            z * e / (1.0 + e)
-                        };
+                        let gate = silu(zp[pp * r + rr]);
                         let o = acc[rr] + d_skip[hd] * vp[pp * r + rr];
-                        out += o * silu * mo[hd * d_v * r + pp * r + rr];
+                        out += o * gate * mo[hd * d_v * r + pp * r + rr];
                     }
                     yo[ti * d_v + pp] = out;
                 }
