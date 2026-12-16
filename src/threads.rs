@@ -7,8 +7,18 @@
 //!
 //! Call [`CpuBudget::init`] once at the very start of `main`, before the first Rayon
 //! iterator, `MOE_POOL` access or Tokio runtime is built.
+//!
+//! `--cpu-threads` is the maximum, not what every phase gets: a CPU path that can
+//! split prefill from decode runs decode on [`decode_phase_threads`], because a
+//! single-token step exposes far fewer parallel tasks than a prompt chunk and
+//! pays for idle workers that spin looking for stolen work. The dedicated Olala
+//! prefill/decode pools built from those numbers live outside [`CpuBudget`]: they
+//! are phase-exclusive, so only one of them runs work at a time and their OS
+//! threads do not add concurrent workers to the per-component shares below.
 
 const TOTAL_VAR: &str = "BURN_CPU_BUDGET";
+/// Overrides [`CpuBudget::decode`]. It is a budget, not a promise: a latency-bound
+/// phase may use less (see [`decode_phase_threads`]).
 const DECODE_VAR: &str = "BURN_DECODE_THREADS";
 const MOE_VAR: &str = "BURN_CPU_THREADS";
 const SERVER_VAR: &str = "BURN_SERVER_THREADS";
@@ -18,6 +28,9 @@ pub struct CpuBudget {
     /// Total threads this process is allowed to use.
     pub total: usize,
     /// Global Rayon pool: Inkling-2/Kolibri matvecs, expert repacking, MC scoring.
+    /// `BURN_DECODE_THREADS` overrides this share, but Olala's decode pool is
+    /// still capped at [`decode_phase_threads`] of it because more decode
+    /// workers measured slower than fewer.
     pub decode: usize,
     /// `cpu_moe::MOE_POOL`: missed-expert CPU work on the GPU path.
     pub moe: usize,
@@ -112,6 +125,16 @@ impl CpuBudget {
     }
 }
 
+/// Threads for a latency-bound decode phase when a path splits its Rayon share
+/// between prefill and decode. Decode exposes few parallel tasks, so extra
+/// workers only spin: on aarch64 at 64 threads, tg128 is 26.0 tok/s at 32
+/// versus 21.8 at 64, while prefill needs the whole budget (pp512 134 tok/s at
+/// 64 versus 98 at 32). The cap is a task-count limit, not a fraction of the
+/// budget: at 32 threads decode already uses all of them.
+pub fn decode_phase_threads(rayon_threads: usize) -> usize {
+    rayon_threads.min(32).max(1)
+}
+
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
@@ -147,5 +170,13 @@ mod tests {
         assert_eq!(b.decode, 11); // 16 - 2 - 3
         assert_eq!(b.moe, 2);
         assert_eq!(b.server, 3);
+    }
+
+    #[test]
+    fn decode_phase_caps_at_32_without_undersizing_small_budgets() {
+        assert_eq!(decode_phase_threads(64), 32);
+        assert_eq!(decode_phase_threads(32), 32);
+        assert_eq!(decode_phase_threads(8), 8);
+        assert_eq!(decode_phase_threads(1), 1);
     }
 }

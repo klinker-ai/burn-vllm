@@ -43,12 +43,26 @@ use anyhow::{Result, bail};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::OnceLock;
 
-/// Enter one dedicated Rayon pool per token instead of once per matvec.
+/// Enter one dedicated Rayon pool per phase instead of once per matvec.
 /// Measured ~18% faster on aarch64 with identical tokens; `OLALA_NO_POOL_INSTALL=1`
-/// restores the global-pool path for A/B.
-static OLALA_POOL: OnceLock<ThreadPool> = OnceLock::new();
+/// restores the global-pool path for A/B. Prefill is throughput-bound and keeps
+/// the whole budget; decode is latency-bound and runs on a smaller pool (see
+/// [`threads::decode_phase_threads`]).
+static OLALA_PREFILL_POOL: OnceLock<ThreadPool> = OnceLock::new();
+static OLALA_DECODE_POOL: OnceLock<ThreadPool> = OnceLock::new();
 
-fn olala_install<T, F>(f: F) -> T
+fn olala_rayon_share() -> usize {
+    static SHARE: OnceLock<usize> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(rayon::current_num_threads)
+    })
+}
+
+fn olala_install<T, F>(slot: &'static OnceLock<ThreadPool>, threads: usize, f: F) -> T
 where
     F: FnOnce() -> T + Send,
     T: Send,
@@ -58,18 +72,31 @@ where
     {
         return f();
     }
-    let pool = OLALA_POOL.get_or_init(|| {
-        let n = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(rayon::current_num_threads);
+    let pool = slot.get_or_init(|| {
         ThreadPoolBuilder::new()
-            .num_threads(n)
+            .num_threads(threads)
             .build()
             .expect("olala: build dedicated pool")
     });
     pool.install(f)
+}
+
+fn olala_install_prefill<T, F>(f: F) -> T
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    let threads = olala_rayon_share();
+    olala_install(&OLALA_PREFILL_POOL, threads, f)
+}
+
+fn olala_install_decode<T, F>(f: F) -> T
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    let threads = threads::decode_phase_threads(olala_rayon_share());
+    olala_install(&OLALA_DECODE_POOL, threads, f)
 }
 #[cfg(feature = "cubecl")]
 use burn_cubecl::cubecl;
@@ -135,7 +162,8 @@ struct Cli {
     /// Time decode-shaped kernels and exit.
     #[arg(long)]
     bench: bool,
-    /// Total CPU thread budget; per-pool shares are derived from it.
+    /// Total CPU thread budget; per-pool shares are derived from it. CPU paths
+    /// that split prefill from decode cap decode at 32 threads.
     #[arg(long)]
     cpu_threads: Option<usize>,
     /// Embed text with a mistral_contrastive (Clipstral) GGUF; repeatable. Uses
@@ -454,8 +482,8 @@ fn main() -> Result<()> {
                 CpuAdapter {
                     model,
                     new_state: |m: &olala::model::Model| olala::state::OlalaState::new(m.config()),
-                    prefill: |m, st, chunk| m.forward_prompt(st, chunk),
-                    decode: |m, st, t| m.forward(st, t),
+                    prefill: |m, st, chunk| olala_install_prefill(|| m.forward_prompt(st, chunk)),
+                    decode: |m, st, t| olala_install_decode(|| m.forward(st, t)),
                 },
                 tok,
                 cpu_options(&args, addr, "burn-vllm-olala"),
@@ -463,7 +491,7 @@ fn main() -> Result<()> {
         }
         let mut st = olala::state::OlalaState::new(model.config());
         let started = Instant::now();
-        let mut logits = olala_install(|| model.forward_prompt(&mut st, &prompt))?;
+        let mut logits = olala_install_prefill(|| model.forward_prompt(&mut st, &prompt))?;
         eprintln!(
             "olala: prefill {} tokens in {:.2}s ({:.2} tok/s)",
             prompt.len(),
@@ -480,7 +508,7 @@ fn main() -> Result<()> {
                 .unwrap_or(0);
             print!("{} ", next);
             std::io::stdout().flush().ok();
-            logits = olala_install(|| model.forward(&mut st, next))?;
+            logits = olala_install_decode(|| model.forward(&mut st, next))?;
         }
         println!();
         let secs = decode.elapsed().as_secs_f64();
@@ -1040,5 +1068,14 @@ mod tests {
             RunMode::Serve(addr)
         );
         assert_eq!(cli(false, false, None).run_mode(), RunMode::Generate);
+    }
+
+    #[test]
+    fn phase_pools_are_wired_to_their_widths() {
+        let share = olala_rayon_share();
+        let prefill = olala_install_prefill(rayon::current_num_threads);
+        let decode = olala_install_decode(rayon::current_num_threads);
+        assert_eq!(prefill, share);
+        assert_eq!(decode, threads::decode_phase_threads(share));
     }
 }
