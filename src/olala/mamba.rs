@@ -271,8 +271,7 @@ fn mamba_project(g: &Gguf, layer: usize, x: &[f32]) -> Result<(Vec<f32>, Vec<f32
 }
 
 /// [`mamba_project`] for a whole chunk: each weight row is decoded once and
-/// dotted against every token. `None` when the experimental quantized-dot path
-/// is active; callers then fall back to the per-token projection.
+/// dotted against every token (expert/quantized dots included per type).
 fn mamba_project_batch(
     g: &Gguf,
     layer: usize,

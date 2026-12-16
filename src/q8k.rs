@@ -1076,6 +1076,67 @@ mod neon {
             }
         }
     }
+
+    #[target_feature(enable = "neon,dotprod")]
+    pub(super) unsafe fn q5_k_row_multi_vdot(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) {
+        unsafe {
+            let nb = q.len() / n;
+            out[..n].fill(0.0);
+            let lo4 = vdupq_n_u8(0x0f);
+            let sixteen = vdupq_n_u8(16);
+            let zero = vdupq_n_s32(0);
+            let mut a = [0i8; QK_K];
+            for i in 0..nb {
+                let wp = w.as_ptr().add(i * Q5_K_SIZE);
+                let (scales, mins) =
+                    unpack_scales(std::slice::from_raw_parts(wp.add(4), K_SCALE_SIZE));
+                let h0 = vld1q_u8(wp.add(16));
+                let h1 = vld1q_u8(wp.add(32));
+                for j in 0..4usize {
+                    let v0 = vld1q_u8(wp.add(48 + 32 * j));
+                    let v1 = vld1q_u8(wp.add(48 + 32 * j + 16));
+                    let bit = vdupq_n_u8(1u8 << (2 * j));
+                    let a0 = vaddq_u8(vandq_u8(v0, lo4), vandq_u8(vtstq_u8(h0, bit), sixteen));
+                    let a1 = vaddq_u8(vandq_u8(v1, lo4), vandq_u8(vtstq_u8(h1, bit), sixteen));
+                    vst1q_s8(a.as_mut_ptr().add(64 * j), vreinterpretq_s8_u8(a0));
+                    vst1q_s8(a.as_mut_ptr().add(64 * j + 16), vreinterpretq_s8_u8(a1));
+                    let bit = vdupq_n_u8(1u8 << (2 * j + 1));
+                    let a0 = vaddq_u8(vshrq_n_u8(v0, 4), vandq_u8(vtstq_u8(h0, bit), sixteen));
+                    let a1 = vaddq_u8(vshrq_n_u8(v1, 4), vandq_u8(vtstq_u8(h1, bit), sixteen));
+                    vst1q_s8(a.as_mut_ptr().add(64 * j + 32), vreinterpretq_s8_u8(a0));
+                    vst1q_s8(a.as_mut_ptr().add(64 * j + 48), vreinterpretq_s8_u8(a1));
+                }
+                let d = f16_at(w, i * Q5_K_SIZE);
+                let dmin = f16_at(w, i * Q5_K_SIZE + 2);
+                for ti in 0..n {
+                    let qb = &q[ti * nb + i];
+                    let dx = qb.d;
+                    // The 6-bit scales are small integers, so weight them in
+                    // exact i32 lanes (two chains for ILP) and convert once.
+                    let mut l0 = vdupq_n_s32(0);
+                    let mut l1 = vdupq_n_s32(0);
+                    let mut sumi = 0i32;
+                    for s in 0..8usize {
+                        let av0 = vld1q_s8(a.as_ptr().add(32 * s));
+                        let av1 = vld1q_s8(a.as_ptr().add(32 * s + 16));
+                        let x0 = vld1q_s8(qb.qs.as_ptr().add(32 * s));
+                        let x1 = vld1q_s8(qb.qs.as_ptr().add(32 * s + 16));
+                        let is = vaddq_s32(vdotq_s32(zero, av0, x0), vdotq_s32(zero, av1, x1));
+                        if s % 2 == 0 {
+                            l0 = vmlaq_n_s32(l0, is, scales[s] as i32);
+                        } else {
+                            l1 = vmlaq_n_s32(l1, is, scales[s] as i32);
+                        }
+                        sumi +=
+                            (qb.bsums[2 * s] as i32 + qb.bsums[2 * s + 1] as i32) * mins[s] as i32;
+                    }
+                    let lanes = vaddq_s32(l0, l1);
+                    out[ti] += vaddvq_f32(vcvtq_f32_s32(lanes)) * (d * dx);
+                    out[ti] -= dmin * dx * sumi as f32;
+                }
+            }
+        }
+    }
 }
 
 /// Q6_K (256 weights) × Q8_K (256 activations), one K-block.
@@ -1200,6 +1261,30 @@ pub fn dot_q5_k_q8_k_row_multi(
         for ti in 0..n {
             out[ti] = dot_q5_k_q8_k_row(w, &q[ti * nb..(ti + 1) * nb])?;
         }
+    }
+    Ok(())
+}
+
+/// [`dot_q5_k_q8_k_row_multi`] with a `vdotq_s32` inner loop and one f32
+/// accumulator per output (ascending 32-value groups, exact integer dots).
+pub fn dot_q5_k_q8_k_row_multi_vdot(w: &[u8], q: &[Q8K], n: usize, out: &mut [f32]) -> Result<()> {
+    if n == 0 || !q.len().is_multiple_of(n) || out.len() < n {
+        bail!("bad Q5_K multi-row shape");
+    }
+    let nb = q.len() / n;
+    if w.len() < nb * Q5_K_SIZE {
+        bail!("Q5_K row needs {} bytes, got {}", nb * Q5_K_SIZE, w.len());
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if dotprod_available() {
+            // SAFETY: dotprod was detected; shapes were checked above.
+            unsafe { neon::q5_k_row_multi_vdot(w, q, n, out) };
+            return Ok(());
+        }
+    }
+    for ti in 0..n {
+        out[ti] = dot_q5_k_q8_k_row(w, &q[ti * nb..(ti + 1) * nb])?;
     }
     Ok(())
 }
@@ -2322,6 +2407,44 @@ mod tests {
                 want6.to_bits(),
                 "Q6_K column {c}: {got6} != {want6}"
             );
+        }
+    }
+
+    /// The vdotq Q5_K rows keep the exact integer products and differ from the
+    /// established per-token kernel only in f32 reduction order.
+    #[test]
+    fn q5_k_vdot_row_multi_matches_per_token() {
+        if !dotprod_available() {
+            eprintln!("skipping: host has no DotProd support");
+            return;
+        }
+        let mut s = 0x0bad_c0de_1234_5678u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for case in 0..16usize {
+            let nb = 1 + case % 3;
+            let n = 1 + case % 8;
+            let w: Vec<u8> = (0..nb * Q5_K_SIZE).map(|_| next() as u8).collect();
+            let q: Vec<Q8K> = (0..n * nb)
+                .map(|_| {
+                    let x: Vec<f32> = (0..QK_K)
+                        .map(|_| (next() % 2001) as f32 * 0.01 - 10.0)
+                        .collect();
+                    quantize_q8_k(&x).unwrap()
+                })
+                .collect();
+            let mut out = vec![0.0f32; n];
+            dot_q5_k_q8_k_row_multi_vdot(&w, &q, n, &mut out).unwrap();
+            for ti in 0..n {
+                let want = dot_q5_k_q8_k_row(&w, &q[ti * nb..(ti + 1) * nb]).unwrap();
+                let ok = (out[ti].is_nan() && want.is_nan())
+                    || (out[ti] - want).abs() <= 1e-4 * want.abs().max(1.0);
+                assert!(ok, "case {case} token {ti}: {} vs {want}", out[ti]);
+            }
         }
     }
 }

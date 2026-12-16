@@ -279,8 +279,7 @@ fn tpa_project(g: &Gguf, layer: usize, x: &[f32]) -> Result<TpaProj> {
 }
 
 /// [`tpa_project`] for a whole chunk: each weight row is decoded once and
-/// dotted against every token. `None` when the experimental quantized-dot path
-/// is active; callers then fall back to the per-token projection.
+/// dotted against every token (expert/quantized dots included per type).
 fn tpa_project_batch(g: &Gguf, layer: usize, xs: &[&[f32]]) -> Result<Option<Vec<TpaProj>>> {
     let p = format!("blk.{layer}.");
     let mut cols: [Vec<Vec<f32>>; 9] = std::array::from_fn(|_| Vec::new());
