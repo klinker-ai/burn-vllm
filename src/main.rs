@@ -244,7 +244,8 @@ struct Cli {
     /// Embed a video file (16 sampled frames) with a Clipstral GGUF; repeatable.
     #[arg(long = "embed-video")]
     embed_video: Vec<PathBuf>,
-    /// Hugging Face `tokenizer.json` for GGUFs that do not embed their tokenizer.
+    /// Tokenizer JSON (Hugging Face `tokenizer.json` or Mistral `tekken.json`) for GGUFs
+    /// that do not embed their tokenizer.
     #[arg(long)]
     tokenizer: Option<PathBuf>,
     /// Inkling-2: score a multiple-choice JSON dataset by candidate log-likelihood.
