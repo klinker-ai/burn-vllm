@@ -23,6 +23,8 @@ use rayon::prelude::*;
 
 /// State for one differential-TPA (V) layer.
 pub struct TpaState {
+    /// Width of one K or V cell (`attn_n_heads_kv * n_embd_head`).
+    kv: usize,
     /// Pre-shift K0 (first `hn*dh` floats) and V0 (next `hn*dh` floats) of the
     /// previous token, laid out as `[hn][dh]`.
     pub shift: Vec<f32>,
@@ -37,10 +39,31 @@ impl TpaState {
     pub fn new(cfg: &OlalaConfig) -> Self {
         let kv = cfg.attn_n_heads_kv * cfg.n_embd_head;
         Self {
+            kv,
             shift: vec![0.0f32; 2 * kv],
             keys: Vec::new(),
             vals: Vec::new(),
         }
+    }
+
+    /// Start the cell for `pos`: a rewind (or a fresh sequence) drops every later
+    /// cell, and the token-shift cache is kept at its layout.
+    fn begin_token(&mut self, pos: usize) {
+        debug_assert!(
+            pos <= self.keys.len(),
+            "olala: TPA position {pos} is ahead of the cache ({})",
+            self.keys.len()
+        );
+        self.keys.truncate(pos);
+        self.vals.truncate(pos);
+        self.shift.resize(2 * self.kv, 0.0);
+    }
+
+    /// Append one position's K/V cell. `begin_token` owns the length invariant.
+    fn push_cell(&mut self, k: Vec<f32>, v: Vec<f32>) {
+        debug_assert_eq!(self.keys.len(), self.vals.len());
+        self.keys.push(k);
+        self.vals.push(v);
     }
 }
 
@@ -416,9 +439,7 @@ fn tpa_prep(
 
     // Token shift. The gates are zero at pos 0. The shift cache stores the
     // PRE-shift K0/V0 of this token for use by the next one.
-    if state.shift.len() != 2 * kv {
-        state.shift.resize(2 * kv, 0.0);
-    }
+    state.begin_token(pos);
     let pmask = token_shift_mask(pos);
     let mut ktil = vec![0.0f32; kv];
     let mut vtil = vec![0.0f32; kv];
@@ -469,14 +490,7 @@ fn tpa_prep(
         }
     }
 
-    // Append this token's cell to the causal cache. If a caller hands us a
-    // state with stale cells (or a fresh sequence at pos 0), drop them.
-    if pos == 0 || state.keys.len() > pos {
-        state.keys.truncate(pos.min(state.keys.len()));
-        state.vals.truncate(pos.min(state.vals.len()));
-    }
-    state.keys.push(k_cell);
-    state.vals.push(vtil);
+    state.push_cell(k_cell, vtil);
     qs
 }
 
@@ -813,16 +827,21 @@ mod tests {
         assert!(st.keys.is_empty() && st.vals.is_empty());
         assert!(st.shift.iter().all(|v| *v == 0.0));
 
-        // Simulate the cache bookkeeping done by tpa_forward at pos 0/1.
+        // Two positions appended in order.
         let cell = vec![0.25f32; 12 * 128];
-        st.keys.push(cell.clone());
-        st.vals.push(cell.clone());
-        st.keys.push(cell.clone());
-        st.vals.push(cell.clone());
-        // A new sequence at pos 0 drops stale cells.
-        st.keys.truncate(0);
-        st.vals.truncate(0);
+        st.begin_token(0);
+        st.push_cell(cell.clone(), cell.clone());
+        st.begin_token(1);
+        st.push_cell(cell.clone(), cell.clone());
+        assert_eq!(st.keys.len(), 2);
+        // Re-running position 1 rewinds that cell and everything after it.
+        st.begin_token(1);
+        assert_eq!(st.keys.len(), 1);
+        assert_eq!(st.vals.len(), 1);
+        // A new sequence at pos 0 drops the rest.
+        st.begin_token(0);
         assert!(st.keys.is_empty() && st.vals.is_empty());
+        assert_eq!(st.shift.len(), 2 * 12 * 128);
     }
 
     /// At pos 0 the scalable-softmax log is ln(1) = 0, so Q is zero and the
