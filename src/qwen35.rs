@@ -1810,6 +1810,15 @@ fn matvec_batch_inner(m: &Mat, acts: &ActBatch) -> Vec<Vec<f32>> {
     }
 }
 
+/// The Relay affine map on the residual stream: `W x + b`.
+fn relay_apply(w: &Mat, bias: &[f32], x: &[f32]) -> Vec<f32> {
+    let mut y = matvec(w, x);
+    for (o, &b) in y.iter_mut().zip(bias) {
+        *o += b;
+    }
+    y
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -1859,12 +1868,20 @@ struct Layer<'a> {
     ffn_down: Mat<'a>,
 }
 
+/// The `quokka` Relay layer: `x <- W x + b` on the residual stream after `after_layer`.
+struct Relay<'a> {
+    weight: Mat<'a>,
+    bias: &'a [f32],
+    after_layer: usize,
+}
+
 pub struct Model<'a> {
     pub cfg: Qwen35Config,
     layers: Vec<Layer<'a>>,
     tok_embd: Mat<'a>,
     output: Option<Mat<'a>>,
     output_norm: &'a [f32],
+    relay: Option<Relay<'a>>,
     /// Precomputed reciprocal frequencies for the RoPE pairs.
     theta_scale: f32,
 }
@@ -1882,14 +1899,36 @@ fn f32_tensor<'a>(g: &'a Gguf, name: &str) -> Result<&'a [f32]> {
 fn mat_tensor<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
     let t: &TensorInfo = g.tensor(name)?;
     ensure!(t.dims.len() == 2, "{name}: expected a 2-D matrix");
-    let rows = t.dims[1] as usize;
+    Ok(make_mat(
+        t.ty,
+        g.bytes(t),
+        t.dims[1] as usize,
+        t.dims[0] as usize,
+    ))
+}
+
+/// Rows `start..start + rows` of a row-major matrix tensor as their own [`Mat`].
+fn mat_tensor_rows<'a>(g: &'a Gguf, name: &str, start: usize, rows: usize) -> Result<Mat<'a>> {
+    let t: &TensorInfo = g.tensor(name)?;
+    ensure!(t.dims.len() == 2, "{name}: expected a 2-D matrix");
     let cols = t.dims[0] as usize;
-    let data = g.bytes(t);
+    ensure!(
+        start + rows <= t.dims[1] as usize,
+        "{name}: row range {start}..{} exceeds {} rows",
+        start + rows,
+        t.dims[1]
+    );
+    let row_bytes = t.ty.row_bytes(cols)?;
+    let data = &g.bytes(t)[start * row_bytes..(start + rows) * row_bytes];
+    Ok(make_mat(t.ty, data, rows, cols))
+}
+
+fn make_mat<'a>(ty: GgmlType, data: &'a [u8], rows: usize, cols: usize) -> Mat<'a> {
     let no_repack = std::env::var_os("QWEN35_NO_REPACK").is_some();
     let repacked = if no_repack {
         None
     } else {
-        match t.ty {
+        match ty {
             GgmlType::Q4K if rows % 8 == 0 && cols % 256 == 0 => {
                 Some(repack_q4k_par(data, rows, cols / 256))
             }
@@ -1905,13 +1944,13 @@ fn mat_tensor<'a>(g: &'a Gguf, name: &str) -> Result<Mat<'a>> {
             _ => None,
         }
     };
-    Ok(Mat {
-        ty: t.ty,
+    Mat {
+        ty,
         data,
         rows,
         cols,
         repacked,
-    })
+    }
 }
 
 impl<'a> Model<'a> {
@@ -1930,11 +1969,36 @@ impl<'a> Model<'a> {
                     out: mat_tensor(g, &b("attn_output.weight"))?,
                 })
             } else {
+                // quokka fuses the projections as [qkv | gate] and [beta | alpha].
+                let (qkv, gate) = if g.contains_tensor(&b("attn_qkv_gate.weight")) {
+                    let qkv_rows = cfg.conv_dim();
+                    let gate_rows = cfg.ssm_nv * cfg.ssm_dk;
+                    (
+                        mat_tensor_rows(g, &b("attn_qkv_gate.weight"), 0, qkv_rows)?,
+                        mat_tensor_rows(g, &b("attn_qkv_gate.weight"), qkv_rows, gate_rows)?,
+                    )
+                } else {
+                    (
+                        mat_tensor(g, &b("attn_qkv.weight"))?,
+                        mat_tensor(g, &b("attn_gate.weight"))?,
+                    )
+                };
+                let (beta, alpha) = if g.contains_tensor(&b("ssm_beta_alpha.weight")) {
+                    (
+                        mat_tensor_rows(g, &b("ssm_beta_alpha.weight"), 0, cfg.ssm_nv)?,
+                        mat_tensor_rows(g, &b("ssm_beta_alpha.weight"), cfg.ssm_nv, cfg.ssm_nv)?,
+                    )
+                } else {
+                    (
+                        mat_tensor(g, &b("ssm_beta.weight"))?,
+                        mat_tensor(g, &b("ssm_alpha.weight"))?,
+                    )
+                };
                 AttnKind::Linear(LinearAttn {
-                    qkv: mat_tensor(g, &b("attn_qkv.weight"))?,
-                    gate: mat_tensor(g, &b("attn_gate.weight"))?,
-                    alpha: mat_tensor(g, &b("ssm_alpha.weight"))?,
-                    beta: mat_tensor(g, &b("ssm_beta.weight"))?,
+                    qkv,
+                    gate,
+                    alpha,
+                    beta,
                     conv1d: f32_tensor(g, &b("ssm_conv1d.weight"))?,
                     dt_bias: f32_tensor(g, &b("ssm_dt.bias"))?,
                     ssm_a: f32_tensor(g, &b("ssm_a"))?,
@@ -1958,6 +2022,14 @@ impl<'a> Model<'a> {
             None
         };
         let output_norm = f32_tensor(g, "output_norm.weight")?;
+        let relay = match cfg.relay_after {
+            Some(after_layer) => Some(Relay {
+                weight: mat_tensor(g, "relay.weight")?,
+                bias: f32_tensor(g, "relay.bias")?,
+                after_layer,
+            }),
+            None => None,
+        };
         let theta_scale = (cfg.rope_theta as f32).powf(-2.0f32 / cfg.rope_dim as f32);
         Ok(Self {
             cfg,
@@ -1965,6 +2037,7 @@ impl<'a> Model<'a> {
             tok_embd,
             output,
             output_norm,
+            relay,
             theta_scale,
         })
     }
@@ -2651,6 +2724,12 @@ impl<'a> Model<'a> {
             cur = d.iter().zip(&ffn_res).map(|(a, b)| a + b).collect();
             dump(&format!("post_ffn-{il}"), &cur);
             dump(&format!("l_out-{il}"), &cur);
+            if let Some(r) = &self.relay {
+                if il == r.after_layer {
+                    cur = relay_apply(&r.weight, r.bias, &cur);
+                    dump(&format!("relay_out-{il}"), &cur);
+                }
+            }
         }
         st.pos += 1;
         if !want_logits {
@@ -3339,6 +3418,269 @@ mod tests {
         for (r, v) in out.iter().enumerate() {
             assert!((v - 128.0).abs() < 1e-3, "row {r}: {v}");
         }
+    }
+
+    #[test]
+    fn relay_affine_matches_wx_plus_b() {
+        let w = [1.0f32, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+        let m = Mat {
+            ty: GgmlType::F32,
+            data: bytemuck::cast_slice(&w),
+            rows: 2,
+            cols: 4,
+            repacked: None,
+        };
+        let y = relay_apply(&m, &[0.5, -1.0], &[1.0, 2.0, 3.0, 4.0]);
+        assert_same_bits(&y, &[1.5, 3.0], "relay");
+    }
+
+    enum Meta<'a> {
+        Str(&'a str),
+        U32(u32),
+        F32(f32),
+    }
+
+    /// Minimal GGUF v3 writer over F32 tensors, for synthetic model fixtures.
+    fn build_gguf(meta: &[(&str, Meta<'_>)], tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (k, v) in meta {
+            push_str(&mut out, k);
+            match v {
+                Meta::Str(s) => {
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut out, s);
+                }
+                Meta::U32(n) => {
+                    out.extend_from_slice(&4u32.to_le_bytes());
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+                Meta::F32(f) => {
+                    out.extend_from_slice(&6u32.to_le_bytes());
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+        let mut offset = 0u64;
+        let mut data = Vec::new();
+        for (name, dims, values) in tensors {
+            push_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            let bytes: &[u8] = bytemuck::cast_slice(values);
+            data.extend_from_slice(bytes);
+            offset += bytes.len() as u64;
+            let pad = (32 - offset % 32) % 32;
+            data.extend(std::iter::repeat_n(0u8, pad as usize));
+            offset += pad;
+        }
+        let start = out.len().next_multiple_of(32);
+        out.resize(start, 0);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn quokka_fused_projections_split_and_relay_runs() {
+        let hidden = 4usize;
+        let vocab = 4usize;
+        let (nk, dk, nv) = (1usize, 2usize, 2usize);
+        let kdim = nk * dk;
+        let vdim = nv * dk;
+        let conv_dim = 2 * kdim + vdim;
+        let ff = 4usize;
+        let hd = 2usize;
+        let q_dim = hd;
+        let kv_dim = hd;
+
+        let qkv_gate: Vec<f32> = (0..(conv_dim + vdim) * hidden).map(|i| i as f32).collect();
+        let beta_alpha: Vec<f32> = (0..2 * nv * hidden).map(|i| (i as f32) * 0.01).collect();
+        let relay_w: Vec<f32> = (0..hidden * hidden)
+            .map(|i| if i % (hidden + 1) == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let relay_b = [0.25f32, -0.5, 1.0, 2.0];
+        let vec = |n: usize, f: &dyn Fn(usize) -> f32| -> Vec<f32> { (0..n).map(f).collect() };
+        let ones = |n: usize| vec(n, &|_| 1.0);
+
+        let meta = [
+            ("general.architecture", Meta::Str("quokka")),
+            ("quokka.block_count", Meta::U32(2)),
+            ("quokka.embedding_length", Meta::U32(hidden as u32)),
+            ("quokka.attention.head_count", Meta::U32(1)),
+            ("quokka.attention.head_count_kv", Meta::U32(1)),
+            ("quokka.attention.key_length", Meta::U32(hd as u32)),
+            ("quokka.rope.dimension_count", Meta::U32(hd as u32)),
+            ("quokka.rope.freq_base", Meta::F32(10_000.0)),
+            ("quokka.attention.layer_norm_rms_epsilon", Meta::F32(1e-6)),
+            ("quokka.ssm.conv_kernel", Meta::U32(4)),
+            ("quokka.ssm.state_size", Meta::U32(dk as u32)),
+            ("quokka.ssm.group_count", Meta::U32(nk as u32)),
+            ("quokka.ssm.time_step_rank", Meta::U32(nv as u32)),
+            ("quokka.ssm.inner_size", Meta::U32((nv * dk) as u32)),
+            ("quokka.full_attention_interval", Meta::U32(2)),
+            ("quokka.feed_forward_length", Meta::U32(ff as u32)),
+            ("quokka.relay_after_layer", Meta::U32(0)),
+        ];
+        let mut tensors: Vec<(&str, Vec<u64>, Vec<f32>)> = vec![
+            (
+                "token_embd.weight",
+                vec![hidden as u64, vocab as u64],
+                vec(vocab * hidden, &|i| (i as f32) * 0.1),
+            ),
+            ("output_norm.weight", vec![hidden as u64], ones(hidden)),
+            (
+                "relay.weight",
+                vec![hidden as u64, hidden as u64],
+                relay_w.clone(),
+            ),
+            ("relay.bias", vec![hidden as u64], relay_b.to_vec()),
+        ];
+        // Layer 0 is recurrent: fused [qkv | gate] and [beta | alpha].
+        tensors.push(("blk.0.attn_norm.weight", vec![hidden as u64], ones(hidden)));
+        tensors.push((
+            "blk.0.post_attention_norm.weight",
+            vec![hidden as u64],
+            ones(hidden),
+        ));
+        tensors.push((
+            "blk.0.attn_qkv_gate.weight",
+            vec![hidden as u64, (conv_dim + vdim) as u64],
+            qkv_gate.clone(),
+        ));
+        tensors.push((
+            "blk.0.ssm_beta_alpha.weight",
+            vec![hidden as u64, (2 * nv) as u64],
+            beta_alpha.clone(),
+        ));
+        tensors.push((
+            "blk.0.ssm_conv1d.weight",
+            vec![4, conv_dim as u64],
+            vec(4 * conv_dim, &|i| (i as f32) * 0.01),
+        ));
+        tensors.push(("blk.0.ssm_dt.bias", vec![nv as u64], ones(nv)));
+        tensors.push(("blk.0.ssm_a", vec![nv as u64], ones(nv)));
+        tensors.push(("blk.0.ssm_norm.weight", vec![dk as u64], ones(dk)));
+        tensors.push((
+            "blk.0.ssm_out.weight",
+            vec![vdim as u64, hidden as u64],
+            vec(vdim * hidden, &|i| (i as f32) * 0.02),
+        ));
+        tensors.push((
+            "blk.0.ffn_gate.weight",
+            vec![hidden as u64, ff as u64],
+            vec(hidden * ff, &|i| (i as f32) * 0.03),
+        ));
+        tensors.push((
+            "blk.0.ffn_up.weight",
+            vec![hidden as u64, ff as u64],
+            vec(hidden * ff, &|i| (i as f32) * 0.04),
+        ));
+        tensors.push((
+            "blk.0.ffn_down.weight",
+            vec![ff as u64, hidden as u64],
+            vec(ff * hidden, &|i| (i as f32) * 0.05),
+        ));
+        // Layer 1 is full attention.
+        tensors.push(("blk.1.attn_norm.weight", vec![hidden as u64], ones(hidden)));
+        tensors.push((
+            "blk.1.post_attention_norm.weight",
+            vec![hidden as u64],
+            ones(hidden),
+        ));
+        tensors.push((
+            "blk.1.attn_q.weight",
+            vec![hidden as u64, (2 * q_dim) as u64],
+            vec(hidden * 2 * q_dim, &|i| (i as f32) * 0.06),
+        ));
+        tensors.push((
+            "blk.1.attn_k.weight",
+            vec![hidden as u64, kv_dim as u64],
+            vec(hidden * kv_dim, &|i| (i as f32) * 0.07),
+        ));
+        tensors.push((
+            "blk.1.attn_v.weight",
+            vec![hidden as u64, kv_dim as u64],
+            vec(hidden * kv_dim, &|i| (i as f32) * 0.08),
+        ));
+        tensors.push((
+            "blk.1.attn_output.weight",
+            vec![q_dim as u64, hidden as u64],
+            vec(q_dim * hidden, &|i| (i as f32) * 0.09),
+        ));
+        tensors.push(("blk.1.attn_q_norm.weight", vec![hd as u64], ones(hd)));
+        tensors.push(("blk.1.attn_k_norm.weight", vec![hd as u64], ones(hd)));
+        tensors.push((
+            "blk.1.ffn_gate.weight",
+            vec![hidden as u64, ff as u64],
+            vec(hidden * ff, &|i| (i as f32) * 0.03),
+        ));
+        tensors.push((
+            "blk.1.ffn_up.weight",
+            vec![hidden as u64, ff as u64],
+            vec(hidden * ff, &|i| (i as f32) * 0.04),
+        ));
+        tensors.push((
+            "blk.1.ffn_down.weight",
+            vec![ff as u64, hidden as u64],
+            vec(ff * hidden, &|i| (i as f32) * 0.05),
+        ));
+
+        let g = Gguf::from_bytes(build_gguf(&meta, &tensors)).unwrap();
+        let model = Model::new(&g).unwrap();
+        assert_eq!(model.cfg.relay_after, Some(0));
+        let relay = model.relay.as_ref().unwrap();
+        assert_eq!(relay.after_layer, 0);
+        assert_eq!(relay.bias, relay_b.as_slice());
+
+        let AttnKind::Linear(w) = &model.layers[0].attn else {
+            panic!("layer 0 is recurrent")
+        };
+        assert_eq!((w.qkv.rows, w.gate.rows), (conv_dim, vdim));
+        let row = hidden * 4;
+        let qkv_bytes: &[u8] = bytemuck::cast_slice(&qkv_gate);
+        let ba_bytes: &[u8] = bytemuck::cast_slice(&beta_alpha);
+        for r in 0..conv_dim {
+            assert_eq!(w.qkv.row(r), &qkv_bytes[r * row..(r + 1) * row]);
+        }
+        for r in 0..vdim {
+            let start = (conv_dim + r) * row;
+            assert_eq!(w.gate.row(r), &qkv_bytes[start..start + row]);
+        }
+        for r in 0..nv {
+            assert_eq!(w.beta.row(r), &ba_bytes[r * row..(r + 1) * row]);
+            assert_eq!(
+                w.alpha.row(r),
+                &ba_bytes[(nv + r) * row..(nv + r + 1) * row]
+            );
+        }
+
+        let mut st = State::new(&model.cfg);
+        let logits = model.forward_batch(&mut st, &[0, 1]).unwrap();
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|v| v.is_finite()), "{logits:?}");
+        let next = model.forward(&mut st, 2).unwrap();
+        assert!(next.iter().all(|v| v.is_finite()), "{next:?}");
+
+        // Zeroing the Relay weight must move the logits: the hook runs in the stack.
+        let mut zeroed = tensors.clone();
+        let relay = zeroed.iter().position(|(n, _, _)| *n == "relay.weight");
+        zeroed[relay.unwrap()].2.fill(0.0);
+        let g2 = Gguf::from_bytes(build_gguf(&meta, &zeroed)).unwrap();
+        let model2 = Model::new(&g2).unwrap();
+        let mut st2 = State::new(&model2.cfg);
+        let logits2 = model2.forward_batch(&mut st2, &[0, 1]).unwrap();
+        assert_ne!(logits, logits2);
     }
 
     #[test]

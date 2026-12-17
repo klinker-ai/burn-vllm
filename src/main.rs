@@ -942,7 +942,8 @@ fn main() -> Result<()> {
 
     // Dense Qwen3.5 also runs entirely on the CPU path: the direct-CPU forward reads the
     // mmap'd GGUF and needs no CubeCL device (which fails on GPU-less hosts).
-    if gguf.architecture()? == "qwen35" {
+    // quokka is the same stack plus its Relay layer.
+    if matches!(gguf.architecture()?, "qwen35" | "quokka") {
         return run_qwen35_cpu(&args, &gguf);
     }
 
