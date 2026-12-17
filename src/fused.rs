@@ -3,7 +3,7 @@
 //! The unguided path dequantizes a weight row into f32 scratch and then dot-products it.
 //! Here each dequantized value is multiplied by the activation and accumulated immediately,
 //! in the same element order, avoiding the scratch round-trip while keeping the exact
-//! reduction order.
+//! reduction order. `INKLING2_EXACT_DOT=1` forces the scratch path back.
 
 use crate::quant::GgmlType;
 use half::f16;

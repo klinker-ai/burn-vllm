@@ -304,7 +304,8 @@ fn matvec_gguf(ty: GgmlType, raw: &[u8], rows: usize, cols: usize, x: &[f32]) ->
             .collect();
     }
     // Fused dequant+dot: same element order, no f32 scratch round-trip.
-    if crate::fused::supports(ty) {
+    // `INKLING2_EXACT_DOT=1` forces the scratch path back for A/B runs.
+    if std::env::var_os("INKLING2_EXACT_DOT").is_none() && crate::fused::supports(ty) {
         use rayon::prelude::*;
         return (0..rows)
             .into_par_iter()
