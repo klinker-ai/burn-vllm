@@ -103,11 +103,12 @@ enum DecodeMode {
     Sampled,
 }
 
-/// Speculative decoding verifies the pending token plus `k` drafts in one pass, so it must
-/// reserve `k + 1` context slots ahead of the plain decode paths.
 #[cfg(feature = "cubecl")]
-fn has_room_for_verify(st: &State, k: usize) -> bool {
-    st.pos + k + 1 < st.max_ctx
+impl Params {
+    /// Requested drafts, clamped to zero when the model has no MTP head.
+    pub fn effective_spec_k(requested: usize, has_mtp: bool) -> usize {
+        if has_mtp { requested } else { 0 }
+    }
 }
 
 #[cfg(feature = "cubecl")]
@@ -133,14 +134,15 @@ pub fn generate(
     p: &Params,
     mut on_token: impl FnMut(u32) -> Result<bool>,
 ) -> Result<Outcome> {
-    let spec_k = if model.has_mtp() { p.spec_k } else { 0 };
+    let spec_k = Params::effective_spec_k(p.spec_k, model.has_mtp());
     let mut sampler = sampler::Sampler::new(p.sampling.clone());
     let mode = if spec_k > 0 {
         DecodeMode::Speculative(spec_k)
-    } else if sampler.is_greedy() {
-        DecodeMode::Greedy
     } else {
-        DecodeMode::Sampled
+        match sampler.mode() {
+            sampler::SamplingMode::Greedy => DecodeMode::Greedy,
+            sampler::SamplingMode::Sampled => DecodeMode::Sampled,
+        }
     };
     let stats_before = model.stats.clone();
 
@@ -194,7 +196,7 @@ pub fn generate(
                     break;
                 }
                 emitted += 1;
-                if emitted >= p.max_new || !has_room_for_verify(st, k) {
+                if emitted >= p.max_new || !st.can_verify(k) {
                     break;
                 }
                 let hidden = h_prev
@@ -222,7 +224,7 @@ pub fn generate(
         DecodeMode::Greedy => {
             let mut next = sampler.sample(&logits);
             for _ in 0..p.max_new {
-                if emit(next)? || st.pos >= st.max_ctx {
+                if emit(next)? || !st.can_decode() {
                     break;
                 }
                 next = model.forward_greedy(&[next], st)?;
@@ -231,7 +233,7 @@ pub fn generate(
         DecodeMode::Sampled => {
             for _ in 0..p.max_new {
                 let next = sampler.sample(&logits);
-                if emit(next)? || st.pos >= st.max_ctx {
+                if emit(next)? || !st.can_decode() {
                     break;
                 }
                 logits = model.forward(&[next], st)?;

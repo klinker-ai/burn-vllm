@@ -458,6 +458,19 @@ pub struct State {
     conv_snap: Vec<Option<Buf>>,
 }
 
+impl State {
+    /// One more token can be decoded while a context slot is left for it.
+    pub fn can_decode(&self) -> bool {
+        self.pos < self.max_ctx
+    }
+
+    /// A verify step runs the pending token plus `k` drafts through one forward, so it
+    /// reserves `k + 1` slots and one more for the token emitted before the next step.
+    pub fn can_verify(&self, k: usize) -> bool {
+        self.pos + k + 1 < self.max_ctx
+    }
+}
+
 fn upload_weight(gpu: &Gpu, session: &mut TensorSession<'_>, name: &str) -> Result<QWeight> {
     let t = session.take_with_rank(name, 2)?;
     let p = quant::repack(t.ty, session.gguf().bytes(t));
