@@ -29,6 +29,50 @@ pub fn chat_prompt<'a>(
     text
 }
 
+/// Incremental UTF-8 printer for a stream of token bytes. A character split across
+/// tokens is held until its remaining bytes arrive; bytes that can never become valid
+/// UTF-8 are replaced and dropped so they cannot block later output.
+#[derive(Default)]
+pub struct TokenPrinter {
+    /// Unprinted bytes: at most an incomplete UTF-8 character (3 bytes).
+    tail: Vec<u8>,
+}
+
+impl TokenPrinter {
+    /// Append one token and write everything that is now decidable.
+    pub fn push(&mut self, tok: &[u8], out: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.tail.extend_from_slice(tok);
+        loop {
+            match std::str::from_utf8(&self.tail) {
+                Ok(s) => {
+                    out.write_all(s.as_bytes())?;
+                    self.tail.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.write_all(&self.tail[..valid])?;
+                        self.tail.drain(..valid);
+                        continue;
+                    }
+                    match e.error_len() {
+                        // An incomplete character: wait for its remaining bytes.
+                        None => break,
+                        // Bytes that can never be valid: one replacement char, then
+                        // continue so the rest of the stream is not stuck behind them.
+                        Some(bad) => {
+                            out.write_all("\u{FFFD}".as_bytes())?;
+                            self.tail.drain(..bad);
+                        }
+                    }
+                }
+            }
+        }
+        out.flush()
+    }
+}
+
 #[cfg_attr(not(feature = "cubecl"), allow(dead_code))]
 pub struct Params {
     pub max_new: usize,
@@ -206,4 +250,32 @@ pub fn generate(
         decode_stats: model.stats.since(&stats0),
         spec: matches!(mode, DecodeMode::Speculative(_)).then_some(spec),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenPrinter;
+
+    #[test]
+    fn token_printer_reassembles_split_chars() {
+        let mut p = TokenPrinter::default();
+        let mut out = Vec::new();
+        for s in ["é", "€", "😀"] {
+            for b in s.as_bytes() {
+                p.push(std::slice::from_ref(b), &mut out).unwrap();
+                assert!(p.tail.len() < 4, "an incomplete char is at most 3 bytes");
+            }
+        }
+        assert_eq!(out, "é€😀".as_bytes());
+    }
+
+    #[test]
+    fn token_printer_replaces_invalid_bytes_and_keeps_going() {
+        let mut p = TokenPrinter::default();
+        let mut out = Vec::new();
+        p.push(b"ok\xFF", &mut out).unwrap();
+        p.push(b"!", &mut out).unwrap();
+        assert_eq!(out, "ok\u{FFFD}!".as_bytes());
+        assert!(p.tail.is_empty());
+    }
 }
