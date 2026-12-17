@@ -2517,6 +2517,249 @@ pub(crate) mod neon {
         }
     }
 
+    /// Q4_K row for `NT` tokens: the weight block is decoded once and every token
+    /// keeps the single-row kernel's integer sum and f32 tail order.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_rows_q4k(w: &[u8], ys: &[Q8K]) -> Vec<f32> {
+        unsafe {
+            let nt = ys.len();
+            let nb = ys[0].d.len();
+            let mut acc = vec![0.0f32; nt];
+            let m4b = vdupq_n_u8(0x0f);
+            let zero = vdupq_n_s32(0);
+            let mut accv = vec![zero; nt];
+            for i in 0..nb {
+                let b = &w[i * 144..];
+                let (ut0, ut1, ut2) = (
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                );
+                let km1 = 0x3f3f3f3fu32;
+                let km2 = 0x0f0f0f0fu32;
+                let km3 = 0x03030303u32;
+                let mins = [ut1 & km1, ((ut2 >> 4) & km2) | (((ut1 >> 6) & km3) << 4)];
+                let sc = [ut0 & km1, (ut2 & km2) | (((ut0 >> 6) & km3) << 4)];
+                let mins_v = vld1q_s16(
+                    [
+                        (mins[0] & 0xff) as i16,
+                        ((mins[0] >> 8) & 0xff) as i16,
+                        ((mins[0] >> 16) & 0xff) as i16,
+                        ((mins[0] >> 24) & 0xff) as i16,
+                        (mins[1] & 0xff) as i16,
+                        ((mins[1] >> 8) & 0xff) as i16,
+                        ((mins[1] >> 16) & 0xff) as i16,
+                        ((mins[1] >> 24) & 0xff) as i16,
+                    ]
+                    .as_ptr(),
+                );
+                let d0 = f16_at(b, 0);
+                let dm0 = f16_at(b, 2);
+                for a in accv.iter_mut() {
+                    *a = zero;
+                }
+                for j in 0..4 {
+                    let q4 = b.as_ptr().add(16 + 32 * j);
+                    let q4a = vld1q_u8(q4);
+                    let q4b = vld1q_u8(q4.add(16));
+                    let lo0 = vandq_u8(q4a, m4b);
+                    let lo1 = vandq_u8(q4b, m4b);
+                    let hi0 = vshrq_n_u8::<4>(q4a);
+                    let hi1 = vshrq_n_u8::<4>(q4b);
+                    let s0 = vdupq_n_s32(((sc[j / 2] >> (16 * (j % 2))) & 0xff) as i32);
+                    let s1 = vdupq_n_s32(((sc[j / 2] >> (16 * (j % 2) + 8)) & 0xff) as i32);
+                    for (t, y) in ys.iter().enumerate() {
+                        let q8 = y.qs.as_ptr().add(i * 256 + 64 * j) as *const i8;
+                        let plo = vdotq_s32(
+                            vdotq_s32(zero, vreinterpretq_s8_u8(lo0), vld1q_s8(q8)),
+                            vreinterpretq_s8_u8(lo1),
+                            vld1q_s8(q8.add(16)),
+                        );
+                        let phi = vdotq_s32(
+                            vdotq_s32(zero, vreinterpretq_s8_u8(hi0), vld1q_s8(q8.add(32))),
+                            vreinterpretq_s8_u8(hi1),
+                            vld1q_s8(q8.add(48)),
+                        );
+                        accv[t] = vmlaq_s32(vmlaq_s32(accv[t], plo, s0), phi, s1);
+                    }
+                }
+                for (t, y) in ys.iter().enumerate() {
+                    let ia = vaddvq_s32(accv[t]);
+                    let bs = vld1q_s16(y.bsums.as_ptr().add(i * 16));
+                    let bs2 = vld1q_s16(y.bsums.as_ptr().add(i * 16 + 8));
+                    let pair = vpaddq_s16(bs, bs2);
+                    let prod = vaddq_s32(
+                        vmulq_s32(
+                            vmovl_s16(vget_low_s16(pair)),
+                            vmovl_s16(vget_low_s16(mins_v)),
+                        ),
+                        vmulq_s32(
+                            vmovl_s16(vget_high_s16(pair)),
+                            vmovl_s16(vget_high_s16(mins_v)),
+                        ),
+                    );
+                    let bias = vaddvq_s32(prod);
+                    let yd = y.d[i];
+                    let d = yd * d0;
+                    let dmin = yd * dm0;
+                    acc[t] -= (bias as f32) * dmin;
+                    acc[t] += (ia as f32) * d;
+                }
+            }
+            acc
+        }
+    }
+
+    /// Q5_K row for `NT` tokens: shared weight unpack, per-token integer sums.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_rows_q5k(w: &[u8], ys: &[Q8K]) -> Vec<f32> {
+        unsafe {
+            let nt = ys.len();
+            let nb = ys[0].d.len();
+            let mut acc = vec![0.0f32; nt];
+            let mut ia = vec![0i32; nt];
+            let m4b = vdupq_n_u8(0x0f);
+            let one = vdupq_n_u8(1);
+            let zero = vdupq_n_s32(0);
+            for i in 0..nb {
+                let b = &w[i * 176..];
+                let (ut0, ut1, ut2) = (
+                    u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                    u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                );
+                let km1 = 0x3f3f3f3fu32;
+                let km2 = 0x0f0f0f0fu32;
+                let km3 = 0x03030303u32;
+                let mins = [ut1 & km1, ((ut2 >> 4) & km2) | (((ut1 >> 6) & km3) << 4)];
+                let sc = [ut0 & km1, (ut2 & km2) | (((ut0 >> 6) & km3) << 4)];
+                let qh = b.as_ptr().add(16);
+                ia.fill(0);
+                for j in 0..4 {
+                    let q5 = b.as_ptr().add(48 + 32 * j);
+                    let sh_lo = vdupq_n_s8(-(2 * j as i8));
+                    let sh_hi = vdupq_n_s8(-(2 * j as i8 + 1));
+                    for k in 0..2 {
+                        let qhv = vld1q_u8(qh.add(16 * k));
+                        let qhb_lo = vshlq_u8(qhv, sh_lo);
+                        let qhb_hi = vshlq_u8(qhv, sh_hi);
+                        let qv = vld1q_u8(q5.add(16 * k));
+                        let lo =
+                            vorrq_u8(vandq_u8(qv, m4b), vshlq_n_u8::<4>(vandq_u8(qhb_lo, one)));
+                        let hi =
+                            vorrq_u8(vshrq_n_u8::<4>(qv), vshlq_n_u8::<4>(vandq_u8(qhb_hi, one)));
+                        let s0 = ((sc[j / 2] >> (16 * (j % 2))) & 0xff) as i32;
+                        let s1 = ((sc[j / 2] >> (16 * (j % 2) + 8)) & 0xff) as i32;
+                        for (t, y) in ys.iter().enumerate() {
+                            let q8 = y.qs.as_ptr().add(i * 256 + 64 * j) as *const i8;
+                            let dl = vaddvq_s32(vdotq_s32(
+                                zero,
+                                vreinterpretq_s8_u8(lo),
+                                vld1q_s8(q8.add(16 * k)),
+                            ));
+                            let dh = vaddvq_s32(vdotq_s32(
+                                zero,
+                                vreinterpretq_s8_u8(hi),
+                                vld1q_s8(q8.add(32 + 16 * k)),
+                            ));
+                            ia[t] += dl * s0 + dh * s1;
+                        }
+                    }
+                }
+                for (t, y) in ys.iter().enumerate() {
+                    let mut bias = 0i32;
+                    for g in 0..8 {
+                        let m = ((mins[g / 4] >> (8 * (g % 4))) & 0xff) as i32;
+                        let pair = (y.bsums[i * 16 + 2 * g] as i32)
+                            .wrapping_add(y.bsums[i * 16 + 2 * g + 1] as i32);
+                        bias = bias.wrapping_add(pair.wrapping_mul(m));
+                    }
+                    let d = y.d[i] * f16_at(b, 0);
+                    let dmin = y.d[i] * f16_at(b, 2);
+                    acc[t] -= (bias as f32) * dmin;
+                    acc[t] += (ia[t] as f32) * d;
+                }
+            }
+            acc
+        }
+    }
+
+    /// Q6_K row for `NT` tokens: the 16-byte weight groups are unpacked once.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_rows_q6k(w: &[u8], ys: &[Q8K]) -> Vec<f32> {
+        unsafe {
+            let nt = ys.len();
+            let nb = ys[0].d.len();
+            let mut sum = vec![0.0f32; nt];
+            let mut isum = vec![0i32; nt];
+            for i in 0..nb {
+                let b = &w[i * 210..];
+                isum.fill(0);
+                let mut si = 0usize;
+                for j in 0..2 {
+                    let qh = b.as_ptr().add(128 + 32 * j);
+                    let q6 = b.as_ptr().add(64 * j);
+                    for half in 0..2 {
+                        for t in 0..4 {
+                            let mut bytes = [0u8; 16];
+                            for k in 0..16 {
+                                let qhb = *qh.add(k + 16 * (t % 2));
+                                let low = if half == 0 {
+                                    *q6.add(16 * t + k) & 0xf
+                                } else {
+                                    *q6.add(16 * t + k) >> 4
+                                };
+                                bytes[k] = low | (((qhb >> (2 * (t / 2) + 4 * half)) & 3) << 4);
+                            }
+                            let sc = bytemuck::cast_slice::<u8, i8>(&b[192..208])[si + t] as i32;
+                            for (ti, y) in ys.iter().enumerate() {
+                                let h = vdot16_u8(
+                                    bytes.as_ptr(),
+                                    y.qs.as_ptr().add(i * 256 + 128 * j + 64 * half + 16 * t)
+                                        as *const i8,
+                                );
+                                isum[ti] += h * sc;
+                            }
+                        }
+                        si += 4;
+                    }
+                }
+                for (t, y) in ys.iter().enumerate() {
+                    let mut isum_mins = 0i32;
+                    for (j, sc) in bytemuck::cast_slice::<u8, i8>(&b[192..208])
+                        .iter()
+                        .enumerate()
+                    {
+                        isum_mins += (y.bsums[i * 16 + j] as i32) * (*sc as i32);
+                    }
+                    let scale = f16_at(b, 208) * y.d[i];
+                    sum[t] += ((isum[t] - 32 * isum_mins) as f32) * scale;
+                }
+            }
+            sum
+        }
+    }
+
+    /// Q8_0 row for `NT` tokens: one weight load per 16-byte dot per token.
+    #[target_feature(enable = "dotprod")]
+    pub(super) unsafe fn gemm_rows_q8_0(w: &[u8], as_: &[Q8_0A]) -> Vec<f32> {
+        unsafe {
+            let nt = as_.len();
+            let nb = as_[0].d.len();
+            let mut acc = vec![0.0f32; nt];
+            for b in 0..nb {
+                let wb = &w[b * 34..];
+                let wp = wb.as_ptr().add(2);
+                let wd = f16_at(wb, 0);
+                for (t, a) in as_.iter().enumerate() {
+                    let sumi = vdot32_u8(wp, a.qs.as_ptr().add(b * 32) as *const i8);
+                    acc[t] = (sumi as f32).mul_add(wd * a.d[b], acc[t]);
+                }
+            }
+            acc
+        }
+    }
+
     /// IQ1_M superblocks (56 bytes): IQ1_S grids with two 3-bit scales per 32 values.
     pub fn dot_iq1m_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
         if !dotprod_available() {
@@ -4950,6 +5193,27 @@ pub(crate) fn neon_gemm_row_q8_0(w: &[u8], a: &Q8_0A) -> Option<f32> {
     neon::dotprod_available().then(|| unsafe { neon::gemm_row_q8_0(w, a) })
 }
 
+/// Token-blocked K-quant GEMM rows: `None` without DotProd (or off aarch64).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemm_rows(ty: GgmlType, w: &[u8], ys: &[Q8K]) -> Option<Vec<f32>> {
+    if !neon::dotprod_available() {
+        return None;
+    }
+    Some(unsafe {
+        match ty {
+            GgmlType::Q4K => neon::gemm_rows_q4k(w, ys),
+            GgmlType::Q5K => neon::gemm_rows_q5k(w, ys),
+            GgmlType::Q6K => neon::gemm_rows_q6k(w, ys),
+            _ => return None,
+        }
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn neon_gemm_rows_q8_0(w: &[u8], as_: &[Q8_0A]) -> Option<Vec<f32>> {
+    neon::dotprod_available().then(|| unsafe { neon::gemm_rows_q8_0(w, as_) })
+}
+
 // Restored from the pre-rebase branch.
 fn nearest_int_fused(scale: f32, v: f32) -> i32 {
     let val = scale.mul_add(v, 12582912.0);
@@ -5005,6 +5269,16 @@ pub(crate) fn neon_gemm_row(_ty: GgmlType, _w: &[u8], _q8: &Q8K) -> Option<f32> 
 
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) fn neon_gemm_row_q8_0(_w: &[u8], _a: &Q8_0A) -> Option<f32> {
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn neon_gemm_rows(_ty: GgmlType, _w: &[u8], _ys: &[Q8K]) -> Option<Vec<f32>> {
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn neon_gemm_rows_q8_0(_w: &[u8], _as: &[Q8_0A]) -> Option<Vec<f32>> {
     None
 }
 

@@ -60,6 +60,18 @@ fn dump_end_step() {
     }
 }
 
+/// Dump one row per token of a token-blocked activation, with the same
+/// `_t<index>` suffixes the per-token path writes.
+fn dump_rows(name: &str, rows: &[Vec<f32>]) {
+    if dump_dir().is_none() {
+        return;
+    }
+    for (t, row) in rows.iter().enumerate() {
+        DUMP_TOKEN.store(t, Ordering::Relaxed);
+        dump(name, row);
+    }
+}
+
 /// Coarse per-phase timing (`QWEN35_PHASE_TIME=1`), like HY4_PHASE_TIME.
 mod phase {
     use std::sync::OnceLock;
@@ -1266,6 +1278,187 @@ fn gemv_q8_0_4(rep: &[u8], nblocks: usize, a: &Q8_0A) -> Vec<f32> {
     out
 }
 
+/// Token-blocked GEMM row: one weight block against `ys.len()` activations, keeping
+/// each token's per-superblock f32 tail in the same order as the single-row kernel.
+/// The weight side is decoded once per block and shared by every token.
+fn gemm_rows_q4k(w: &[u8], ys: &[Q8K]) -> Vec<f32> {
+    let nt = ys.len();
+    let nb = ys[0].d.len();
+    let mut acc = vec![0.0f32; nt];
+    for i in 0..nb {
+        let b = &w[i * 144..];
+        let (ut0, ut1, ut2) = (u32_at(b, 4), u32_at(b, 8), u32_at(b, 12));
+        let mins_bytes = [
+            ut1 & KMASK1,
+            ((ut2 >> 4) & KMASK2) | (((ut1 >> 6) & KMASK3) << 4),
+        ];
+        let scales = [ut0 & KMASK1, (ut2 & KMASK2) | (((ut0 >> 6) & KMASK3) << 4)];
+        let mut mins = [0i32; 8];
+        for (j, m) in mins.iter_mut().enumerate() {
+            *m = ((mins_bytes[j / 4] >> (8 * (j % 4))) & 0xff) as i32;
+        }
+        let mut sc = [[0i32; 2]; 4];
+        for (j, pair) in sc.iter_mut().enumerate() {
+            pair[0] = ((scales[j / 2] >> (16 * (j % 2))) & 0xff) as i32;
+            pair[1] = ((scales[j / 2] >> (16 * (j % 2) + 8)) & 0xff) as i32;
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let yd = y.d[i];
+            let d = yd * f16_at(b, 0);
+            let dmin = yd * f16_at(b, 2);
+            let q8sums = q8_pair_sums(y, i);
+            let mut bias = 0i32;
+            for j in 0..8 {
+                bias = bias.wrapping_add((q8sums[j] as i32).wrapping_mul(mins[j]));
+            }
+            let mut ia = 0i32;
+            for j in 0..4 {
+                let q4 = &b[16 + 32 * j..16 + 32 * j + 32];
+                let q8 = &y.qs[i * 256 + 64 * j..i * 256 + 64 * j + 64];
+                let mut h1 = 0i32;
+                let mut h2 = 0i32;
+                for k in 0..32 {
+                    h1 += ((q4[k] & 0xf) as i32) * (q8[k] as i32);
+                    h2 += ((q4[k] >> 4) as i32) * (q8[32 + k] as i32);
+                }
+                ia += h1 * sc[j][0] + h2 * sc[j][1];
+            }
+            acc[t] -= (bias as f32) * dmin;
+            acc[t] += (ia as f32) * d;
+        }
+    }
+    acc
+}
+
+fn gemm_rows_q5k(w: &[u8], ys: &[Q8K]) -> Vec<f32> {
+    let nt = ys.len();
+    let nb = ys[0].d.len();
+    let mut acc = vec![0.0f32; nt];
+    for i in 0..nb {
+        let b = &w[i * 176..];
+        let (ut0, ut1, ut2) = (u32_at(b, 4), u32_at(b, 8), u32_at(b, 12));
+        let ut3 = ((ut2 >> 4) & KMASK2) | (((ut1 >> 6) & KMASK3) << 4);
+        let uaux = ut1 & KMASK1;
+        let ut1n = (ut2 & KMASK2) | (((ut0 >> 6) & KMASK3) << 4);
+        let ut2n = uaux;
+        let scales = [ut0 & KMASK1, ut1n];
+        let qh = &b[16..48];
+        let mut mins = [0i32; 8];
+        for (j, m) in mins.iter_mut().enumerate() {
+            let word = if j < 4 { ut2n } else { ut3 };
+            *m = ((word >> (8 * (j % 4))) & 0xff) as i32;
+        }
+        let mut sc = [[0i32; 2]; 4];
+        for (j, pair) in sc.iter_mut().enumerate() {
+            pair[0] = ((scales[j / 2] >> (16 * (j % 2))) & 0xff) as i32;
+            pair[1] = ((scales[j / 2] >> (16 * (j % 2) + 8)) & 0xff) as i32;
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let yd = y.d[i];
+            let d = yd * f16_at(b, 0);
+            let dmin = yd * f16_at(b, 2);
+            let q8sums = q8_pair_sums(y, i);
+            let mut bias = 0i32;
+            for j in 0..8 {
+                bias = bias.wrapping_add((q8sums[j] as i32).wrapping_mul(mins[j]));
+            }
+            let mut ia = 0i32;
+            for j in 0..4 {
+                let q5 = &b[48 + 32 * j..48 + 32 * j + 32];
+                let q8 = &y.qs[i * 256 + 64 * j..i * 256 + 64 * j + 64];
+                let shift = 2 * j;
+                let mut h0 = 0i32;
+                let mut h1 = 0i32;
+                for k in 0..32 {
+                    let qb = q5[k];
+                    let qh_byte = qh[k];
+                    let bit1 = ((qh_byte >> shift) & 1) << 4;
+                    let bit2 = ((qh_byte >> shift) & 2) << 3;
+                    let lo = (qb & 0xf) as i32 | bit1 as i32;
+                    let hi = (qb >> 4) as i32 | bit2 as i32;
+                    h0 += lo * (q8[k] as i32);
+                    h1 += hi * (q8[32 + k] as i32);
+                }
+                ia += h0 * sc[j][0] + h1 * sc[j][1];
+            }
+            acc[t] -= (bias as f32) * dmin;
+            acc[t] += (ia as f32) * d;
+        }
+    }
+    acc
+}
+
+fn gemm_rows_q6k(w: &[u8], ys: &[Q8K]) -> Vec<f32> {
+    let nt = ys.len();
+    let nb = ys[0].d.len();
+    let mut sum = vec![0.0f32; nt];
+    for i in 0..nb {
+        let b = &w[i * 210..];
+        let d_all = f16_at(b, 208);
+        let scales: &[i8] = bytemuck::cast_slice(&b[192..208]);
+        // The 16-byte weight groups depend only on the row: unpack once.
+        let mut q6v = [[[0u8; 16]; 4]; 4];
+        for (j, half) in (0..2).flat_map(|j| (0..2).map(move |half| (j, half))) {
+            let qh = &b[128 + 32 * j..128 + 32 * j + 32];
+            let q6 = &b[64 * j..64 * j + 64];
+            for t in 0..4 {
+                for k in 0..16 {
+                    let qh_bits = (qh[k + 16 * (t % 2)] >> (2 * (t / 2) + 4 * half)) & 3;
+                    let low = if half == 0 {
+                        q6[16 * t + k] & 0xf
+                    } else {
+                        q6[16 * t + k] >> 4
+                    };
+                    q6v[2 * j + half][t][k] = low | (qh_bits << 4);
+                }
+            }
+        }
+        for (t, y) in ys.iter().enumerate() {
+            let q8 = &y.qs[i * 256..i * 256 + 256];
+            let mut si = 0usize;
+            let mut isum = 0i32;
+            for j in 0..2 {
+                for half in 0..2 {
+                    let q8h = &q8[128 * j + 64 * half..128 * j + 64 * half + 64];
+                    for (g, grp) in q6v[2 * j + half].iter().enumerate() {
+                        let mut h = 0i32;
+                        for k in 0..16 {
+                            h += (grp[k] as i32) * (q8h[16 * g + k] as i32);
+                        }
+                        isum += h * (scales[si + g] as i32);
+                    }
+                    si += 4;
+                }
+            }
+            let mut isum_mins = 0i32;
+            for j in 0..16 {
+                isum_mins += (y.bsums[i * 16 + j] as i32) * (scales[j] as i32);
+            }
+            sum[t] += ((isum - 32 * isum_mins) as f32) * (d_all * y.d[i]);
+        }
+    }
+    sum
+}
+
+fn gemm_rows_q8_0(w: &[u8], a: &[Q8_0A]) -> Vec<f32> {
+    let nt = a.len();
+    let nb = a[0].d.len();
+    let mut acc = vec![0.0f32; nt];
+    for b in 0..nb {
+        let wb = &w[b * 34..];
+        let wd = f16_at(wb, 0);
+        for (t, a) in a.iter().enumerate() {
+            let ab = &a.qs[b * 32..(b + 1) * 32];
+            let mut sumi = 0i32;
+            for k in 0..32 {
+                sumi += (wb[2 + k] as i8 as i32) * (ab[k] as i32);
+            }
+            acc[t] = (sumi as f32).mul_add(wd * a.d[b], acc[t]);
+        }
+    }
+    acc
+}
+
 /// Rows llama.cpp sends through the 4-row GEMM tile: `n - n % 4` when the batch has
 /// more than 3 rows, none otherwise (the rest go through the GEMV).
 fn gemm_rows(n: usize) -> usize {
@@ -1340,28 +1533,40 @@ fn matvec_inner(m: &Mat, x: &[f32]) -> Vec<f32> {
                 let a = quantize_q8_k(x);
                 (0..m.rows)
                     .into_par_iter()
-                    .map(|r| dot_q4k_gemm_row(m.row(r), &a))
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_row(m.ty, m.row(r), &a)
+                            .unwrap_or_else(|| dot_q4k_gemm_row(m.row(r), &a))
+                    })
                     .collect()
             }
             GgmlType::Q5K => {
                 let a = quantize_q8_k(x);
                 (0..m.rows)
                     .into_par_iter()
-                    .map(|r| dot_q5k_gemm_row(m.row(r), &a))
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_row(m.ty, m.row(r), &a)
+                            .unwrap_or_else(|| dot_q5k_gemm_row(m.row(r), &a))
+                    })
                     .collect()
             }
             GgmlType::Q6K => {
                 let a = quantize_q8_k(x);
                 (0..m.rows)
                     .into_par_iter()
-                    .map(|r| dot_q6k_gemm_row(m.row(r), &a))
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_row(m.ty, m.row(r), &a)
+                            .unwrap_or_else(|| dot_q6k_gemm_row(m.row(r), &a))
+                    })
                     .collect()
             }
             GgmlType::Q8_0 => {
                 let a = quantize_q8_0_gemm(x);
                 (0..m.rows)
                     .into_par_iter()
-                    .map(|r| dot_q8_0_gemm_row(m.row(r), &a))
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_row_q8_0(m.row(r), &a)
+                            .unwrap_or_else(|| dot_q8_0_gemm_row(m.row(r), &a))
+                    })
                     .collect()
             }
             GgmlType::F32 => {
@@ -1475,6 +1680,92 @@ fn matvec_generic(m: &Mat, x: &[f32]) -> Vec<f32> {
         .into_par_iter()
         .map(|r| crate::cpu_moe::dot_q8k(m.ty, m.row(r), &a))
         .collect()
+}
+
+/// Token-blocked GEMM for the batched prefill: the same per-output arithmetic as
+/// the single-token [`matvec`] in `DotMode::Gemm`, with each weight row read once
+/// for the whole token block. Returns one row per input token.
+fn matvec_batch(m: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    phase::time(1, || matvec_batch_inner(m, xs))
+}
+
+fn matvec_batch_inner(m: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let nt = xs.len();
+    assert!(nt > 0);
+    assert!(xs.iter().all(|x| x.len() == m.cols));
+    // Rows come back as [row][token]; transpose to [token][row].
+    let transpose = |rows: Vec<Vec<f32>>| -> Vec<Vec<f32>> {
+        let mut out = vec![vec![0.0f32; m.rows]; nt];
+        for (r, vals) in rows.iter().enumerate() {
+            for (t, &v) in vals.iter().enumerate() {
+                out[t][r] = v;
+            }
+        }
+        out
+    };
+    match m.ty {
+        GgmlType::Q4K => {
+            let a: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            transpose(
+                (0..m.rows)
+                    .into_par_iter()
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q4K, m.row(r), &a)
+                            .unwrap_or_else(|| gemm_rows_q4k(m.row(r), &a))
+                    })
+                    .collect(),
+            )
+        }
+        GgmlType::Q5K => {
+            let a: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            transpose(
+                (0..m.rows)
+                    .into_par_iter()
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q5K, m.row(r), &a)
+                            .unwrap_or_else(|| gemm_rows_q5k(m.row(r), &a))
+                    })
+                    .collect(),
+            )
+        }
+        GgmlType::Q6K => {
+            let a: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            transpose(
+                (0..m.rows)
+                    .into_par_iter()
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q6K, m.row(r), &a)
+                            .unwrap_or_else(|| gemm_rows_q6k(m.row(r), &a))
+                    })
+                    .collect(),
+            )
+        }
+        GgmlType::Q8_0 => {
+            let a: Vec<Q8_0A> = xs.iter().map(|x| quantize_q8_0_gemm(x)).collect();
+            transpose(
+                (0..m.rows)
+                    .into_par_iter()
+                    .map(|r| {
+                        crate::cpu_moe::neon_gemm_rows_q8_0(m.row(r), &a)
+                            .unwrap_or_else(|| gemm_rows_q8_0(m.row(r), &a))
+                    })
+                    .collect(),
+            )
+        }
+        GgmlType::F32 => {
+            let w: &[f32] = bytemuck::cast_slice(m.data);
+            transpose(
+                (0..m.rows)
+                    .into_par_iter()
+                    .map(|r| {
+                        let row = &w[r * m.cols..(r + 1) * m.cols];
+                        xs.iter().map(|x| dot_f32_exact(row, x)).collect()
+                    })
+                    .collect(),
+            )
+        }
+        _ => xs.iter().map(|x| matvec_generic(m, x)).collect(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1688,19 +1979,38 @@ impl<'a> Model<'a> {
     }
 
     fn full_attn(&self, st: &mut State, li: usize, w: &FullAttn, x: &[f32]) -> Result<Vec<f32>> {
+        let pos = st.pos;
+        let q_full = matvec(&w.q, x);
+        let mut k = matvec(&w.k, x);
+        let v = matvec(&w.v, x);
+        let out = self.full_attn_core(st, li, w, pos, &q_full, &mut k, &v);
+        let res = matvec(&w.out, &out);
+        dump(&format!("attn_output-{li}"), &res);
+        Ok(res)
+    }
+
+    /// Everything after a full-attention layer's Q/K/V projections for one token:
+    /// per-head norms, RoPE at `pos`, the KV append, the attention row and the
+    /// output gate. The projections are the caller's, so a token block can run
+    /// them as one GEMM.
+    fn full_attn_core(
+        &self,
+        st: &mut State,
+        li: usize,
+        w: &FullAttn,
+        pos: usize,
+        q_full: &[f32],
+        k: &mut [f32],
+        v: &[f32],
+    ) -> Vec<f32> {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;
         let nh = cfg.n_heads;
         let nkv = cfg.n_kv;
         let qd = nh * hd;
-        let pos = st.pos;
-
-        let q_full = matvec(&w.q, x);
-        let mut k = matvec(&w.k, x);
-        let v = matvec(&w.v, x);
-        dump(&format!("Qcur_full-{li}"), &q_full);
-        dump(&format!("Kcur-{li}"), &k);
-        dump(&format!("Vcur-{li}"), &v);
+        dump(&format!("Qcur_full-{li}"), q_full);
+        dump(&format!("Kcur-{li}"), k);
+        dump(&format!("Vcur-{li}"), v);
         let mut q = vec![0.0f32; qd];
         let mut gate = vec![0.0f32; qd];
         for h in 0..nh {
@@ -1723,7 +2033,7 @@ impl<'a> Model<'a> {
             }
         }
         dump(&format!("Qcur_normed-{li}"), &q);
-        dump(&format!("Kcur_normed-{li}"), &k);
+        dump(&format!("Kcur_normed-{li}"), k);
         for h in 0..nh {
             self.rope_head(&mut q[h * hd..(h + 1) * hd], pos);
         }
@@ -1731,7 +2041,7 @@ impl<'a> Model<'a> {
             self.rope_head(&mut k[h * hd..(h + 1) * hd], pos);
         }
         dump(&format!("Qcur-{li}"), &q);
-        dump(&format!("Kcur-{li}"), &k);
+        dump(&format!("Kcur-{li}"), k);
 
         // Append K/V as F16 (the cache type), keeping the widened values.
         let kc = &mut st.kv_k[li];
@@ -1786,9 +2096,37 @@ impl<'a> Model<'a> {
             *o *= g;
         }
         dump(&format!("attn_gated-{li}"), &out);
-        let res = matvec(&w.out, &out);
-        dump(&format!("attn_output-{li}"), &res);
-        Ok(res)
+        out
+    }
+
+    /// Token-blocked full attention: Q/K/V projections for the whole block as one
+    /// GEMM, then each token's cache update and attention row in order.
+    fn full_attn_batch(
+        &self,
+        st: &mut State,
+        li: usize,
+        w: &FullAttn,
+        xs: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        let base = st.pos;
+        let qf = matvec_batch(&w.q, xs);
+        let ks = matvec_batch(&w.k, xs);
+        let vs = matvec_batch(&w.v, xs);
+        let outs: Vec<Vec<f32>> = (0..xs.len())
+            .map(|t| {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                let mut k = ks[t].clone();
+                self.full_attn_core(st, li, w, base + t, &qf[t], &mut k, &vs[t])
+            })
+            .collect();
+        let res = matvec_batch(&w.out, &outs);
+        if dump_dir().is_some() {
+            for (t, row) in res.iter().enumerate() {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                dump(&format!("attn_output-{li}"), row);
+            }
+        }
+        res
     }
 
     /// One query row of llama.cpp's tiled flash attention
@@ -1904,6 +2242,28 @@ impl<'a> Model<'a> {
         w: &LinearAttn,
         x: &[f32],
     ) -> Result<Vec<f32>> {
+        let qkv = matvec(&w.qkv, x);
+        let z = matvec(&w.gate, x);
+        let alpha = matvec(&w.alpha, x);
+        let beta = matvec(&w.beta, x);
+        let out = self.linear_attn_core(st, li, w, &qkv, &z, &alpha, &beta);
+        let res = matvec(&w.out, &out);
+        dump(&format!("linear_attn_out-{li}"), &res);
+        Ok(res)
+    }
+
+    /// Everything after a linear-attention layer's four projections for one token:
+    /// the causal convolution, the GDN delta-rule recurrence and the gated norm.
+    fn linear_attn_core(
+        &self,
+        st: &mut State,
+        li: usize,
+        w: &LinearAttn,
+        qkv: &[f32],
+        z: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+    ) -> Vec<f32> {
         let cfg = &self.cfg;
         let hd = cfg.ssm_dk;
         let nk = cfg.ssm_nk;
@@ -1912,14 +2272,10 @@ impl<'a> Model<'a> {
         let vdim = nv * hd;
         let conv_dim = 2 * kdim + vdim;
 
-        let qkv = matvec(&w.qkv, x);
-        let z = matvec(&w.gate, x);
-        let alpha = matvec(&w.alpha, x);
-        let beta = matvec(&w.beta, x);
-        dump(&format!("linear_attn_qkv_mixed-{li}"), &qkv);
-        dump(&format!("z-{li}"), &z);
-        dump(&format!("alpha-{li}"), &alpha);
-        dump(&format!("beta-{li}"), &beta);
+        dump(&format!("linear_attn_qkv_mixed-{li}"), qkv);
+        dump(&format!("z-{li}"), z);
+        dump(&format!("alpha-{li}"), alpha);
+        dump(&format!("beta-{li}"), beta);
 
         // Causal convolution over [conv state | new token], kernel 4.
         let cs = &mut st.conv[li];
@@ -2023,9 +2379,36 @@ impl<'a> Model<'a> {
             }
         }
         dump(&format!("final_output-{li}"), &out);
-        let res = matvec(&w.out, &out);
-        dump(&format!("linear_attn_out-{li}"), &res);
-        Ok(res)
+        out
+    }
+
+    /// Token-blocked linear attention: the four projections for the whole block as
+    /// one GEMM, then each token's convolution and recurrence update in order.
+    fn linear_attn_batch(
+        &self,
+        st: &mut State,
+        li: usize,
+        w: &LinearAttn,
+        xs: &[Vec<f32>],
+    ) -> Vec<Vec<f32>> {
+        let qkv = matvec_batch(&w.qkv, xs);
+        let z = matvec_batch(&w.gate, xs);
+        let alpha = matvec_batch(&w.alpha, xs);
+        let beta = matvec_batch(&w.beta, xs);
+        let outs: Vec<Vec<f32>> = (0..xs.len())
+            .map(|t| {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                self.linear_attn_core(st, li, w, &qkv[t], &z[t], &alpha[t], &beta[t])
+            })
+            .collect();
+        let res = matvec_batch(&w.out, &outs);
+        if dump_dir().is_some() {
+            for (t, row) in res.iter().enumerate() {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                dump(&format!("linear_attn_out-{li}"), row);
+            }
+        }
+        res
     }
 
     /// One token through the stack. `want_logits` skips the final norm and LM head for
@@ -2084,9 +2467,69 @@ impl<'a> Model<'a> {
         Ok(logits)
     }
 
+    /// Batched prefill for a token block that llama.cpp runs through the GEMM
+    /// arithmetic: every projection is one token-blocked GEMM, while the
+    /// state-dependent parts (KV cache, convolution, GDN recurrence) run in token
+    /// order, so each token's result matches the per-token path bit for bit.
+    fn forward_batch_gemm(&self, st: &mut State, tokens: &[u32]) -> Result<()> {
+        let cfg = &self.cfg;
+        let n = tokens.len();
+        let mut cur: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| phase::time(0, || self.dequant_embd_row(t as usize)))
+            .collect();
+        dump_rows("model.input_embed", &cur);
+        for (il, layer) in self.layers.iter().enumerate() {
+            let xn: Vec<Vec<f32>> = cur
+                .iter()
+                .map(|c| phase::time(4, || rms_norm_w(c, layer.attn_norm, cfg.eps)))
+                .collect();
+            dump_rows(&format!("attn_norm-{il}"), &xn);
+            let attn = match &layer.attn {
+                AttnKind::Full(w) => phase::time(3, || self.full_attn_batch(st, il, w, &xn)),
+                AttnKind::Linear(w) => phase::time(2, || self.linear_attn_batch(st, il, w, &xn)),
+            };
+            let resid: Vec<Vec<f32>> = attn
+                .iter()
+                .zip(&cur)
+                .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x + y).collect())
+                .collect();
+            dump_rows(&format!("attn_residual-{il}"), &resid);
+            let xn2: Vec<Vec<f32>> = resid
+                .iter()
+                .map(|c| phase::time(4, || rms_norm_w(c, layer.post_norm, cfg.eps)))
+                .collect();
+            dump_rows(&format!("attn_post_norm-{il}"), &xn2);
+            let g = matvec_batch(&layer.ffn_gate, &xn2);
+            let u = matvec_batch(&layer.ffn_up, &xn2);
+            let act: Vec<Vec<f32>> = g
+                .iter()
+                .zip(&u)
+                .map(|(g, u)| {
+                    g.iter()
+                        .map(|&gv| silu_ggml(gv))
+                        .zip(u)
+                        .map(|(s, &uv)| s * uv)
+                        .collect()
+                })
+                .collect();
+            let d = matvec_batch(&layer.ffn_down, &act);
+            dump_rows(&format!("ffn_out-{il}"), &d);
+            cur = d
+                .iter()
+                .zip(&resid)
+                .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x + y).collect())
+                .collect();
+            dump_rows(&format!("post_ffn-{il}"), &cur);
+            dump_rows(&format!("l_out-{il}"), &cur);
+        }
+        st.pos += n;
+        Ok(())
+    }
+
     /// Run a batch of tokens as one llama.cpp ubatch: the first `n - n % 4` rows
-    /// (when `n > 3`) go through the 4-row repack GEMM arithmetic and the tail rows
-    /// through the GEMV. Returns the last row's logits.
+    /// (when `n > 3`) go through the GEMM arithmetic as one token-blocked pass and
+    /// the tail rows through the GEMV. Returns the last row's logits.
     pub fn forward_batch(&self, st: &mut State, tokens: &[u32]) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "qwen35: empty batch");
         let n = tokens.len();
@@ -2094,16 +2537,23 @@ impl<'a> Model<'a> {
         // llama.cpp tiles the flash attention at 64 query rows; the exact
         // arithmetic switches there even though the result is row-separable.
         ATTN_TILED.store(u8::from(n >= 64), Ordering::Relaxed);
+        DUMP_BATCH.store(n, Ordering::Relaxed);
+        // The last token always takes the per-token path: its final layer is
+        // cropped to the output rows, so its FFN runs as GEMVs and the head runs.
+        let block = if n_gemm == n { n - 1 } else { n_gemm };
+        if block > 0 {
+            set_dot_mode(DotMode::Gemm);
+            self.forward_batch_gemm(st, &tokens[..block])?;
+        }
         let mut logits = Vec::new();
-        for (t, &tok) in tokens.iter().enumerate() {
+        for t in block..n {
             DUMP_TOKEN.store(t, Ordering::Relaxed);
-            DUMP_BATCH.store(n, Ordering::Relaxed);
             set_dot_mode(if t < n_gemm {
                 DotMode::Gemm
             } else {
                 DotMode::Gemv
             });
-            logits = self.forward_inner(st, tok, t + 1 == n)?;
+            logits = self.forward_inner(st, tokens[t], t + 1 == n)?;
         }
         set_dot_mode(DotMode::Gemv);
         dump_end_step();
@@ -2218,6 +2668,103 @@ mod tests {
 
     /// The NEON kernels must reproduce the scalar reference bit for bit, on random
     /// data and on the edge patterns (zeros, saturated codes, extreme scales).
+
+    #[test]
+    fn token_blocked_gemm_rows_match_the_single_row_kernels() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for trial in 0..6 {
+            let nb = 4usize;
+            let mut q4 = vec![0u8; nb * 144];
+            let mut q5 = vec![0u8; nb * 176];
+            let mut q6 = vec![0u8; nb * 210];
+            let mut q8w = vec![0u8; 32 * 34];
+            for b in 0..nb {
+                let d = match trial {
+                    2 => 0.0,
+                    3 => 65504.0,
+                    4 => 1e-5,
+                    _ => 0.001 + (rng.next() & 0xFF) as f32 / 4096.0,
+                };
+                let b4 = &mut q4[b * 144..(b + 1) * 144];
+                let b5 = &mut q5[b * 176..(b + 1) * 176];
+                let b6 = &mut q6[b * 210..(b + 1) * 210];
+                for blk in [b4, b5] {
+                    blk[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f16::from_f32(d * 0.5).to_le_bytes());
+                    for byte in blk[4..].iter_mut() {
+                        *byte = match trial {
+                            2 => 0,
+                            3 => 0xFF,
+                            _ => rng.next() as u8,
+                        };
+                    }
+                }
+                b6[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+                for byte in b6[2..].iter_mut() {
+                    *byte = match trial {
+                        2 => 0,
+                        3 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+            }
+            for b in 0..32 {
+                let o = b * 34;
+                q8w[o..o + 2].copy_from_slice(
+                    &f16::from_f32(0.01 + (rng.next() & 0xFF) as f32 / 8192.0).to_le_bytes(),
+                );
+                for byte in q8w[o + 2..o + 34].iter_mut() {
+                    *byte = match trial {
+                        2 => 0,
+                        3 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+            }
+            let xs: Vec<Vec<f32>> = (0..5)
+                .map(|_| {
+                    (0..1024)
+                        .map(|k| match (trial, k % 5) {
+                            (2, _) => 0.0,
+                            (3, 1) => 1e-42,
+                            (3, 2) => -1e-42,
+                            (3, 3) => 1.0,
+                            _ => rng.f32(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let ak: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            let a0: Vec<Q8_0A> = xs.iter().map(|x| quantize_q8_0_gemm(x)).collect();
+            // The token-blocked kernels must reproduce each token's single-row
+            // result bit for bit, scalar mirror and NEON alike.
+            let check = |got: &[f32], want: &[f32], what: &str| {
+                for (t, (g, w)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(g.to_bits(), w.to_bits(), "{what}: token {t}: {g} vs {w}");
+                }
+            };
+            let want4: Vec<f32> = ak.iter().map(|a| dot_q4k_gemm_row(&q4, a)).collect();
+            check(&gemm_rows_q4k(&q4, &ak), &want4, "q4k scalar");
+            if let Some(v) = crate::cpu_moe::neon_gemm_rows(GgmlType::Q4K, &q4, &ak) {
+                check(&v, &want4, "q4k neon");
+            }
+            let want5: Vec<f32> = ak.iter().map(|a| dot_q5k_gemm_row(&q5, a)).collect();
+            check(&gemm_rows_q5k(&q5, &ak), &want5, "q5k scalar");
+            if let Some(v) = crate::cpu_moe::neon_gemm_rows(GgmlType::Q5K, &q5, &ak) {
+                check(&v, &want5, "q5k neon");
+            }
+            let want6: Vec<f32> = ak.iter().map(|a| dot_q6k_gemm_row(&q6, a)).collect();
+            check(&gemm_rows_q6k(&q6, &ak), &want6, "q6k scalar");
+            if let Some(v) = crate::cpu_moe::neon_gemm_rows(GgmlType::Q6K, &q6, &ak) {
+                check(&v, &want6, "q6k neon");
+            }
+            let want8: Vec<f32> = a0.iter().map(|a| dot_q8_0_gemm_row(&q8w, a)).collect();
+            check(&gemm_rows_q8_0(&q8w, &a0), &want8, "q8_0 scalar");
+            if let Some(v) = crate::cpu_moe::neon_gemm_rows_q8_0(&q8w, &a0) {
+                check(&v, &want8, "q8_0 neon");
+            }
+        }
+    }
 
     #[test]
     fn prefill_row_split_matches_llama_cpp() {
