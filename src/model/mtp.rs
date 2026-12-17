@@ -257,7 +257,7 @@ impl Model {
         let mut batch = Vec::with_capacity(k + 1);
         batch.push(pending);
         batch.extend_from_slice(&drafts);
-        let greedy = sampler.is_greedy();
+        let greedy = sampler.mode() == crate::sampler::SamplingMode::Greedy;
         let out = self.forward_ext(
             &batch,
             st,

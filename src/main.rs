@@ -999,7 +999,7 @@ fn main() -> Result<()> {
             .filter_map(|s| tok.token_id(s))
             .chain([tok.eos])
             .collect();
-        let spec_k = if model.has_mtp() { args.mtp } else { 0 };
+        let spec_k = generate::Params::effective_spec_k(args.mtp, model.has_mtp());
         if args.mtp > 0 && !model.has_mtp() {
             eprintln!("warning: --mtp needs a GGUF with an MTP (nextn) block; ignoring");
         }

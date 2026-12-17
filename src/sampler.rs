@@ -20,11 +20,22 @@ impl Default for Params {
     }
 }
 
+/// How the next token is chosen: the argmax, or the temperature/top-k/top-p distribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplingMode {
+    Greedy,
+    Sampled,
+}
+
 impl Params {
     /// Greedy decoding is selected by either zero (or negative) temperature or `top_k == 1`.
-    /// The decode loop and `Sampler::sample` must agree on this rule.
-    pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0 || self.top_k == 1
+    /// The decode loop and `Sampler::sample` both read this one rule.
+    pub fn mode(&self) -> SamplingMode {
+        if self.temperature <= 0.0 || self.top_k == 1 {
+            SamplingMode::Greedy
+        } else {
+            SamplingMode::Sampled
+        }
     }
 }
 
@@ -39,8 +50,8 @@ impl Sampler {
         Self { p, state }
     }
 
-    pub fn is_greedy(&self) -> bool {
-        self.p.is_greedy()
+    pub fn mode(&self) -> SamplingMode {
+        self.p.mode()
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -52,7 +63,7 @@ impl Sampler {
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         let argmax = || crate::vec::backend().argmax(logits) as u32;
-        if self.p.is_greedy() {
+        if self.mode() == SamplingMode::Greedy {
             return argmax();
         }
         let k = if self.p.top_k == 0 {
@@ -103,16 +114,19 @@ mod tests {
     #[test]
     fn greedy_rule() {
         let base = Params::default();
-        let greedy = |temperature, top_k| Params {
-            temperature,
-            top_k,
-            ..base.clone()
+        let mode = |temperature, top_k| {
+            Params {
+                temperature,
+                top_k,
+                ..base.clone()
+            }
+            .mode()
         };
-        assert!(greedy(1.0, 1).is_greedy());
-        assert!(greedy(0.0, 20).is_greedy());
-        assert!(greedy(-0.5, 20).is_greedy());
-        assert!(!greedy(0.7, 20).is_greedy());
-        assert!(!greedy(1.0, 0).is_greedy());
+        assert_eq!(mode(1.0, 1), SamplingMode::Greedy);
+        assert_eq!(mode(0.0, 20), SamplingMode::Greedy);
+        assert_eq!(mode(-0.5, 20), SamplingMode::Greedy);
+        assert_eq!(mode(0.7, 20), SamplingMode::Sampled);
+        assert_eq!(mode(1.0, 0), SamplingMode::Sampled);
     }
 
     #[test]
