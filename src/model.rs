@@ -55,7 +55,7 @@ use crate::cpu_moe::{self, CpuDecodeJob, CpuExpertJob};
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, fmt};
-use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, RadixTree};
+use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, MatchMode, RadixTree};
 use anyhow::{Context, Result, bail, ensure};
 use lm_loader::{Gguf, TensorInfo, TensorSession, ValidationError};
 use rayon::prelude::*;
@@ -993,10 +993,14 @@ impl Model {
         st: &mut State,
     ) -> Result<(Vec<f32>, usize)> {
         ensure!(!prompt.is_empty(), "empty prompt");
-        let require_gdn = self.has_gdn();
+        let mode = if self.has_gdn() {
+            MatchMode::NeedGdn
+        } else {
+            MatchMode::Any
+        };
         let m = self
             .radix
-            .match_prefix(prompt, &mut self.kv_pool.pages, require_gdn, true);
+            .match_prefix(prompt, &mut self.kv_pool.pages, mode, true);
         let matched = m.matched_tokens;
         if matched > 0 {
             st.page_table.extend_from_slice(&m.pages);

@@ -114,10 +114,14 @@ impl Model {
     ) -> Result<(Vec<f32>, Buf, usize)> {
         ensure!(!prompt.is_empty(), "empty prompt");
         let hidden = self.cfg.hidden;
-        let require_gdn = self.has_gdn();
+        let mode = if self.has_gdn() {
+            MatchMode::NeedGdn
+        } else {
+            MatchMode::Any
+        };
         let m = self
             .radix
-            .match_prefix(prompt, &mut self.kv_pool.pages, require_gdn, true);
+            .match_prefix(prompt, &mut self.kv_pool.pages, mode, true);
         let matched = m.matched_tokens;
         let mut carry: Option<Buf> = None;
         if matched > 0 {
