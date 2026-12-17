@@ -105,6 +105,20 @@ enum StopCause {
     ClientGone,
 }
 
+/// OpenAI `finish_reason` for one terminal state. A text stop string always ends the
+/// response as `stop`; otherwise the decode loop's own stop reason decides, so context
+/// exhaustion reports `length` instead of being mistaken for a natural stop.
+fn finish_reason(cause: StopCause, stop: generate::StopReason) -> &'static str {
+    use generate::StopReason;
+    if cause == StopCause::StopString {
+        return "stop";
+    }
+    match stop {
+        StopReason::StopToken | StopReason::Callback => "stop",
+        StopReason::MaxNew | StopReason::ContextFull => "length",
+    }
+}
+
 /// Generated text: reasoning inside the `<think>` block, or the answer after it.
 #[derive(Debug, PartialEq, Eq)]
 enum Piece {
@@ -190,11 +204,7 @@ impl Engine {
                         let _ = reply.send(Msg::Piece(piece));
                     }
                 }
-                let reason = if cause == StopCause::StopString || out.generated < job.max_new {
-                    "stop"
-                } else {
-                    "length"
-                };
+                let reason = finish_reason(cause, out.stop);
                 let _ = reply.send(Msg::Done(Finish {
                     reason,
                     prompt_tokens: prompt.len(),
@@ -234,6 +244,28 @@ pub trait CpuRunner {
     fn decode(&self, st: &mut Self::State, token: u32) -> Result<Vec<f32>>;
 }
 
+/// How the CPU engine's decode loop ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpuExit {
+    StopToken,
+    TextStop,
+    ClientGone,
+    /// `max_new` tokens emitted, or a context-limited budget ran out.
+    Budget,
+}
+
+/// Stop reason for one CPU engine turn. A budget smaller than the request means the
+/// context, not `max_new`, ended the turn.
+fn cpu_stop_reason(exit: CpuExit, context_limited: bool) -> generate::StopReason {
+    use generate::StopReason;
+    match exit {
+        CpuExit::StopToken => StopReason::StopToken,
+        CpuExit::TextStop | CpuExit::ClientGone => StopReason::Callback,
+        CpuExit::Budget if context_limited => StopReason::ContextFull,
+        CpuExit::Budget => StopReason::MaxNew,
+    }
+}
+
 /// The CPU engine: same job protocol as the GPU engine, but the forward is the
 /// direct-CPU path and the state is the CPU model's.
 struct CpuEngine<M: CpuRunner> {
@@ -266,15 +298,19 @@ impl<M: CpuRunner> CpuEngine<M> {
         let reply = &job.reply;
         let tok = &self.tok;
         let max_new = job.max_new.min(self.ctx - prompt.len() - 1);
+        let context_limited = max_new < job.max_new;
+        let mut stop = cpu_stop_reason(CpuExit::Budget, context_limited);
         let mut generated = 0;
         while generated < max_new {
             let next = sampler.sample(&logits);
             if self.base.stop.contains(&next) {
+                stop = cpu_stop_reason(CpuExit::StopToken, context_limited);
                 break;
             }
-            let (pieces, stop) = text.push(&tok.token_bytes(next));
-            if stop {
+            let (pieces, text_stop) = text.push(&tok.token_bytes(next));
+            if text_stop {
                 cause = StopCause::StopString;
+                stop = cpu_stop_reason(CpuExit::TextStop, context_limited);
             }
             let mut gone = false;
             for piece in pieces {
@@ -286,7 +322,11 @@ impl<M: CpuRunner> CpuEngine<M> {
                     break;
                 }
             }
-            if gone || stop {
+            if gone {
+                stop = cpu_stop_reason(CpuExit::ClientGone, context_limited);
+                break;
+            }
+            if text_stop {
                 break;
             }
             generated += 1;
@@ -297,11 +337,7 @@ impl<M: CpuRunner> CpuEngine<M> {
                 let _ = reply.send(Msg::Piece(piece));
             }
         }
-        let reason = if cause == StopCause::StopString || generated < job.max_new {
-            "stop"
-        } else {
-            "length"
-        };
+        let reason = finish_reason(cause, stop);
         let _ = reply.send(Msg::Done(Finish {
             reason,
             prompt_tokens: prompt.len(),
@@ -1016,6 +1052,54 @@ mod tests {
             out.push(data);
         }
         out
+    }
+
+    #[test]
+    fn finish_reason_names_the_stop() {
+        use generate::StopReason;
+        assert_eq!(
+            finish_reason(StopCause::None, StopReason::StopToken),
+            "stop"
+        );
+        assert_eq!(finish_reason(StopCause::None, StopReason::Callback), "stop");
+        assert_eq!(finish_reason(StopCause::None, StopReason::MaxNew), "length");
+        assert_eq!(
+            finish_reason(StopCause::None, StopReason::ContextFull),
+            "length"
+        );
+        assert_eq!(
+            finish_reason(StopCause::StopString, StopReason::MaxNew),
+            "stop"
+        );
+    }
+
+    #[test]
+    fn cpu_stop_reason_names_each_exit() {
+        use generate::StopReason;
+        let mapped = |exit, context_limited| {
+            let stop = cpu_stop_reason(exit, context_limited);
+            (stop, finish_reason(StopCause::None, stop))
+        };
+        assert_eq!(
+            mapped(CpuExit::StopToken, false),
+            (StopReason::StopToken, "stop")
+        );
+        assert_eq!(
+            mapped(CpuExit::Budget, false),
+            (StopReason::MaxNew, "length")
+        );
+        assert_eq!(
+            mapped(CpuExit::Budget, true),
+            (StopReason::ContextFull, "length")
+        );
+        assert_eq!(
+            mapped(CpuExit::TextStop, false),
+            (StopReason::Callback, "stop")
+        );
+        assert_eq!(
+            mapped(CpuExit::ClientGone, false),
+            (StopReason::Callback, "stop")
+        );
     }
 
     #[test]

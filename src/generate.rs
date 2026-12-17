@@ -111,11 +111,26 @@ impl Params {
     }
 }
 
+/// Why the decode loop ended, so the caller does not have to infer it from counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopReason {
+    /// A stop token was sampled; it is not emitted.
+    StopToken,
+    /// `max_new` tokens were emitted.
+    #[default]
+    MaxNew,
+    /// The context has no room for another token.
+    ContextFull,
+    /// The token callback asked to stop (a stop string, or the client went away).
+    Callback,
+}
+
 #[cfg(feature = "cubecl")]
 #[derive(Default)]
 pub struct Outcome {
     pub radix_hit: usize,
     pub generated: usize,
+    pub stop: StopReason,
     pub prefill_secs: f64,
     pub decode_secs: f64,
     pub prefill_stats: Stats,
@@ -179,24 +194,30 @@ pub fn generate(
     };
     dump_row(&logits);
     let mut generated = 0usize;
-    let mut emit = |next: u32| -> Result<bool> {
+    let mut emit = |next: u32| -> Result<Option<StopReason>> {
         if p.stop.contains(&next) {
-            return Ok(true);
+            return Ok(Some(StopReason::StopToken));
         }
         generated += 1;
-        on_token(next)
+        Ok(on_token(next)?.then_some(StopReason::Callback))
     };
+    let mut stop = StopReason::MaxNew;
     let mut spec = SpecStats::default();
     match mode {
         DecodeMode::Speculative(k) => {
             let mut pending_token = sampler.sample(&logits);
             let mut emitted = 0usize;
             while emitted < p.max_new {
-                if emit(pending_token)? {
+                if let Some(why) = emit(pending_token)? {
+                    stop = why;
                     break;
                 }
                 emitted += 1;
-                if emitted >= p.max_new || !st.can_verify(k) {
+                if emitted >= p.max_new {
+                    break;
+                }
+                if !st.can_verify(k) {
+                    stop = StopReason::ContextFull;
                     break;
                 }
                 let hidden = h_prev
@@ -208,7 +229,12 @@ pub fn generate(
                 spec.accepted += out.accepted.len();
                 let mut stopped_while_drafting = false;
                 for d in out.accepted {
-                    if emitted >= p.max_new || emit(d)? {
+                    if emitted >= p.max_new {
+                        stopped_while_drafting = true;
+                        break;
+                    }
+                    if let Some(why) = emit(d)? {
+                        stop = why;
                         stopped_while_drafting = true;
                         break;
                     }
@@ -224,7 +250,12 @@ pub fn generate(
         DecodeMode::Greedy => {
             let mut next = sampler.sample(&logits);
             for _ in 0..p.max_new {
-                if emit(next)? || !st.can_decode() {
+                if let Some(why) = emit(next)? {
+                    stop = why;
+                    break;
+                }
+                if !st.can_decode() {
+                    stop = StopReason::ContextFull;
                     break;
                 }
                 next = model.forward_greedy(&[next], st)?;
@@ -233,7 +264,12 @@ pub fn generate(
         DecodeMode::Sampled => {
             for _ in 0..p.max_new {
                 let next = sampler.sample(&logits);
-                if emit(next)? || !st.can_decode() {
+                if let Some(why) = emit(next)? {
+                    stop = why;
+                    break;
+                }
+                if !st.can_decode() {
+                    stop = StopReason::ContextFull;
                     break;
                 }
                 logits = model.forward(&[next], st)?;
@@ -246,6 +282,7 @@ pub fn generate(
     Ok(Outcome {
         radix_hit,
         generated,
+        stop,
         prefill_secs,
         decode_secs: t1.elapsed().as_secs_f64(),
         prefill_stats: stats0.since(&stats_before),
