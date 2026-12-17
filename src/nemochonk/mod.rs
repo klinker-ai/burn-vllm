@@ -267,7 +267,7 @@ mod tests {
         assert!(mtp.draft(&x, 0).is_err());
         let _: MtpW = MtpW::default();
 
-        assert!(vision::embed_images(&cfg, &VisionW, &[], 0, 0).is_err());
+        assert!(vision::embed_images(&cfg, &VisionW::default(), &[], 0, 0).is_err());
     }
 
     #[test]
