@@ -1,0 +1,377 @@
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 879efb2..1d8d82c 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -307,6 +307,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "Qwen3_5MoeForCausalLM": "qwen",
+     "Qwen3_5MoeForConditionalGeneration": "qwen",
+     "Qwen3_5TextModel": "qwen",
++    "QuokkaForCausalLM": "qwen",
++    "QuokkaForConditionalGeneration": "qwen",
+     "Qwen4ExpForCausalLM": "qwen4exp",
+     "Qwen4ExpForConditionalGeneration": "qwen4exp",
+     "Qwen4MoeForCausalLM": "qwen4exp",
+diff --git a/conversion/qwen.py b/conversion/qwen.py
+index 02e4cb3..cd8c29c 100644
+--- a/conversion/qwen.py
++++ b/conversion/qwen.py
+@@ -777,6 +777,35 @@ class Qwen3_5TextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+         self._try_set_pooling_type()
+ 
+ 
++@ModelBase.register("QuokkaForConditionalGeneration", "QuokkaForCausalLM")
++class QuokkaTextModel(Qwen3_5TextModel):
++    # reuses the Qwen3.5 conversion and adds the Relay layer, an F32 affine map on the residual stream
++    model_arch = gguf.MODEL_ARCH.QUOKKA
++    no_mtp = True
++
++    def set_vocab(self):
++        import transformers
++        # transformers < 5 has no Qwen3_5Tokenizer; its Qwen2 fast tokenizer reads the same tokenizer.json
++        if not hasattr(transformers, "Qwen3_5Tokenizer"):
++            transformers.Qwen3_5Tokenizer = transformers.Qwen3_5TokenizerFast = transformers.Qwen2TokenizerFast
++        super().set_vocab()
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        self.gguf_writer.add_relay_after_layer(self.hparams["relay_after_layer"])
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if name.removeprefix("model.") in ("relay.weight", "relay.bias"):
++            yield self.format_tensor_name(gguf.MODEL_TENSOR.RELAY, suffix="." + name.rsplit(".", 1)[1]), data_torch.float()
++            return
++        yield from super().modify_tensors(data_torch, name, bid)
++
++    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
++        if self.match_model_tensor_name(new_name, gguf.MODEL_TENSOR.RELAY, None):
++            return gguf.GGMLQuantizationType.F32
++        return super().tensor_force_quant(name, new_name, bid, n_dims)
++
++
+ @ModelBase.register("MiniCPMOCRForSequenceClassification")
+ class MiniCPMOCRSeqClsModel(Qwen3_5TextModel):
+     # OCR consistency judge: Qwen3.5 VL trunk with a value head read at the last token
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 0bb95db..acabf98 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -156,6 +156,7 @@ class Keys:
+         TOKEN_SHIFT_COUNT                 = "{arch}.token_shift_count"
+         INTERLEAVE_MOE_LAYER_STEP         = "{arch}.interleave_moe_layer_step"
+         FULL_ATTENTION_INTERVAL           = "{arch}.full_attention_interval"
++        RELAY_AFTER_LAYER                 = "{arch}.relay_after_layer"
+         NUM_LOOPS                         = "{arch}.num_loops"
+         SKIP_LOOP_FINAL_NORM              = "{arch}.skip_loop_final_norm"
+         HASH_LAYER_COUNT                  = "{arch}.hash_layer_count"
+@@ -652,6 +653,7 @@ class MODEL_ARCH(IntEnum):
+     QWEN3VLMOE       = auto()
+     QWEN35           = auto()
+     QWEN35MOE        = auto()
++    QUOKKA           = auto()
+     CLEF             = auto()
+     VLLM_DECISION2   = auto()
+     CLEF_OMNI        = auto()
+@@ -1112,6 +1114,7 @@ class MODEL_TENSOR(IntEnum):
+     ENC_OUTPUT_NORM      = auto()
+     CLS                  = auto() # classifier
+     CLS_OUT              = auto() # classifier output projection
++    RELAY                = auto() # Relay layer: affine map on the residual stream
+     CLS_NORM             = auto()
+     DECISION_HIDDEN_NORM          = auto()
+     DECISION_PROJ_MEMORY          = auto()
+@@ -1686,6 +1689,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
+     MODEL_ARCH.QWEN3VLMOE:       "qwen3vlmoe",
+     MODEL_ARCH.QWEN35:           "qwen35",
+     MODEL_ARCH.QWEN35MOE:        "qwen35moe",
++    MODEL_ARCH.QUOKKA:           "quokka",
+     MODEL_ARCH.CLEF:             "clef",
+     MODEL_ARCH.VLLM_DECISION2:   "vllm-decision2",
+     MODEL_ARCH.CLEF_OMNI:        "clef-omni",
+@@ -2145,6 +2149,7 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
+     MODEL_TENSOR.ENC_OUTPUT_NORM:           "enc.output_norm",
+     MODEL_TENSOR.CLS:                       "cls",
+     MODEL_TENSOR.CLS_OUT:                   "cls.output",
++    MODEL_TENSOR.RELAY:                     "relay",
+     MODEL_TENSOR.CLS_NORM:                  "cls.norm",
+     MODEL_TENSOR.DECISION_HIDDEN_NORM:          "decision.hidden_norm",
+     MODEL_TENSOR.DECISION_PROJ_MEMORY:          "decision.proj_memory",
+@@ -7468,6 +7473,8 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+     ],
+ }
+ 
++MODEL_TENSORS[MODEL_ARCH.QUOKKA] = MODEL_TENSORS[MODEL_ARCH.QWEN35] + [MODEL_TENSOR.RELAY]
++
+ # tensors that will not be serialized
+ MODEL_TENSOR_SKIP: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+     MODEL_ARCH.LLAMA: [
+diff --git a/gguf-py/gguf/gguf_writer.py b/gguf-py/gguf/gguf_writer.py
+index ba7e4c7..fe5e0b2 100644
+--- a/gguf-py/gguf/gguf_writer.py
++++ b/gguf-py/gguf/gguf_writer.py
+@@ -747,6 +747,9 @@ class GGUFWriter:
+     def add_full_attention_interval(self, interval: int) -> None:
+         self.add_uint32(Keys.LLM.FULL_ATTENTION_INTERVAL.format(arch=self.arch), interval)
+ 
++    def add_relay_after_layer(self, layer: int) -> None:
++        self.add_uint32(Keys.LLM.RELAY_AFTER_LAYER.format(arch=self.arch), layer)
++
+     def add_hash_layer_count(self, count: int) -> None:
+         self.add_uint32(Keys.LLM.HASH_LAYER_COUNT.format(arch=self.arch), count)
+ 
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e..1a6d8db 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -43,6 +43,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_QWEN3VL,          "qwen3vl"          },
+     { LLM_ARCH_QWEN3VLMOE,       "qwen3vlmoe"       },
+     { LLM_ARCH_QWEN35,           "qwen35"           },
++    { LLM_ARCH_QUOKKA,           "quokka"           },
+     { LLM_ARCH_QWEN35MOE,        "qwen35moe"        },
+     { LLM_ARCH_CLEF,             "clef"             },
+     { LLM_ARCH_CLEF_OMNI,        "clef-omni"        },
+@@ -287,6 +288,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_TOKEN_SHIFT_COUNT,                 "%s.token_shift_count"                 },
+     { LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         "%s.interleave_moe_layer_step"         },
+     { LLM_KV_FULL_ATTENTION_INTERVAL,           "%s.full_attention_interval"           },
++    { LLM_KV_RELAY_AFTER_LAYER,                 "%s.relay_after_layer"                 },
+     { LLM_KV_NUM_LOOPS,                         "%s.num_loops"                         },
+     { LLM_KV_SKIP_LOOP_FINAL_NORM,              "%s.skip_loop_final_norm"              },
+     { LLM_KV_HRM_LAYERS_PER_STACK,              "%s.hrm.layers_per_stack"              },
+@@ -668,6 +670,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_TOKEN_TYPES,                            "token_types" },
+     { LLM_TENSOR_CLS,                                    "cls" },
+     { LLM_TENSOR_CLS_OUT,                                "cls.output" },
++    { LLM_TENSOR_RELAY,                                  "relay" },
+     { LLM_TENSOR_CLS_NORM,                               "cls.norm" },
+     { LLM_TENSOR_DECISION_HIDDEN_NORM,                   "decision.hidden_norm" },
+     { LLM_TENSOR_DECISION_PROJ_MEMORY,                   "decision.proj_memory" },
+@@ -993,6 +996,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_OUTPUT,                     {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_CLS,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_CLS_OUT,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_RELAY,                      {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_CLS_NORM,                   {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_DECISION_HIDDEN_NORM,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_DECISION_PROJ_MEMORY,       {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+@@ -1513,6 +1517,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
+         case LLM_ARCH_RAON1_MINI:
+         case LLM_ARCH_GLM5_NEXT:
+         case LLM_ARCH_QWEN35:
++        case LLM_ARCH_QUOKKA:
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLOVER_MOE:
+         case LLM_ARCH_QWEN4EXP:
+@@ -1546,6 +1551,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+         case LLM_ARCH_KIMI_K31:
+         case LLM_ARCH_RAON1_MINI:
+         case LLM_ARCH_QWEN35:
++        case LLM_ARCH_QUOKKA:
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLOVER_MOE:
+         case LLM_ARCH_QWEN4EXP:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99..9195d24 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -47,6 +47,7 @@ enum llm_arch {
+     LLM_ARCH_QWEN3VLMOE,
+     LLM_ARCH_QWEN35,
+     LLM_ARCH_QWEN35MOE,
++    LLM_ARCH_QUOKKA,
+     LLM_ARCH_CLEF,
+     LLM_ARCH_CLEF_OMNI,
+     LLM_ARCH_VLLM_DECISION2,
+@@ -291,6 +292,7 @@ enum llm_kv {
+     LLM_KV_TOKEN_SHIFT_COUNT,
+     LLM_KV_INTERLEAVE_MOE_LAYER_STEP,
+     LLM_KV_FULL_ATTENTION_INTERVAL,
++    LLM_KV_RELAY_AFTER_LAYER,
+     LLM_KV_NUM_LOOPS,
+     LLM_KV_SKIP_LOOP_FINAL_NORM,
+     LLM_KV_HRM_LAYERS_PER_STACK,
+@@ -848,6 +850,7 @@ enum llm_tensor {
+     LLM_TENSOR_ENC_OUTPUT_NORM,
+     LLM_TENSOR_CLS,
+     LLM_TENSOR_CLS_OUT,
++    LLM_TENSOR_RELAY,
+     LLM_TENSOR_CLS_NORM,
+     LLM_TENSOR_DECISION_HIDDEN_NORM,
+     LLM_TENSOR_DECISION_PROJ_MEMORY,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e44..6d60a07 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -192,7 +192,7 @@ llama_context::llama_context(
+ 
+     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
+     cparams.rs_replay = cparams.n_rs_seq > 0 && (
+-            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
++            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QUOKKA || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+             model.arch == LLM_ARCH_CLOVER_MOE ||
+             // KDA
+             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index fc63dce..8d36406 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -371,6 +371,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_qwen3next(params);
+         case LLM_ARCH_QWEN35:
+             return new llama_model_qwen35(params);
++        case LLM_ARCH_QUOKKA:
++            return new llama_model_quokka(params);
+         case LLM_ARCH_QWEN35MOE:
+             return new llama_model_qwen35moe(params);
+         case LLM_ARCH_CLEF:
+@@ -766,7 +768,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+         }
+         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
+-        if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
++        if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QUOKKA || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                 ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_ZONOS3) {
+ 
+             // fused full attention layers with Q gate tensors that need n_embd doubled:
+@@ -1000,7 +1002,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 GGML_ASSERT(segments.size() == 1);
+                 // some models have Q gate tensors, for those cases the granularity needs to be doubled:
+                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+-                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
++                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QUOKKA || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                         ud->model->arch == LLM_ARCH_QWEN4EXP) {
+                     return {std::lcm(2*n_embd_q, blck_size_perf)};
+                 }
+@@ -1034,7 +1036,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
+                 // fused full attention layers need Q gate tensors handled like above:
+                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+-                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
++                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QUOKKA || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                         ud->model->arch == LLM_ARCH_QWEN4EXP) {
+                     return {std::lcm(2*n_embd_q, blck_size_perf), granularity_kv};
+                 }
+@@ -2787,6 +2789,7 @@ void llama_model::print_info() const {
+                 arch == LLM_ARCH_GRANITE_HYBRID ||
+                 arch == LLM_ARCH_QWEN3NEXT ||
+                 arch == LLM_ARCH_QWEN35 ||
++                arch == LLM_ARCH_QUOKKA ||
+                 arch == LLM_ARCH_QWEN35MOE ||
+                 arch == LLM_ARCH_CLOVER_MOE ||
+                 arch == LLM_ARCH_ZONOS3 ||
+@@ -3430,7 +3433,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                 // Dense MTP heads use a plain attention KV cache instead of the hybrid wrapper.
+                 const bool mtp_on_hybrid_qwen =
+                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+-                    (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
++                    (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QUOKKA || arch == LLM_ARCH_QWEN35MOE ||
+                      arch == LLM_ARCH_BAILINGMOE3);
+ 
+                 const bool mtp_on_hybrid_nemotron =
+@@ -3479,7 +3482,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         filter_recr = [&](uint32_t il) {
+                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
+                         };
+-                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
++                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QUOKKA || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
+                                arch == LLM_ARCH_ZONOS3) {
+                         filter_attn = [&](uint32_t il) {
+                             return il < hparams.n_layer() && !hparams.is_recr(il);
+@@ -4019,6 +4022,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_QWEN3VL:
+         case LLM_ARCH_QWEN3VLMOE:
+         case LLM_ARCH_QWEN35:
++        case LLM_ARCH_QUOKKA:
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLEF:
+         case LLM_ARCH_CLEF_OMNI:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 56f432f..bd7184c 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -443,6 +443,10 @@ struct llama_layer {
+     struct ggml_tensor * ssm_dt  = nullptr;
+     struct ggml_tensor * ssm_out = nullptr;
+ 
++    // Relay layer: affine map on the residual stream after this layer
++    struct ggml_tensor * relay   = nullptr;
++    struct ggml_tensor * relay_b = nullptr;
++
+     // mamba
+     struct ggml_tensor * ssm_conv1d = nullptr;
+     struct ggml_tensor * ssm_a      = nullptr;
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 2c93e16..99977a8 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -304,6 +304,9 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+     // do not quantize expert gating tensors
+     quantize &= name.find("ffn_gate_inp.weight") == std::string::npos;
+ 
++    // the Relay layer stays in F32
++    quantize &= name != "relay.weight";
++
+     // do not quantize the i32 token-id -> expert-id routing table (DeepSeek-V4)
+     quantize &= name.find("ffn_gate_tid2eid.weight") == std::string::npos;
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..82c6d81 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3256,6 +3256,15 @@ struct llama_model_qwen4exp : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// Matilda Quokka: reuses the Qwen3.5 model code and adds the Relay layer (W x + b on the residual stream)
++struct llama_model_quokka : public llama_model_qwen35 {
++    llama_model_quokka(const struct llama_model_params & params) : llama_model_qwen35(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    uint32_t relay_after_layer = 0;
++};
++
+ struct llama_model_qwen35moe : public llama_model_base {
+     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/src/models/quokka.cpp b/src/models/quokka.cpp
+new file mode 100644
+index 0000000..f2fea86
+--- /dev/null
++++ b/src/models/quokka.cpp
+@@ -0,0 +1,19 @@
++#include "models.h"
++
++void llama_model_quokka::load_arch_hparams(llama_model_loader & ml) {
++    llama_model_qwen35::load_arch_hparams(ml);
++    ml.get_key(LLM_KV_RELAY_AFTER_LAYER, relay_after_layer);
++    GGML_ASSERT(relay_after_layer + 1 < hparams.n_layer() && "relay_after_layer out of range");
++    if (hparams.n_layer() == 96 && hparams.n_embd == 5120) {
++        type = LLM_TYPE_40B;
++    }
++}
++
++void llama_model_quokka::load_arch_tensors(llama_model_loader & ml) {
++    llama_model_qwen35::load_arch_tensors(ml);
++    LLAMA_LOAD_LOCALS;
++
++    auto & layer = layers[relay_after_layer];
++    layer.relay   = create_tensor(tn(LLM_TENSOR_RELAY, "weight"), { n_embd, n_embd }, 0);
++    layer.relay_b = create_tensor(tn(LLM_TENSOR_RELAY, "bias"),   { n_embd },         0);
++}
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c01e9fc..a73af36 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -217,6 +217,11 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+         cur = build_cvec(cur, il);
+         cb(cur, "l_out", il);
+ 
++        if (model.layers[il].relay) {
++            cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.layers[il].relay, cur), model.layers[il].relay_b);
++            cb(cur, "relay_out", il);
++        }
++
+         // Input for next layer
+         inpL = cur;
+     }
