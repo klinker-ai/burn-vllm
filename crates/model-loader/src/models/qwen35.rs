@@ -30,14 +30,17 @@ pub struct Qwen35Config {
     pub dense_inter: usize,
     /// Trailing multi-token-prediction (NextN) blocks, excluded from `n_layers`.
     pub n_mtp: usize,
+    /// Layer after which the Relay affine map runs (`quokka`); `None` otherwise.
+    pub relay_after: Option<usize>,
 }
 
 impl Qwen35Config {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         g.require_model_file()?;
-        let arch = g.require_architecture(&["qwen35", "qwen35moe", "inkling2_loop"])?;
+        let arch = g.require_architecture(&["qwen35", "qwen35moe", "inkling2_loop", "quokka"])?;
         let moe = arch == "qwen35moe";
         let inkling2 = arch == "inkling2_loop";
+        let quokka = arch == "quokka";
         let k = |s: &str| g.meta_usize(&format!("{arch}.{s}"));
         let head_count = |s: &str| -> Result<usize> {
             if !inkling2 {
@@ -107,7 +110,21 @@ impl Qwen35Config {
                 k("feed_forward_length")?
             },
             n_mtp: k("nextn_predict_layers").unwrap_or(0),
+            relay_after: if quokka {
+                Some(k("relay_after_layer")?)
+            } else {
+                None
+            },
         };
+        if let Some(il) = c.relay_after
+            && il >= c.n_layers
+        {
+            return Err(ValidationError::MetadataOutOfRange {
+                key: format!("{arch}.relay_after_layer"),
+                expected: "a layer index",
+            }
+            .into());
+        }
         if c.conv_k != 4 {
             return Err(ValidationError::MetadataOutOfRange {
                 key: format!("{arch}.ssm.conv_kernel"),
@@ -134,10 +151,11 @@ impl Qwen35Config {
     }
 }
 
-/// Validate the global and per-layer tensor inventory of a `qwen35` or `qwen35moe` checkpoint.
+/// Validate the global and per-layer tensor inventory of a `qwen35`, `qwen35moe` or
+/// `quokka` checkpoint.
 pub fn validate_qwen35(g: &Gguf) -> Result<Qwen35Config> {
     g.require_model_file()?;
-    g.require_architecture(&["qwen35", "qwen35moe"])?;
+    g.require_architecture(&["qwen35", "qwen35moe", "quokka"])?;
     let cfg = Qwen35Config::from_gguf(g)?;
     let mut session = g.session();
 
@@ -150,6 +168,10 @@ pub fn validate_qwen35(g: &Gguf) -> Result<Qwen35Config> {
     session.take_with_shape("output_norm.weight", &[hidden])?;
     if let Some(t) = session.take_optional("output.weight") {
         t.check_shape(&[hidden, vocab])?;
+    }
+    if cfg.relay_after.is_some() {
+        session.take_with_shape("relay.weight", &[hidden, hidden])?;
+        session.take_with_shape("relay.bias", &[hidden])?;
     }
 
     for i in 0..cfg.n_layers + cfg.n_mtp {
@@ -168,14 +190,19 @@ pub fn validate_qwen35(g: &Gguf) -> Result<Qwen35Config> {
         } else {
             let conv_dim = cfg.conv_dim() as u64;
             let ssm_out_in = (cfg.ssm_nv * cfg.ssm_dk) as u64;
-            session.take_with_shape(&format!("{b}attn_qkv.weight"), &[hidden, conv_dim])?;
-            session.take_with_shape(&format!("{b}attn_gate.weight"), &[hidden, ssm_out_in])?;
-            session.take_with_shape(
-                &format!("{b}ssm_alpha.weight"),
-                &[hidden, cfg.ssm_nv as u64],
-            )?;
-            session
-                .take_with_shape(&format!("{b}ssm_beta.weight"), &[hidden, cfg.ssm_nv as u64])?;
+            let nv = cfg.ssm_nv as u64;
+            if let Some(t) = session.take_optional(&format!("{b}attn_qkv_gate.weight")) {
+                t.check_shape(&[hidden, conv_dim + ssm_out_in])?;
+            } else {
+                session.take_with_shape(&format!("{b}attn_qkv.weight"), &[hidden, conv_dim])?;
+                session.take_with_shape(&format!("{b}attn_gate.weight"), &[hidden, ssm_out_in])?;
+            }
+            if let Some(t) = session.take_optional(&format!("{b}ssm_beta_alpha.weight")) {
+                t.check_shape(&[hidden, 2 * nv])?;
+            } else {
+                session.take_with_shape(&format!("{b}ssm_alpha.weight"), &[hidden, nv])?;
+                session.take_with_shape(&format!("{b}ssm_beta.weight"), &[hidden, nv])?;
+            }
             session.take_with_shape(&format!("{b}ssm_out.weight"), &[ssm_out_in, hidden])?;
             session.take_with_shape(
                 &format!("{b}ssm_conv1d.weight"),
