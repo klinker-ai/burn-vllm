@@ -416,14 +416,19 @@ fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
         }
         let started = Instant::now();
         let mut logits = Vec::new();
+        let seq_prefill = std::env::var_os("QWEN35_SEQ_PREFILL").is_some();
+        let mut prefill_rows: Vec<Vec<f32>> = Vec::new();
         // llama.cpp runs the prompt as ubatches of at most n_ubatch tokens; the
         // per-ubatch GEMM/GEMV row split is what the CPU path reproduces.
         let ubatch = args.chunk.max(1);
         for chunk in prompt.chunks(ubatch) {
-            logits = if std::env::var_os("QWEN35_SEQ_PREFILL").is_some() {
+            logits = if seq_prefill {
                 let mut l = Vec::new();
                 for &t in chunk {
                     l = model.forward(&mut st, t)?;
+                    if dump.is_some() {
+                        prefill_rows.push(l.clone());
+                    }
                 }
                 l
             } else {
@@ -461,6 +466,14 @@ fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
         if let Some(path) = &dump {
             qwen35::write_olala(path, &rows)?;
             eprintln!("wrote {} rows of logits to {path}", rows.len());
+            if seq_prefill {
+                let all = format!("{path}.allpos");
+                qwen35::write_olala(&all, &prefill_rows)?;
+                eprintln!(
+                    "wrote {} rows of per-position prefill logits to {all}",
+                    prefill_rows.len()
+                );
+            }
         }
     }
     qwen35::phase_report();
