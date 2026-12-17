@@ -289,6 +289,34 @@ impl Cli {
     }
 }
 
+/// Native CPU architectures return from `main` before the CubeCL dispatch, so a run mode
+/// only the GPU block honours would be silently ignored there. `--selftest`/`--bench` run
+/// the kernel harness and have no CPU meaning; `bienenelfe1` has no serve path.
+fn check_run_mode(arch: &str, mode: &RunMode) -> Result<()> {
+    let cpu_path = matches!(
+        arch,
+        "olala"
+            | "hy_v4_flash"
+            | "inkling2_loop"
+            | "qwen4exp"
+            | "bienenelfe1"
+            | "kolibri1"
+            | "qwen35"
+    );
+    let flag = match mode {
+        RunMode::Selftest => "--selftest",
+        RunMode::Bench => "--bench",
+        RunMode::Serve(_) if arch == "bienenelfe1" => {
+            bail!("--serve is not supported on the bienenelfe1 CPU path")
+        }
+        _ => return Ok(()),
+    };
+    if cpu_path {
+        bail!("{flag} is not supported on the {arch} CPU path (it runs the CubeCL kernel harness)");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "cubecl")]
 fn device(backend: Option<&str>) -> Result<cubecl::Device> {
     Ok(match backend {
@@ -515,6 +543,7 @@ fn main() -> Result<()> {
     }
     // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
     threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
+    check_run_mode(&gguf.architecture()?, &args.run_mode())?;
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
     if gguf.architecture()? == "olala" {
@@ -1136,6 +1165,27 @@ mod tests {
             RunMode::Serve(addr)
         );
         assert_eq!(cli(false, false, None).run_mode(), RunMode::Generate);
+    }
+
+    #[test]
+    fn cpu_paths_reject_modes_they_would_ignore() {
+        let addr: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+        for arch in [
+            "olala",
+            "hy_v4_flash",
+            "inkling2_loop",
+            "qwen4exp",
+            "bienenelfe1",
+            "kolibri1",
+            "qwen35",
+        ] {
+            assert!(check_run_mode(arch, &RunMode::Selftest).is_err(), "{arch}");
+            assert!(check_run_mode(arch, &RunMode::Bench).is_err(), "{arch}");
+            assert!(check_run_mode(arch, &RunMode::Generate).is_ok(), "{arch}");
+        }
+        assert!(check_run_mode("bienenelfe1", &RunMode::Serve(addr)).is_err());
+        assert!(check_run_mode("olala", &RunMode::Serve(addr)).is_ok());
+        assert!(check_run_mode("qwen35moe", &RunMode::Selftest).is_ok());
     }
 
     #[test]
