@@ -5,7 +5,7 @@ use crate::cpu_moe::{self, CpuExpertJob};
 use crate::gpu::{Buf, Gpu, QWeight};
 use crate::kernels::{MOE_DESC, MOE_MAXM};
 use crate::quant::{self, GgmlType};
-use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, PageAllocator, RadixTree};
+use crate::radix::{GdnCheckpoint, KV_PAGE_SIZE, KvPool, MatchMode, PageAllocator, RadixTree};
 use anyhow::{Result, ensure};
 use lm_loader::Gguf;
 use std::sync::Arc;
@@ -1134,7 +1134,7 @@ fn radix_test() -> Result<()> {
     // and matching exact 32+1 tokens with require_gdn=true matches all 32 tokens + checkpoint!
     let mut toks_a_ext = toks_a.clone();
     toks_a_ext.push(999);
-    let m = radix.match_prefix(&toks_a_ext, &mut pool, true, true);
+    let m = radix.match_prefix(&toks_a_ext, &mut pool, MatchMode::NeedGdn, true);
     ensure!(
         m.matched_tokens == 32 && m.pages == vec![p0, p1],
         "exact prefix hit"

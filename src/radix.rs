@@ -209,15 +209,15 @@ pub struct PrefixMatch {
     pub matched_tokens: usize,
     /// Pinned physical page IDs for `0..matched_tokens / KV_PAGE_SIZE`.
     pub pages: Vec<u32>,
-    /// GDN checkpoint at `matched_tokens` (always `Some` when `matched_tokens > 0` and
-    /// `require_gdn` is true).
+    /// GDN checkpoint at `matched_tokens`, if that boundary has one. `NeedGdn` only
+    /// matches such boundaries, so it is always `Some` there when `matched_tokens > 0`.
     pub gdn_ckpt: Option<Arc<GdnCheckpoint>>,
 }
 
 /// How a prefix match may end. `Any` accepts the longest block-aligned match; `NeedGdn`
 /// only accepts boundaries that have a checkpoint to restore GDN state from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MatchMode {
+pub enum MatchMode {
     Any,
     NeedGdn,
 }
@@ -350,30 +350,10 @@ impl RadixTree {
     }
 
     /// Find the longest cached `KV_PAGE_SIZE`-aligned prefix of `tokens`.
-    /// When `require_gdn` is true, truncates back to the deepest node on the path that
-    /// holds a `GdnCheckpoint` (and leaves at least 1 token unconsumed if `leave_last` so
-    /// logits/last-token forward still runs).
+    /// `NeedGdn` truncates back to the deepest node on the path that holds a
+    /// `GdnCheckpoint`; both modes leave at least 1 token unconsumed when `leave_last`, so
+    /// the logits/last-token forward still runs.
     pub fn match_prefix(
-        &mut self,
-        tokens: &[u32],
-        pool: &mut PageAllocator,
-        require_gdn: bool,
-        leave_last: bool,
-    ) -> PrefixMatch {
-        // Keep the boolean API; the two boundary rules are named inside the implementation.
-        self.match_prefix_inner(
-            tokens,
-            pool,
-            if require_gdn {
-                MatchMode::NeedGdn
-            } else {
-                MatchMode::Any
-            },
-            leave_last,
-        )
-    }
-
-    fn match_prefix_inner(
         &mut self,
         tokens: &[u32],
         pool: &mut PageAllocator,
@@ -399,8 +379,9 @@ impl RadixTree {
         let mut cur = 0usize;
         let mut pos_blocks = 0usize;
         let mut path_pages = Vec::new();
-        let mut best_blocks = 0usize;
-        let mut best_ckpt: Option<Arc<GdnCheckpoint>> = None;
+        // Deepest boundary that has a checkpoint, paired with that checkpoint so the
+        // two can never be returned from different positions.
+        let mut best: Option<(usize, Arc<GdnCheckpoint>)> = None;
 
         while pos_blocks < max_blocks {
             let key = Self::block_key(&tokens[pos_blocks * KV_PAGE_SIZE..]);
@@ -428,24 +409,17 @@ impl RadixTree {
             pos_blocks += matched;
             if matched == nblocks {
                 if let Some(ckpt) = &node.gdn_ckpt {
-                    best_blocks = pos_blocks;
-                    best_ckpt = Some(Arc::clone(ckpt));
-                } else if mode == MatchMode::Any {
-                    best_blocks = pos_blocks;
+                    best = Some((pos_blocks, Arc::clone(ckpt)));
                 }
                 cur = nid;
             } else {
-                if mode == MatchMode::Any {
-                    best_blocks = pos_blocks;
-                }
                 break;
             }
         }
 
-        let keep_blocks = if mode == MatchMode::NeedGdn {
-            best_blocks
-        } else {
-            path_pages.len()
+        let keep_blocks = match mode {
+            MatchMode::NeedGdn => best.as_ref().map_or(0, |(blocks, _)| *blocks),
+            MatchMode::Any => path_pages.len(),
         };
         path_pages.truncate(keep_blocks);
         for &p in &path_pages {
@@ -454,7 +428,9 @@ impl RadixTree {
         PrefixMatch {
             matched_tokens: keep_blocks * KV_PAGE_SIZE,
             pages: path_pages,
-            gdn_ckpt: if keep_blocks > 0 { best_ckpt } else { None },
+            gdn_ckpt: best
+                .filter(|(blocks, _)| *blocks == keep_blocks)
+                .map(|(_, ckpt)| ckpt),
         }
     }
 
@@ -660,8 +636,8 @@ mod tests {
 
         let mut extended = toks.clone();
         extended.push(999);
-        let a = radix.match_prefix(&extended, &mut pages, true, true);
-        let b = radix.match_prefix(&extended, &mut pages, true, true);
+        let a = radix.match_prefix(&extended, &mut pages, MatchMode::NeedGdn, true);
+        let b = radix.match_prefix(&extended, &mut pages, MatchMode::NeedGdn, true);
         assert_eq!(a.matched_tokens, 32);
         assert_eq!(a.pages, vec![p0, p1]);
         assert_eq!(b.pages, vec![p0, p1]);
@@ -680,6 +656,38 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_is_paired_with_its_boundary() {
+        let mut pages = PageAllocator::new(8);
+        let mut radix = RadixTree::new(4);
+        let p0 = pages.alloc_page(&mut radix).unwrap();
+        let p1 = pages.alloc_page(&mut radix).unwrap();
+        // A checkpoint on the first block, then a longer match without one.
+        radix.insert_prefix(
+            &(0..16).collect::<Vec<_>>(),
+            &[p0],
+            Some(ckpt(1.0)),
+            &mut pages,
+        );
+        radix.insert_prefix(&(0..32).collect::<Vec<_>>(), &[p0, p1], None, &mut pages);
+        pages.unpin(p0);
+        pages.unpin(p1);
+
+        let toks: Vec<u32> = (0..32).collect();
+        let any = radix.match_prefix(&toks, &mut pages, MatchMode::Any, false);
+        assert_eq!(any.matched_tokens, 32);
+        assert!(
+            any.gdn_ckpt.is_none(),
+            "no checkpoint at the deepest boundary"
+        );
+        let gdn = radix.match_prefix(&toks, &mut pages, MatchMode::NeedGdn, false);
+        assert_eq!(gdn.matched_tokens, 16);
+        assert_eq!(gdn.gdn_ckpt.unwrap().conv[0].as_ref().unwrap()[0], 1.0);
+        for p in any.pages.into_iter().chain(gdn.pages) {
+            pages.unpin(p);
+        }
+    }
+
+    #[test]
     fn shared_blocks_are_copied_before_writing() {
         let mut pages = PageAllocator::new(8);
         let mut radix = RadixTree::new(4);
@@ -691,7 +699,7 @@ mod tests {
         let toks: Vec<u32> = (0..16).collect();
         radix.insert_prefix(&toks, &[p], None, &mut pages);
         pages.unpin(p);
-        let m = radix.match_prefix(&toks, &mut pages, false, false);
+        let m = radix.match_prefix(&toks, &mut pages, MatchMode::Any, false);
         assert_eq!(m.pages, vec![p]);
         assert!(pages.needs_copy(p));
 
