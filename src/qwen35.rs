@@ -16,6 +16,7 @@ use anyhow::{Result, ensure};
 use half::f16;
 use lm_loader::{GgmlType, Gguf, Qwen35Config, TensorInfo};
 use rayon::prelude::*;
+use std::cell::OnceCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -579,6 +580,18 @@ pub fn silu_ggml(x: f32) -> f32 {
 /// Scalar libm sigmoid, as ggml's SIGMOID op computes it.
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// The output gate of the full-attention heads: `sigmoid(g)` per element.
+fn gate_sigmoid(gate: &[f32]) -> Vec<f32> {
+    gate.iter().map(|&g| sigmoid(g)).collect()
+}
+
+/// `out *= gated`, one multiply per element.
+fn gate_rows(out: &mut [f32], gated: &[f32]) {
+    for (o, &g) in out.iter_mut().zip(gated) {
+        *o *= g;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,11 +1698,40 @@ fn matvec_generic(m: &Mat, x: &[f32]) -> Vec<f32> {
 /// Token-blocked GEMM for the batched prefill: the same per-output arithmetic as
 /// the single-token [`matvec`] in `DotMode::Gemm`, with each weight row read once
 /// for the whole token block. Returns one row per input token.
-fn matvec_batch(m: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
-    phase::time(1, || matvec_batch_inner(m, xs))
+/// Token-block activations, quantized once per activation format and shared by
+/// every projection of a layer that consumes the same block.
+struct ActBatch<'a> {
+    xs: &'a [Vec<f32>],
+    q8k: OnceCell<Vec<Q8K>>,
+    q8_0: OnceCell<Vec<Q8_0A>>,
 }
 
-fn matvec_batch_inner(m: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+impl<'a> ActBatch<'a> {
+    fn new(xs: &'a [Vec<f32>]) -> Self {
+        Self {
+            xs,
+            q8k: OnceCell::new(),
+            q8_0: OnceCell::new(),
+        }
+    }
+
+    fn q8k(&self) -> &[Q8K] {
+        self.q8k
+            .get_or_init(|| self.xs.iter().map(|x| quantize_q8_k(x)).collect())
+    }
+
+    fn q8_0(&self) -> &[Q8_0A] {
+        self.q8_0
+            .get_or_init(|| self.xs.iter().map(|x| quantize_q8_0_gemm(x)).collect())
+    }
+}
+
+fn matvec_batch(m: &Mat, acts: &ActBatch) -> Vec<Vec<f32>> {
+    phase::time(1, || matvec_batch_inner(m, acts))
+}
+
+fn matvec_batch_inner(m: &Mat, acts: &ActBatch) -> Vec<Vec<f32>> {
+    let xs = acts.xs;
     let nt = xs.len();
     assert!(nt > 0);
     assert!(xs.iter().all(|x| x.len() == m.cols));
@@ -1705,49 +1747,49 @@ fn matvec_batch_inner(m: &Mat, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
     };
     match m.ty {
         GgmlType::Q4K => {
-            let a: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            let a = acts.q8k();
             transpose(
                 (0..m.rows)
                     .into_par_iter()
                     .map(|r| {
-                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q4K, m.row(r), &a)
-                            .unwrap_or_else(|| gemm_rows_q4k(m.row(r), &a))
+                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q4K, m.row(r), a)
+                            .unwrap_or_else(|| gemm_rows_q4k(m.row(r), a))
                     })
                     .collect(),
             )
         }
         GgmlType::Q5K => {
-            let a: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            let a = acts.q8k();
             transpose(
                 (0..m.rows)
                     .into_par_iter()
                     .map(|r| {
-                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q5K, m.row(r), &a)
-                            .unwrap_or_else(|| gemm_rows_q5k(m.row(r), &a))
+                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q5K, m.row(r), a)
+                            .unwrap_or_else(|| gemm_rows_q5k(m.row(r), a))
                     })
                     .collect(),
             )
         }
         GgmlType::Q6K => {
-            let a: Vec<Q8K> = xs.iter().map(|x| quantize_q8_k(x)).collect();
+            let a = acts.q8k();
             transpose(
                 (0..m.rows)
                     .into_par_iter()
                     .map(|r| {
-                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q6K, m.row(r), &a)
-                            .unwrap_or_else(|| gemm_rows_q6k(m.row(r), &a))
+                        crate::cpu_moe::neon_gemm_rows(GgmlType::Q6K, m.row(r), a)
+                            .unwrap_or_else(|| gemm_rows_q6k(m.row(r), a))
                     })
                     .collect(),
             )
         }
         GgmlType::Q8_0 => {
-            let a: Vec<Q8_0A> = xs.iter().map(|x| quantize_q8_0_gemm(x)).collect();
+            let a = acts.q8_0();
             transpose(
                 (0..m.rows)
                     .into_par_iter()
                     .map(|r| {
-                        crate::cpu_moe::neon_gemm_rows_q8_0(m.row(r), &a)
-                            .unwrap_or_else(|| gemm_rows_q8_0(m.row(r), &a))
+                        crate::cpu_moe::neon_gemm_rows_q8_0(m.row(r), a)
+                            .unwrap_or_else(|| gemm_rows_q8_0(m.row(r), a))
                     })
                     .collect(),
             )
@@ -1791,6 +1833,16 @@ struct LinearAttn<'a> {
     ssm_a: &'a [f32],
     ssm_norm: &'a [f32],
     out: Mat<'a>,
+}
+
+/// Per-token inputs of the GDN recurrence: normalized q/k, the value rows and the
+/// decay / beta scalars. Every state row consumes these in token order.
+struct GdnInputs {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    decay: Vec<f32>,
+    bsig: Vec<f32>,
 }
 
 enum AttnKind<'a> {
@@ -1983,17 +2035,21 @@ impl<'a> Model<'a> {
         let q_full = matvec(&w.q, x);
         let mut k = matvec(&w.k, x);
         let v = matvec(&w.v, x);
-        let out = self.full_attn_core(st, li, w, pos, &q_full, &mut k, &v);
+        let (q, gate) = self.full_attn_prepare(st, li, w, pos, &q_full, &mut k, &v);
+        let mut out = self.full_attn_raw_rows(&st.kv_k[li], &st.kv_v[li], &q, pos);
+        dump(&format!("attn_pregate-{li}"), &out);
+        let gated = gate_sigmoid(&gate);
+        dump(&format!("gate_sigmoid-{li}"), &gated);
+        gate_rows(&mut out, &gated);
+        dump(&format!("attn_gated-{li}"), &out);
         let res = matvec(&w.out, &out);
         dump(&format!("attn_output-{li}"), &res);
         Ok(res)
     }
 
-    /// Everything after a full-attention layer's Q/K/V projections for one token:
-    /// per-head norms, RoPE at `pos`, the KV append, the attention row and the
-    /// output gate. The projections are the caller's, so a token block can run
-    /// them as one GEMM.
-    fn full_attn_core(
+    /// Per-head Q/K RMS norm, RoPE at `pos` and the F16 KV-cache append for one
+    /// token. Returns the normalized Q rows and the output gate.
+    fn full_attn_prepare(
         &self,
         st: &mut State,
         li: usize,
@@ -2002,7 +2058,7 @@ impl<'a> Model<'a> {
         q_full: &[f32],
         k: &mut [f32],
         v: &[f32],
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, Vec<f32>) {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;
         let nh = cfg.n_heads;
@@ -2052,7 +2108,17 @@ impl<'a> Model<'a> {
                 vc.push(f16::from_f32(v[h * hd + i]).to_f32());
             }
         }
+        (q, gate)
+    }
 
+    /// Every head's attention row for one token. Reads only the KV prefix
+    /// `0..=pos`, so rows of different tokens are independent.
+    fn full_attn_raw_rows(&self, kc: &[f32], vc: &[f32], q: &[f32], pos: usize) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let hd = cfg.head_dim;
+        let nh = cfg.n_heads;
+        let nkv = cfg.n_kv;
+        let qd = nh * hd;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let n_kv = pos + 1;
         let mut out = vec![0.0f32; qd];
@@ -2088,38 +2154,57 @@ impl<'a> Model<'a> {
             scale_f32_exact(&mut vkq, s_inv);
             out[h * hd..(h + 1) * hd].copy_from_slice(&vkq);
         }
-        // The attention output is gated by sigmoid(gate) before the output projection.
-        dump(&format!("attn_pregate-{li}"), &out);
-        let gated: Vec<f32> = gate.iter().map(|&g| sigmoid(g)).collect();
-        dump(&format!("gate_sigmoid-{li}"), &gated);
-        for (o, &g) in out.iter_mut().zip(&gated) {
-            *o *= g;
-        }
-        dump(&format!("attn_gated-{li}"), &out);
         out
     }
 
     /// Token-blocked full attention: Q/K/V projections for the whole block as one
-    /// GEMM, then each token's cache update and attention row in order.
+    /// GEMM, the per-token cache append in order, then every token's attention
+    /// row in parallel (each row only reads its causal KV prefix).
     fn full_attn_batch(
         &self,
         st: &mut State,
         li: usize,
         w: &FullAttn,
-        xs: &[Vec<f32>],
+        acts: &ActBatch,
     ) -> Vec<Vec<f32>> {
+        let xs = acts.xs;
         let base = st.pos;
-        let qf = matvec_batch(&w.q, xs);
-        let ks = matvec_batch(&w.k, xs);
-        let vs = matvec_batch(&w.v, xs);
-        let outs: Vec<Vec<f32>> = (0..xs.len())
-            .map(|t| {
-                DUMP_TOKEN.store(t, Ordering::Relaxed);
-                let mut k = ks[t].clone();
-                self.full_attn_core(st, li, w, base + t, &qf[t], &mut k, &vs[t])
-            })
+        let qf = matvec_batch(&w.q, acts);
+        let ks = matvec_batch(&w.k, acts);
+        let vs = matvec_batch(&w.v, acts);
+        let mut qs = Vec::with_capacity(xs.len());
+        let mut gates = Vec::with_capacity(xs.len());
+        for t in 0..xs.len() {
+            DUMP_TOKEN.store(t, Ordering::Relaxed);
+            let mut k = ks[t].clone();
+            let (q, gate) = self.full_attn_prepare(st, li, w, base + t, &qf[t], &mut k, &vs[t]);
+            qs.push(q);
+            gates.push(gate);
+        }
+        let kc = &st.kv_k[li];
+        let vc = &st.kv_v[li];
+        let mut outs: Vec<Vec<f32>> = (0..xs.len())
+            .into_par_iter()
+            .map(|t| self.full_attn_raw_rows(kc, vc, &qs[t], base + t))
             .collect();
-        let res = matvec_batch(&w.out, &outs);
+        let gated_all: Vec<Vec<f32>> = gates.iter().map(|g| gate_sigmoid(g)).collect();
+        if dump_dir().is_some() {
+            for t in 0..xs.len() {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                dump(&format!("attn_pregate-{li}"), &outs[t]);
+                dump(&format!("gate_sigmoid-{li}"), &gated_all[t]);
+            }
+        }
+        for (out, gated) in outs.iter_mut().zip(&gated_all) {
+            gate_rows(out, gated);
+        }
+        if dump_dir().is_some() {
+            for t in 0..xs.len() {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                dump(&format!("attn_gated-{li}"), &outs[t]);
+            }
+        }
+        let res = matvec_batch(&w.out, &ActBatch::new(&outs));
         if dump_dir().is_some() {
             for (t, row) in res.iter().enumerate() {
                 DUMP_TOKEN.store(t, Ordering::Relaxed);
@@ -2252,18 +2337,17 @@ impl<'a> Model<'a> {
         Ok(res)
     }
 
-    /// Everything after a linear-attention layer's four projections for one token:
-    /// the causal convolution, the GDN delta-rule recurrence and the gated norm.
-    fn linear_attn_core(
+    /// Convolution, q/k normalization and gate scalars for one token, updating
+    /// the convolution window. Returns the inputs of the GDN recurrence.
+    fn linear_attn_pre(
         &self,
         st: &mut State,
         li: usize,
         w: &LinearAttn,
         qkv: &[f32],
-        z: &[f32],
         alpha: &[f32],
         beta: &[f32],
-    ) -> Vec<f32> {
+    ) -> GdnInputs {
         let cfg = &self.cfg;
         let hd = cfg.ssm_dk;
         let nk = cfg.ssm_nk;
@@ -2273,7 +2357,6 @@ impl<'a> Model<'a> {
         let conv_dim = 2 * kdim + vdim;
 
         dump(&format!("linear_attn_qkv_mixed-{li}"), qkv);
-        dump(&format!("z-{li}"), z);
         dump(&format!("alpha-{li}"), alpha);
         dump(&format!("beta-{li}"), beta);
 
@@ -2338,38 +2421,42 @@ impl<'a> Model<'a> {
         dump(&format!("k_conv_predelta-{li}"), &k);
         dump(&format!("v_conv_predelta-{li}"), &v_part);
 
-        let sscale = 1.0f32 / (hd as f32).sqrt();
-        let mut attn = vec![0.0f32; vdim];
-        let state = &mut st.ssm[li];
-        phase::time(7, || {
-            let mut delta = vec![0.0f32; hd];
-            for h in 0..nv {
-                let m = &mut state[h * hd * hd..(h + 1) * hd * hd];
-                let d = decay[h];
-                for e in m.iter_mut() {
-                    *e *= d;
-                }
-                // GDN broadcasts the key heads over the value heads (H_v % H_k == 0).
-                let kh = h % nk;
-                let kb = &k[kh * hd..(kh + 1) * hd];
-                let vb = &v_part[h * hd..(h + 1) * hd];
-                for j in 0..hd {
-                    let row = &mut m[j * hd..(j + 1) * hd];
-                    let sum = dot_f32_exact(row, kb);
-                    delta[j] = (vb[j] - sum) * bsig[h];
-                    mad_f32_exact(row, kb, delta[j]);
-                }
-                let qb = &q[kh * hd..(kh + 1) * hd];
-                for j in 0..hd {
-                    let row = &m[j * hd..(j + 1) * hd];
-                    attn[h * hd + j] = dot_f32_exact(row, qb) * sscale;
-                }
-            }
-        });
-        dump(&format!("attn_output-{li}"), &attn);
+        GdnInputs {
+            q,
+            k,
+            v: v_part.to_vec(),
+            decay,
+            bsig,
+        }
+    }
 
-        // Gated RMS norm over each value head, then the output projection.
-        let mut out = attn;
+    /// One row of the GDN delta-rule recurrence for one token: decay, the delta
+    /// update, then the query read-out. Rows never read each other.
+    #[inline]
+    fn gdn_row_step(
+        row: &mut [f32],
+        kb: &[f32],
+        qb: &[f32],
+        vb: f32,
+        decay: f32,
+        bsig: f32,
+        sscale: f32,
+    ) -> f32 {
+        for e in row.iter_mut() {
+            *e *= decay;
+        }
+        let sum = dot_f32_exact(row, kb);
+        let delta = (vb - sum) * bsig;
+        mad_f32_exact(row, kb, delta);
+        dot_f32_exact(row, qb) * sscale
+    }
+
+    /// Gated RMS norm over each value head.
+    fn linear_attn_post(&self, attn: &[f32], z: &[f32], w: &LinearAttn) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_dk;
+        let nv = cfg.ssm_nv;
+        let mut out = attn.to_vec();
         for h in 0..nv {
             let row = &mut out[h * hd..(h + 1) * hd];
             let scale = rms_scale(row, cfg.eps);
@@ -2378,30 +2465,144 @@ impl<'a> Model<'a> {
                 row[i] = ((row[i] * scale) * w.ssm_norm[i]) * zv;
             }
         }
+        out
+    }
+
+    /// Everything after a linear-attention layer's four projections for one token:
+    /// the causal convolution, the GDN delta-rule recurrence and the gated norm.
+    fn linear_attn_core(
+        &self,
+        st: &mut State,
+        li: usize,
+        w: &LinearAttn,
+        qkv: &[f32],
+        z: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+    ) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_dk;
+        let nk = cfg.ssm_nk;
+        let nv = cfg.ssm_nv;
+        let vdim = nv * hd;
+        dump(&format!("z-{li}"), z);
+        let g = self.linear_attn_pre(st, li, w, qkv, alpha, beta);
+        let sscale = 1.0f32 / (hd as f32).sqrt();
+        let mut attn = vec![0.0f32; vdim];
+        let state = &mut st.ssm[li];
+        phase::time(7, || {
+            for h in 0..nv {
+                let m = &mut state[h * hd * hd..(h + 1) * hd * hd];
+                // GDN broadcasts the key heads over the value heads (H_v % H_k == 0).
+                let kh = h % nk;
+                let kb = &g.k[kh * hd..(kh + 1) * hd];
+                let qb = &g.q[kh * hd..(kh + 1) * hd];
+                for j in 0..hd {
+                    let row = &mut m[j * hd..(j + 1) * hd];
+                    attn[h * hd + j] = Self::gdn_row_step(
+                        row,
+                        kb,
+                        qb,
+                        g.v[h * hd + j],
+                        g.decay[h],
+                        g.bsig[h],
+                        sscale,
+                    );
+                }
+            }
+        });
+        dump(&format!("attn_output-{li}"), &attn);
+        let out = self.linear_attn_post(&attn, z, w);
         dump(&format!("final_output-{li}"), &out);
         out
     }
 
+    /// The GDN recurrence over a token block. Every state row `(head, j)` evolves
+    /// independently, so rows run in parallel while each row keeps the strictly
+    /// sequential token order. Returns the attention output per token.
+    fn gdn_recurrence_batch(&self, st: &mut State, li: usize, gdn: &[GdnInputs]) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_dk;
+        let nk = cfg.ssm_nk;
+        let nv = cfg.ssm_nv;
+        let nt = gdn.len();
+        let sscale = 1.0f32 / (hd as f32).sqrt();
+        let rows: Vec<Vec<f32>> = phase::time(7, || {
+            st.ssm[li]
+                .par_chunks_mut(hd)
+                .enumerate()
+                .map(|(idx, row)| {
+                    let h = idx / hd;
+                    let j = idx % hd;
+                    let kh = h % nk;
+                    let mut vals = Vec::with_capacity(nt);
+                    for g in gdn {
+                        let kb = &g.k[kh * hd..(kh + 1) * hd];
+                        let qb = &g.q[kh * hd..(kh + 1) * hd];
+                        vals.push(Self::gdn_row_step(
+                            row,
+                            kb,
+                            qb,
+                            g.v[h * hd + j],
+                            g.decay[h],
+                            g.bsig[h],
+                            sscale,
+                        ));
+                    }
+                    vals
+                })
+                .collect()
+        });
+        // [row][token] -> [token][row]
+        let mut attn = vec![vec![0.0f32; nv * hd]; nt];
+        for (idx, vals) in rows.iter().enumerate() {
+            for (t, &v) in vals.iter().enumerate() {
+                attn[t][idx] = v;
+            }
+        }
+        attn
+    }
+
     /// Token-blocked linear attention: the four projections for the whole block as
-    /// one GEMM, then each token's convolution and recurrence update in order.
+    /// one GEMM, the per-token convolution in order, then the recurrence in
+    /// parallel over state rows and the gated norm per token.
     fn linear_attn_batch(
         &self,
         st: &mut State,
         li: usize,
         w: &LinearAttn,
-        xs: &[Vec<f32>],
+        acts: &ActBatch,
     ) -> Vec<Vec<f32>> {
-        let qkv = matvec_batch(&w.qkv, xs);
-        let z = matvec_batch(&w.gate, xs);
-        let alpha = matvec_batch(&w.alpha, xs);
-        let beta = matvec_batch(&w.beta, xs);
-        let outs: Vec<Vec<f32>> = (0..xs.len())
-            .map(|t| {
+        let xs = acts.xs;
+        let qkv = matvec_batch(&w.qkv, acts);
+        let z = matvec_batch(&w.gate, acts);
+        let alpha = matvec_batch(&w.alpha, acts);
+        let beta = matvec_batch(&w.beta, acts);
+        let mut gdn = Vec::with_capacity(xs.len());
+        for t in 0..xs.len() {
+            DUMP_TOKEN.store(t, Ordering::Relaxed);
+            dump(&format!("z-{li}"), &z[t]);
+            gdn.push(self.linear_attn_pre(st, li, w, &qkv[t], &alpha[t], &beta[t]));
+        }
+        let attn = self.gdn_recurrence_batch(st, li, &gdn);
+        if dump_dir().is_some() {
+            for (t, row) in attn.iter().enumerate() {
                 DUMP_TOKEN.store(t, Ordering::Relaxed);
-                self.linear_attn_core(st, li, w, &qkv[t], &z[t], &alpha[t], &beta[t])
-            })
+                dump(&format!("attn_output-{li}"), row);
+            }
+        }
+        let outs: Vec<Vec<f32>> = attn
+            .iter()
+            .zip(&z)
+            .map(|(a, z)| self.linear_attn_post(a, z, w))
             .collect();
-        let res = matvec_batch(&w.out, &outs);
+        if dump_dir().is_some() {
+            for (t, row) in outs.iter().enumerate() {
+                DUMP_TOKEN.store(t, Ordering::Relaxed);
+                dump(&format!("final_output-{li}"), row);
+            }
+        }
+        let res = matvec_batch(&w.out, &ActBatch::new(&outs));
         if dump_dir().is_some() {
             for (t, row) in res.iter().enumerate() {
                 DUMP_TOKEN.store(t, Ordering::Relaxed);
@@ -2485,9 +2686,12 @@ impl<'a> Model<'a> {
                 .map(|c| phase::time(4, || rms_norm_w(c, layer.attn_norm, cfg.eps)))
                 .collect();
             dump_rows(&format!("attn_norm-{il}"), &xn);
+            let xn_acts = ActBatch::new(&xn);
             let attn = match &layer.attn {
-                AttnKind::Full(w) => phase::time(3, || self.full_attn_batch(st, il, w, &xn)),
-                AttnKind::Linear(w) => phase::time(2, || self.linear_attn_batch(st, il, w, &xn)),
+                AttnKind::Full(w) => phase::time(3, || self.full_attn_batch(st, il, w, &xn_acts)),
+                AttnKind::Linear(w) => {
+                    phase::time(2, || self.linear_attn_batch(st, il, w, &xn_acts))
+                }
             };
             let resid: Vec<Vec<f32>> = attn
                 .iter()
@@ -2500,8 +2704,9 @@ impl<'a> Model<'a> {
                 .map(|c| phase::time(4, || rms_norm_w(c, layer.post_norm, cfg.eps)))
                 .collect();
             dump_rows(&format!("attn_post_norm-{il}"), &xn2);
-            let g = matvec_batch(&layer.ffn_gate, &xn2);
-            let u = matvec_batch(&layer.ffn_up, &xn2);
+            let xn2_acts = ActBatch::new(&xn2);
+            let g = matvec_batch(&layer.ffn_gate, &xn2_acts);
+            let u = matvec_batch(&layer.ffn_up, &xn2_acts);
             let act: Vec<Vec<f32>> = g
                 .iter()
                 .zip(&u)
@@ -2513,7 +2718,8 @@ impl<'a> Model<'a> {
                         .collect()
                 })
                 .collect();
-            let d = matvec_batch(&layer.ffn_down, &act);
+            let act_acts = ActBatch::new(&act);
+            let d = matvec_batch(&layer.ffn_down, &act_acts);
             dump_rows(&format!("ffn_out-{il}"), &d);
             cur = d
                 .iter()
@@ -2664,6 +2870,13 @@ mod tests {
         for (i, (a, b)) in got.iter().zip(want).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "{what}: element {i}: {a} vs {b}");
         }
+    }
+
+    /// The model tests share the process-wide dot mode and attention flag.
+    static MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn model_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        MODEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The NEON kernels must reproduce the scalar reference bit for bit, on random
@@ -2826,7 +3039,49 @@ mod tests {
     }
 
     #[test]
+    fn batched_prefill_matches_the_per_token_path_bit_exactly() {
+        let _guard = model_test_guard();
+        let path = "/mnt/models/unsloth-qwen3.5-0.8B-gguf/Qwen3.5-0.8B-Q4_K_M.gguf";
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipping: Qwen3.5 GGUF not present");
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        let model = Model::new(&g).unwrap();
+        let ids: Vec<u32> = (0..65u32).map(|i| 100 + (i * 37) % 1000).collect();
+        // 5 tokens: a 4-row GEMM block plus a GEMV tail; 65 tokens: the same plus
+        // the 64-row tiled attention.
+        for len in [5usize, 65] {
+            let prompt = &ids[..len];
+            let mut st_batch = State::new(&model.cfg);
+            let batched = model.forward_batch(&mut st_batch, prompt).unwrap();
+            let mut st_seq = State::new(&model.cfg);
+            let n_gemm = gemm_rows(len);
+            ATTN_TILED.store(u8::from(len >= 64), Ordering::Relaxed);
+            let mut seq = Vec::new();
+            for (t, &tok) in prompt.iter().enumerate() {
+                set_dot_mode(if t < n_gemm {
+                    DotMode::Gemm
+                } else {
+                    DotMode::Gemv
+                });
+                seq = model.forward_inner(&mut st_seq, tok, t + 1 == len).unwrap();
+            }
+            set_dot_mode(DotMode::Gemv);
+            assert_same_bits(&batched, &seq, &format!("len {len} logits"));
+            for l in 0..model.cfg.n_layers {
+                assert_same_bits(&st_batch.kv_k[l], &st_seq.kv_k[l], "kv_k");
+                assert_same_bits(&st_batch.kv_v[l], &st_seq.kv_v[l], "kv_v");
+                assert_same_bits(&st_batch.conv[l], &st_seq.conv[l], "conv");
+                assert_same_bits(&st_batch.ssm[l], &st_seq.ssm[l], "ssm");
+            }
+            assert_eq!(st_batch.pos, st_seq.pos);
+        }
+    }
+
+    #[test]
     fn batched_prefill_predicts_the_oracle_tokens() {
+        let _guard = model_test_guard();
         let path = "/mnt/models/unsloth-qwen3.5-0.8B-gguf/Qwen3.5-0.8B-Q4_K_M.gguf";
         if !std::path::Path::new(path).exists() {
             eprintln!("skipping: Qwen3.5 GGUF not present");
@@ -3088,6 +3343,7 @@ mod tests {
 
     #[test]
     fn repack_gemv_matches_vec_dot_path() {
+        let _guard = model_test_guard();
         let path = "/mnt/models/unsloth-qwen3.5-0.8B-gguf/Qwen3.5-0.8B-Q4_K_M.gguf";
         if !std::path::Path::new(path).exists() {
             eprintln!("skipping: Qwen3.5 GGUF not present");
