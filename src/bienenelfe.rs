@@ -1774,23 +1774,34 @@ impl<'a> Model<'a> {
             }
         }
         let used: Vec<usize> = (0..ne).filter(|&e| !buckets[e].is_empty()).collect();
-        let gx: Vec<Vec<f32>> = used
-            .iter()
-            .map(|&e| {
-                let mut v = Vec::with_capacity(hidden * buckets[e].len());
-                for &(t, _) in &buckets[e] {
-                    v.extend_from_slice(&x[t * hidden..(t + 1) * hidden]);
-                }
-                v
-            })
-            .collect();
+        // A decode step routes its one token to every used expert, so all the
+        // gathered rows (and the shared expert's input) are the same
+        // activation: share one slice so it is copied and quantized once.
+        let gx_owned: Vec<Vec<f32>> = if n == 1 {
+            Vec::new()
+        } else {
+            used.iter()
+                .map(|&e| {
+                    let mut v = Vec::with_capacity(hidden * buckets[e].len());
+                    for &(t, _) in &buckets[e] {
+                        v.extend_from_slice(&x[t * hidden..(t + 1) * hidden]);
+                    }
+                    v
+                })
+                .collect()
+        };
+        let gx: Vec<&[f32]> = if n == 1 {
+            vec![x; used.len()]
+        } else {
+            gx_owned.iter().map(|v| v.as_slice()).collect()
+        };
 
         end(SEC_MOE_REGROUP, tgroup);
         // gate/up of every used expert and of the shared expert: one dispatch.
         let mut gu_specs = Vec::with_capacity(2 * used.len() + 2);
         for (i, &e) in used.iter().enumerate() {
-            gu_specs.push(self.expert_spec(&format!("{b}ffn_gate_exps.weight"), e, &gx[i])?);
-            gu_specs.push(self.expert_spec(&format!("{b}ffn_up_exps.weight"), e, &gx[i])?);
+            gu_specs.push(self.expert_spec(&format!("{b}ffn_gate_exps.weight"), e, gx[i])?);
+            gu_specs.push(self.expert_spec(&format!("{b}ffn_up_exps.weight"), e, gx[i])?);
         }
         let gu = dispatch_specs(&gu_specs)?;
 
@@ -2181,5 +2192,50 @@ mod tests {
             let want = dot_f64(&w[r * cols..(r + 1) * cols], &x);
             assert_eq!(outs[0][r].to_bits(), want.to_bits(), "row {r}");
         }
+    }
+
+    /// Sharing one activation slice between specs only dedups its quantization;
+    /// the dots must stay bit-identical to quantizing a gathered copy per spec.
+    #[test]
+    fn shared_activation_matches_per_spec_copies() {
+        fn pair(shared: bool) -> [u32; 2] {
+            let cols = 256usize;
+            let ty = GgmlType::Q5K;
+            let rb = ty.row_bytes(cols).unwrap();
+            let mut raw = vec![0u8; rb];
+            raw[..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            raw[2..4].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            for (i, b) in raw[4..].iter_mut().enumerate() {
+                *b = (i * 37 + 11) as u8;
+            }
+            let x: Vec<f32> = (0..cols)
+                .map(|i| ((i * 13 % 29) as f32 - 14.0) / 5.0)
+                .collect();
+            let copies = [x.clone(), x.clone()];
+            let xs: [&[f32]; 2] = if shared {
+                [&x, &x]
+            } else {
+                [&copies[0], &copies[1]]
+            };
+            let specs = [
+                MatSpec {
+                    ty,
+                    raw: &raw,
+                    rows: 1,
+                    cols,
+                    x: xs[0],
+                },
+                MatSpec {
+                    ty,
+                    raw: &raw,
+                    rows: 1,
+                    cols,
+                    x: xs[1],
+                },
+            ];
+            let out = dispatch_specs(&specs).unwrap();
+            [out[0][0].to_bits(), out[1][0].to_bits()]
+        }
+        assert_eq!(pair(true), pair(false));
     }
 }
