@@ -1,7 +1,6 @@
-//! Byte-level BPE tokenizer built from GGUF `tokenizer.ggml.*` metadata (gpt2 model,
-//! qwen35 pre-tokenizer) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
-//! (HuggingFace `tokenizer.json` inputs also cover Olmicro.)
-//! qwen35/hy_v4 pre-tokenizers) or from a Hugging Face `tokenizer.json` (Tekken / Clipstral).
+//! BPE tokenizer built from GGUF `tokenizer.ggml.*` metadata (gpt2 model, qwen35 /
+//! hy_v4 pre-tokenizers), a Hugging Face `tokenizer.json` (Clipstral, Olmicro) or a
+//! Mistral `tekken.json`.
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
@@ -63,6 +62,39 @@ fn bytes_to_unicode() -> [char; 256] {
         };
     }
     map
+}
+
+/// Standard base64 (with `=` padding), used by `tekken.json` `token_bytes`.
+fn base64_decode(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\r' | b'\n' => continue,
+            _ => bail!("invalid base64 byte {c:#x}"),
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+/// A `tekken.json` (top-level `config`/`vocab`) rather than a Hugging Face `tokenizer.json`.
+fn is_tekken(v: &serde_json::Value) -> bool {
+    v.get("config").is_some_and(|c| c.get("pattern").is_some())
+        && v.get("vocab").is_some_and(|x| x.is_array())
 }
 
 /// The `Split` regex of an HF pre-tokenizer chain (`Sequence[Split, ByteLevel]` or a bare
@@ -234,6 +266,9 @@ impl Tokenizer {
         let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let json: serde_json::Value =
             serde_json::from_slice(&raw).context("parsing tokenizer.json")?;
+        if is_tekken(&json) {
+            return Self::from_tekken_value(&json);
+        }
         let model = &json["model"];
         if model["type"].as_str() != Some("BPE") {
             bail!("unsupported tokenizer.json model type {:?}", model["type"]);
@@ -324,7 +359,137 @@ impl Tokenizer {
         })
     }
 
-    /// Encode one sequence with the model's special prefix/suffix tokens (`<s>` ... `</s>`).
+    /// Load a Mistral `tekken.json` (v13/v15 layout). Special tokens occupy ids
+    /// `0..default_num_special_tokens`; the mergeable byte vocabulary follows them, so its
+    /// token of rank `i` has id `default_num_special_tokens + i`. `encode` is the raw BPE
+    /// (mistral-common `Tekkenizer.encode(..., bos=false)`); `encode_sequence` wraps it in
+    /// `<s>` ... `</s>` like the post-processor of the equivalent HF `tokenizer.json`.
+    pub fn from_tekken_json(path: impl AsRef<Path>) -> Result<Self> {
+        let text = std::fs::read_to_string(path.as_ref())
+            .with_context(|| format!("reading {}", path.as_ref().display()))?;
+        Self::from_tekken_json_str(&text)
+    }
+
+    pub fn from_tekken_json_str(text: &str) -> Result<Self> {
+        let v: serde_json::Value = serde_json::from_str(text).context("parsing tekken.json")?;
+        Self::from_tekken_value(&v)
+    }
+
+    fn from_tekken_value(v: &serde_json::Value) -> Result<Self> {
+        let config = v.get("config").context("tekken.json: no config")?;
+        let pattern = config
+            .get("pattern")
+            .and_then(|x| x.as_str())
+            .context("tekken.json: no config.pattern")?;
+        let vocab_size = config
+            .get("default_vocab_size")
+            .and_then(|x| x.as_u64())
+            .context("tekken.json: no config.default_vocab_size")?;
+        let n_special = config
+            .get("default_num_special_tokens")
+            .and_then(|x| x.as_u64())
+            .context("tekken.json: no config.default_num_special_tokens")?;
+        let vocab_size = usize::try_from(vocab_size).context("tekken.json: vocab too large")?;
+        let n_special = usize::try_from(n_special).context("tekken.json: vocab too large")?;
+        let inner = vocab_size
+            .checked_sub(n_special)
+            .context("tekken.json: special tokens exceed vocab size")?;
+        let vocab_json = v
+            .get("vocab")
+            .and_then(|x| x.as_array())
+            .context("tekken.json: no vocab")?;
+        let specials_json = v
+            .get("special_tokens")
+            .and_then(|x| x.as_array())
+            .map_or(&[][..], Vec::as_slice);
+
+        let byte_to_char = bytes_to_unicode();
+        let char_to_byte = byte_to_char
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
+
+        let mut tokens = vec![String::new(); vocab_size];
+        let mut is_special = vec![false; vocab_size];
+        let mut specials = Vec::new();
+        for s in specials_json {
+            let (Some(rank), Some(text)) = (s["rank"].as_u64(), s["token_str"].as_str()) else {
+                continue;
+            };
+            let id = usize::try_from(rank).context("tekken.json: special rank")?;
+            if id >= n_special {
+                bail!("tekken.json: special token rank {id} outside the special range");
+            }
+            tokens[id] = text.to_owned();
+            is_special[id] = true;
+            specials.push((text.to_owned(), id as u32));
+        }
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut vocab = HashMap::new();
+        for (rank, entry) in vocab_json.iter().take(inner).enumerate() {
+            let token_bytes = entry["token_bytes"]
+                .as_str()
+                .context("tekken.json: vocab entry without token_bytes")?;
+            let mapped: String = base64_decode(token_bytes)?
+                .iter()
+                .map(|&b| byte_to_char[b as usize])
+                .collect();
+            if mapped.is_empty() {
+                continue;
+            }
+            let id = (n_special + rank) as u32;
+            tokens[id as usize] = mapped.clone();
+            vocab.insert(mapped, id);
+        }
+
+        // Tekken carries no merge list: a pair merges when its concatenation is a vocab
+        // token, with that token's rank as priority (tiktoken semantics).
+        let mut merges = HashMap::new();
+        for id in n_special..vocab_size {
+            let s = tokens[id].as_str();
+            let mut chars = s.char_indices();
+            chars.next();
+            for (i, _) in chars {
+                let (left, right) = s.split_at(i);
+                if let (Some(&a), Some(&b)) = (vocab.get(left), vocab.get(right)) {
+                    merges.entry((a, b)).or_insert((id as u32, id as u32));
+                }
+            }
+        }
+
+        let eos = specials
+            .iter()
+            .find(|(s, _)| s == "</s>")
+            .map_or(2, |&(_, id)| id);
+        let prefix_ids: Vec<u32> = specials
+            .iter()
+            .find(|(s, _)| s == "<s>")
+            .map(|&(_, id)| id)
+            .into_iter()
+            .collect();
+        let suffix_ids: Vec<u32> = specials
+            .iter()
+            .find(|(s, _)| s == "</s>")
+            .map(|&(_, id)| id)
+            .into_iter()
+            .collect();
+        Ok(Self {
+            tokens,
+            vocab,
+            merges,
+            specials,
+            is_special,
+            byte_to_char,
+            char_to_byte,
+            pre: vec![Regex::new(pattern).context("tekken.json: bad pre-tokenizer regex")?],
+            ignore_merges: false,
+            eos,
+            prefix_ids,
+            suffix_ids,
+        })
+    }
 
     /// Build from a HuggingFace `tokenizer.json` (byte-level BPE). `eos` comes from the
     /// checkpoint's `config.json`, which is the only place these base models declare it.
@@ -678,6 +843,28 @@ mod tests {
         path
     }
 
+    fn base64_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut s = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    s.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    s.push('=');
+                }
+            }
+        }
+        s
+    }
+
     fn hf_json(ignore_merges: bool, merges: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "added_tokens": [
@@ -729,6 +916,117 @@ mod tests {
         let tok = Tokenizer::from_hf_json(&path).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(tok.encode("hi").unwrap(), vec![3, 4]);
+    }
+
+    fn tekken_json() -> serde_json::Value {
+        let mut vocab: Vec<serde_json::Value> = (0..=255u8)
+            .map(|b| {
+                serde_json::json!({
+                    "rank": b,
+                    "token_bytes": base64_encode(&[b]),
+                    "token_str": null,
+                })
+            })
+            .collect();
+        vocab.push(serde_json::json!({
+            "rank": 256,
+            "token_bytes": base64_encode(b"ab"),
+            "token_str": "ab",
+        }));
+        serde_json::json!({
+            "config": {
+                "pattern": r"[a-zA-Z]+|\d+|[^\s]|\s+",
+                "num_vocab_tokens": 257,
+                "default_vocab_size": 265,
+                "default_num_special_tokens": 8,
+                "version": "v15",
+            },
+            "vocab": vocab,
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": true},
+                {"rank": 1, "token_str": "<s>", "is_control": true},
+                {"rank": 2, "token_str": "</s>", "is_control": true},
+                {"rank": 3, "token_str": "[INST]", "is_control": true},
+            ],
+        })
+    }
+
+    #[test]
+    fn tekken_synthetic() {
+        let json = tekken_json();
+        let tok = Tokenizer::from_tekken_json_str(&json.to_string()).unwrap();
+        assert_eq!(tok.eos, 2);
+        // Specials occupy ids 0..8; the mergeable vocabulary is offset past them.
+        assert_eq!(tok.encode("ab").unwrap(), vec![8 + 256]);
+        assert_eq!(tok.encode("a b").unwrap(), vec![8 + 97, 8 + 32, 8 + 98]);
+        assert_eq!(tok.encode("A").unwrap(), vec![8 + 65]);
+        assert_eq!(tok.encode("[INST]").unwrap(), vec![3]);
+        assert_eq!(tok.encode("x[INST]y").unwrap(), vec![8 + 120, 3, 8 + 121]);
+        assert_eq!(tok.token_bytes(3), b"[INST]");
+        // `encode` is raw; `encode_sequence` adds the model's <s>/</s> wrapper.
+        assert_eq!(tok.encode_sequence("ab").unwrap(), vec![1, 8 + 256, 2]);
+        // Multi-byte text round-trips through the byte-level decoder.
+        for text in ["naïve café 東京 🚀", "line\r\n\ttab", "1234567 x=y+z;"] {
+            let ids = tok.encode(text).unwrap();
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i)).collect();
+            assert_eq!(bytes, text.as_bytes(), "{text:?}");
+        }
+        // `from_hf_json` also accepts a tekken document.
+        let path = write_json("tekken", json);
+        let tok = Tokenizer::from_hf_json(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(tok.encode("ab").unwrap(), vec![8 + 256]);
+    }
+
+    const TEKKEN_MODEL: &str =
+        "/mnt/models-3/NemoChonk-Nano/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL/tekken.json";
+
+    fn tekken_tokenizer() -> Option<Tokenizer> {
+        let path = std::path::Path::new(TEKKEN_MODEL);
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            return None;
+        }
+        Some(Tokenizer::from_tekken_json(path).unwrap())
+    }
+
+    #[test]
+    fn tekken_v15_matches_mistral_common() {
+        let Some(tok) = tekken_tokenizer() else {
+            return;
+        };
+        assert_eq!(tok.eos, 2);
+        // Reference ids from mistral-common's Tekkenizer on this file.
+        for (text, want) in [
+            ("Hello, world!", vec![21424, 1044, 7451, 1033]),
+            ("hi there", vec![4420, 3223]),
+            (
+                "What is the capital of France?",
+                vec![14603, 1460, 1327, 9056, 1398, 10188, 1063],
+            ),
+            (
+                "naïve café 東京 🚀",
+                vec![2284, 3648, 1651, 37862, 179438, 14809, 1154, 1128],
+            ),
+            ("1234567", vec![1049, 16557, 28299]),
+            ("It's 2026.", vec![8088, 2083, 1032, 1050, 11234, 1046]),
+            ("  indented\ttab", vec![1032, 2648, 59215, 1009, 18742]),
+            ("a b", vec![1097, 1308]),
+        ] {
+            let ids = tok.encode(text).unwrap();
+            assert_eq!(ids, want, "{text:?}");
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i)).collect();
+            assert_eq!(bytes, text.as_bytes(), "round-trip {text:?}");
+        }
+        assert_eq!(tok.encode("A").unwrap(), vec![1065]);
+        assert_eq!(tok.encode("Hello").unwrap(), vec![21424]);
+        // mistral-common 2.0.0rc1: encode(s, bos=False, eos=False) is raw, while
+        // bos=True/eos=True wrap the sequence.
+        assert_eq!(tok.encode("hi there").unwrap(), vec![4420, 3223]);
+        assert_eq!(
+            tok.encode_sequence("hi there").unwrap(),
+            vec![1, 4420, 3223, 2]
+        );
     }
 
     /// `BURN_TEST_TOKENIZER_JSON=path/to/tokenizer.json` exercises the real Tekken file.
