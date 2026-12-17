@@ -434,8 +434,7 @@ fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
         let mut rows: Vec<Vec<f32>> = vec![logits.clone()];
         print!("{text}");
         std::io::stdout().flush()?;
-        let mut out_bytes = Vec::new();
-        let mut printed = 0;
+        let mut printer = generate::TokenPrinter::default();
         let decode = Instant::now();
         let mut generated = 0;
         for _ in 0..args.n {
@@ -443,17 +442,7 @@ fn run_qwen35_cpu(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
             if stop.contains(&next) {
                 break;
             }
-            out_bytes.extend(tok.token_bytes(next));
-            let valid = match std::str::from_utf8(&out_bytes[printed..]) {
-                Ok(s) => s.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            print!(
-                "{}",
-                std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
-            );
-            std::io::stdout().flush()?;
-            printed += valid;
+            printer.push(&tok.token_bytes(next), &mut std::io::stdout())?;
             generated += 1;
             logits = model.forward(&mut st, next)?;
             rows.push(logits.clone());
@@ -1059,20 +1048,9 @@ fn main() -> Result<()> {
 
             let mut st = model.new_state(args.ctx, spec_k);
             print!("{text}");
-            let mut out_bytes = Vec::new();
-            let mut printed = 0;
+            let mut printer = generate::TokenPrinter::default();
             let out = generate::generate(&mut model, &mut st, &prompt, &params, |next| {
-                out_bytes.extend(tok.token_bytes(next));
-                let valid = match std::str::from_utf8(&out_bytes[printed..]) {
-                    Ok(s) => s.len(),
-                    Err(e) => e.valid_up_to(),
-                };
-                print!(
-                    "{}",
-                    std::str::from_utf8(&out_bytes[printed..printed + valid]).unwrap()
-                );
-                std::io::stdout().flush()?;
-                printed += valid;
+                printer.push(&tok.token_bytes(next), &mut std::io::stdout())?;
                 Ok(false)
             })?;
             println!();
