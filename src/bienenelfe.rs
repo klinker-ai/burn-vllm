@@ -916,7 +916,7 @@ mod rowpool {
         /// Rows `start..end` all belong to spec `si`: the activation match and
         /// the per-spec constants are hoisted out of the row loop.
         #[inline]
-        fn segment(&self, si: usize, start: usize, end: usize, w: &mut [f32]) {
+        fn segment(&self, si: usize, start: usize, end: usize, w: &mut Vec<f32>) {
             let s = &self.specs[si];
             let m = &self.meta[si];
             let stride = s.rows;
@@ -1044,6 +1044,11 @@ mod rowpool {
                         }
                     } else {
                         for row in start..end {
+                            // The scratch is allocated lazily; only this exact
+                            // path needs it as a real slice.
+                            if w.len() < s.cols {
+                                w.resize(s.cols, 0.0);
+                            }
                             crate::quant::dequant(
                                 s.ty,
                                 &s.raw[row * m.rb..(row + 1) * m.rb],
@@ -2127,6 +2132,54 @@ mod tests {
                 assert_eq!(a.to_bits(), sa.to_bits(), "amax len {len}: {xb:?}");
                 assert_eq!(m.to_bits(), sm.to_bits(), "max len {len}: {xb:?}");
             }
+        }
+    }
+
+    /// The exact path dequantizes into the per-worker scratch, which is created
+    /// with capacity only: slicing it before this was fixed panicked.
+    #[test]
+    fn exact_dot_path_runs_through_the_row_pool() {
+        let cols = 64usize;
+        let rows = 4usize;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+            .collect();
+        let raw: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 5.0)
+            .collect();
+        let act = Act::Exact {
+            xqs: vec![x.clone()],
+            xqs64: vec![x.iter().map(|&v| v as f64).collect()],
+        };
+        let meta = [SpecMeta {
+            rb: GgmlType::F32.row_bytes(cols).unwrap(),
+            n: 1,
+            act: std::sync::Arc::new(act),
+            dot: None,
+        }];
+        let specs = [MatSpec {
+            ty: GgmlType::F32,
+            raw: &raw,
+            rows,
+            cols,
+            x: &x,
+        }];
+        let units = [(0usize, 0usize, rows)];
+        let mut outs = [vec![0.0f32; rows]];
+        let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let job = rowpool::RowJob {
+            specs: &specs,
+            meta: &meta,
+            units: &units,
+            outs: &ptrs,
+            max_cols: cols,
+            max_n: 1,
+        };
+        rowpool::run(&job);
+        for r in 0..rows {
+            let want = dot_f64(&w[r * cols..(r + 1) * cols], &x);
+            assert_eq!(outs[0][r].to_bits(), want.to_bits(), "row {r}");
         }
     }
 }
