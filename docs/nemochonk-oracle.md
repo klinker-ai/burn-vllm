@@ -20,6 +20,10 @@ the readable header of shard 1 of
 so only shard 1's header is available; no full weights exist locally. No weights or
 model data are committed to this repository.
 
+Update 2026-12-18: the full checkpoint was downloaded locally since, and the L1 run on it
+(rows 25/26) is the first result that used the real weights. Row 37 is unchanged: a run
+on the weights is still not a logits oracle.
+
 ## 1. Claim levels
 
 | level | claim | a pass proves | a pass does not prove |
@@ -78,8 +82,8 @@ Status values:
 | 22 | Each op matches §7 within tolerance | CHECKABLE | f64 references and negative controls | - |
 | 23 | Each §7 formula is the model's formula | BLOCKED | readings only (§5) | oracle (§4) |
 | 24 | Structural invariants: Householder product contraction, read factors in `(0,1)` and write factors in `(0,2)`, retention bounds, conv causality, KV rewind, `qscale==1` identity, dot == dequant-then-dot | CHECKABLE | - | - |
-| 25 | Prefill == per-token decode | CHECKABLE | - | - |
-| 26 | Determinism across runs | CHECKABLE | - | - |
+| 25 | Prefill == per-token decode | CHECKABLE | real checkpoint (2026-12-18): bit-exact logits over 3 tokens, `nemochonk_runs_on_the_real_checkpoint` | - |
+| 26 | Determinism across runs | CHECKABLE | real checkpoint (2026-12-18): two runs bit-identical, same test | - |
 | 27 | MTP speculative greedy == plain greedy | CHECKABLE | - | - |
 | 28 | MTP acceptance rate | BLOCKED | - | oracle; not a correctness claim |
 | 29 | Router formula (normalized sigmoid, bias in score space, top-10, routed scale 3.16) | READING | params.json field names + shapes | e2e oracle |
