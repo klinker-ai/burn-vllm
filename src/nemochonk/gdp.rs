@@ -204,8 +204,10 @@ fn forward_state(
     let khat: Vec<f32> = (0..hh * nk)
         .flat_map(|f| l2_normalize(&k[f * dk..(f + 1) * dk], DELTA_EPS))
         .collect();
+    let q_scale = (dk as f32).sqrt().recip();
     let qhat: Vec<f32> = (0..nk)
         .flat_map(|h| l2_normalize(&q[h * dk..(h + 1) * dk], DELTA_EPS))
+        .map(|v| v * q_scale)
         .collect();
 
     // Every `(head, value index)` row is independent: decay, the three factors
@@ -308,10 +310,14 @@ fn forward_state(
     Ok(o)
 }
 
-/// The output half of a GDP mixer: per-head RMS norm, SiLU gate, head weight.
+/// The output half of a GDP mixer: SiLU gate, then per-head RMS norm and
+/// head weight — gate first, since it changes the norm statistic.
 fn gate_and_norm(cfg: &NemoConfig, w: &GdpW, o: &mut [f32], gate: &[f32]) {
     let nh = cfg.gdp_v_heads;
     let dv = cfg.gdp_v_dim;
+    for (v, g) in o.iter_mut().zip(gate) {
+        *v *= silu(*g);
+    }
     let eps = cfg.norm_eps;
     for h in 0..nh {
         let row = &mut o[h * dv..(h + 1) * dv];
@@ -319,9 +325,6 @@ fn gate_and_norm(cfg: &NemoConfig, w: &GdpW, o: &mut [f32], gate: &[f32]) {
         for (v, n) in row.iter_mut().zip(&w.o_norm[h * dv..(h + 1) * dv]) {
             *v = *v * scale * n;
         }
-    }
-    for (v, g) in o.iter_mut().zip(gate) {
-        *v *= silu(*g);
     }
 }
 
@@ -1138,7 +1141,9 @@ mod tests {
 
     /// Independent f64 implementation of the §7.4 recurrence: explicit
     /// matrix form `S <- S (I - beta k k^T) + beta v k^T` on `[dv, dk]`
-    /// state blocks, f64 convolution and f64 norms.
+    /// state blocks, f64 convolution and f64 norms. The output chain follows
+    /// the model reference: the gate multiplies before the gated RMSNorm, and
+    /// the read-out carries the `dk^-1/2` scale.
     struct Reference {
         ssm: Vec<f64>,
         conv: [Vec<f64>; 3],
@@ -1228,9 +1233,17 @@ mod tests {
                     let qh = &q[(h % nk) * dk..(h % nk + 1) * dk];
                     let n2: f64 = qh.iter().map(|v| v * v).sum();
                     let inv = 1.0 / (n2 + 1e-6).sqrt();
-                    o[h * dv + j] = row.iter().zip(qh).map(|(a, &b)| a * b * inv).sum();
+                    o[h * dv + j] = row.iter().zip(qh).map(|(a, &b)| a * b * inv).sum::<f64>()
+                        * (dk as f64).powf(-0.5);
                 }
             }
+
+            let gate = mv64(&w.wo_gate.to_rows(), dim, &x);
+            let mut o: Vec<f64> = o
+                .iter()
+                .zip(&gate)
+                .map(|(o, &g)| o * (g / (1.0 + (-g).exp())))
+                .collect();
 
             let eps = c.norm_eps as f64;
             for h in 0..nh {
@@ -1242,13 +1255,7 @@ mod tests {
                 }
             }
 
-            let gate = mv64(&w.wo_gate.to_rows(), dim, &x);
-            let gated: Vec<f64> = o
-                .iter()
-                .zip(&gate)
-                .map(|(o, &g)| o * (g / (1.0 + (-g).exp())))
-                .collect();
-            mv64(&w.wo.to_rows(), gated.len(), &gated)
+            mv64(&w.wo.to_rows(), o.len(), &o)
         }
     }
 
