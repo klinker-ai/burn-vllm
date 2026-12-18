@@ -371,9 +371,9 @@ entries of `dsa.sharing`, and every `E` maps to a layer that carries `experts.*`
      the state is decayed by `g` on step 0 only, and `qhat` reads it after the last step:
      `khat_i = k'_i / sqrt(||k'_i||^2 + 1e-6)`,
      `S_h <- S_h (I - beta_i khat_i khat_i^T) + beta_i khat_i v_i'^T`
-   - `o_h = S_h^T qhat_h` with `qhat_h` L2-normalized the same way, `o: [1536]`.
-4. `o = rmsnorm(o; o_norm, eps 1e-5)` per head over 64.
-5. `y = wo @ (o * silu(wo_gate @ x))`.
+   - `o_h = dk^-1/2 S_h^T qhat_h` with `qhat_h` L2-normalized the same way, `o: [1536]`.
+4. `o = o * silu(wo_gate @ x)`.
+5. `o = rmsnorm(o; o_norm, eps 1e-5)` per head over 64; `y = wo @ o`.
 
 #### Numeric Contract
 - f64 reference of the recurrence: `1e-4` relative for `T <= 8`; longer runs are judged
