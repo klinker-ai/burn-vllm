@@ -9,7 +9,6 @@
 //! `partial * qscale` in ascending block order.
 
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 
 use super::LinearOp;
 
@@ -125,10 +124,10 @@ fn matvec_into(
         return;
     }
     // Rows are independent and each keeps its own accumulation order.
-    out.par_chunks_mut(4)
-        .zip(w_bf16.par_chunks(4 * cols))
-        .zip(qscale.par_chunks(4 * nb))
-        .for_each(|((o, w), qs)| {
+    crate::core::stage("fp8.matvec", || {
+        crate::core::for_each_chunk_mut(out, 4, |g, o| {
+            let w = &w_bf16[g * 4 * cols..];
+            let qs = &qscale[g * 4 * nb..];
             if o.len() == 4 {
                 o.copy_from_slice(&block_dot4(w, qs, x));
             } else {
@@ -137,6 +136,7 @@ fn matvec_into(
                 }
             }
         });
+    });
 }
 
 /// Four independent [`block_dot`] chains interleaved: same per-row block order,
@@ -267,30 +267,32 @@ pub fn block_matmul_tokens<const T: usize>(
         .flat_map(|j| (0..T).map(move |t| xs[t][j]))
         .collect();
     let mut out = vec![[0.0f32; T]; rows];
-    out.par_iter_mut().enumerate().for_each(|(r, o)| {
-        let w_row = &w_bf16[r * cols..(r + 1) * cols];
-        let qs_row = &qscale[r * nb..(r + 1) * nb];
-        #[cfg(target_arch = "aarch64")]
-        {
-            if T == 16 {
-                block_dot_t16_neon(w_row, qs_row, &xt, o);
-                return;
-            }
-        }
-        let mut y = [0.0f32; T];
-        for (b, &scale) in qs_row.iter().enumerate() {
-            let mut p = [0.0f32; T];
-            for j in b * BLOCK..(b + 1) * BLOCK {
-                let wj = bf16_to_f32(w_row[j]);
-                for (t, x) in xs.iter().enumerate() {
-                    p[t] += wj * x[j];
+    crate::core::stage("fp8.matvec.tok", || {
+        crate::core::for_each_row_mut(&mut out, |r, o| {
+            let w_row = &w_bf16[r * cols..(r + 1) * cols];
+            let qs_row = &qscale[r * nb..(r + 1) * nb];
+            #[cfg(target_arch = "aarch64")]
+            {
+                if T == 16 {
+                    block_dot_t16_neon(w_row, qs_row, &xt, o);
+                    return;
                 }
             }
-            for (t, a) in y.iter_mut().enumerate() {
-                *a += p[t] * scale;
+            let mut y = [0.0f32; T];
+            for (b, &scale) in qs_row.iter().enumerate() {
+                let mut p = [0.0f32; T];
+                for j in b * BLOCK..(b + 1) * BLOCK {
+                    let wj = bf16_to_f32(w_row[j]);
+                    for (t, x) in xs.iter().enumerate() {
+                        p[t] += wj * x[j];
+                    }
+                }
+                for (t, a) in y.iter_mut().enumerate() {
+                    *a += p[t] * scale;
+                }
             }
-        }
-        *o = y;
+            *o = y;
+        });
     });
     Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
 }

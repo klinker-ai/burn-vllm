@@ -41,7 +41,6 @@ use lm_loader::safetensors::{Dtype, ShardedSafeTensors, TensorView};
 use lm_loader::{
     LayerSlot, NemoChonkConfig, SlotKind, TensorIndex, ValidationMode, validate_nemochonk,
 };
-use rayon::prelude::*;
 
 use super::attention::AttnProj;
 use super::ffn::Fp8Proj;
@@ -204,10 +203,9 @@ impl NemoModel {
         );
         let h = rms_norm(hidden, &self.final_norm, cfg.norm_eps)?;
         let mut logits = vec![0.0f32; cfg.vocab];
-        logits
-            .par_chunks_mut(4)
-            .zip(self.head.par_chunks(4 * cfg.dim))
-            .for_each(|(o, w)| {
+        crate::core::stage("head", || {
+            crate::core::for_each_chunk_mut(&mut logits, 4, |g, o| {
+                let w = &self.head[g * 4 * cfg.dim..];
                 if o.len() == 4 {
                     o.copy_from_slice(&dot4(w, cfg.dim, &h));
                 } else {
@@ -216,6 +214,7 @@ impl NemoModel {
                     }
                 }
             });
+        });
         Ok(logits)
     }
 
@@ -352,24 +351,27 @@ impl NemoModel {
         let cfg = &self.cfg;
         let base = st.pos;
         let mut wides = Vec::with_capacity(tokens.len());
-        for (i, &tok) in tokens.iter().enumerate() {
-            ensure!(
-                (tok as usize) < cfg.vocab,
-                "nemochonk: token {tok} is outside the vocabulary of {}",
-                cfg.vocab
-            );
-            ensure!(
-                base + i < cfg.max_pos,
-                "nemochonk: position {} is beyond max_position_embeddings {}",
-                base + i,
-                cfg.max_pos
-            );
-            let emb = &self.embed[tok as usize * cfg.dim..(tok as usize + 1) * cfg.dim];
-            let mut wide = WideResidual::new(cfg)?;
-            init_streams(&mut wide, emb)?;
-            wide.readout_logit.clone_from(&self.wide_readout);
-            wides.push(wide);
-        }
+        crate::core::stage("glue.init", || -> Result<()> {
+            for (i, &tok) in tokens.iter().enumerate() {
+                ensure!(
+                    (tok as usize) < cfg.vocab,
+                    "nemochonk: token {tok} is outside the vocabulary of {}",
+                    cfg.vocab
+                );
+                ensure!(
+                    base + i < cfg.max_pos,
+                    "nemochonk: position {} is beyond max_position_embeddings {}",
+                    base + i,
+                    cfg.max_pos
+                );
+                let emb = &self.embed[tok as usize * cfg.dim..(tok as usize + 1) * cfg.dim];
+                let mut wide = WideResidual::new(cfg)?;
+                init_streams(&mut wide, emb)?;
+                wide.readout_logit.clone_from(&self.wide_readout);
+                wides.push(wide);
+            }
+            Ok(())
+        })?;
 
         for (slot, block) in self.blocks.iter().enumerate() {
             let bs = &mut st.blocks[slot];
@@ -628,11 +630,13 @@ fn run_mixer(
                 let sel = match indexer {
                     Some(iw) => {
                         let n = cfg.dsa_head_dim;
-                        let key = iw.key(cfg, &xn)?;
+                        let key = crate::core::stage("indexer.key", || iw.key(cfg, &xn))?;
                         bs.indexer_keys.truncate(pos * n);
                         bs.indexer_keys.extend_from_slice(&key);
                         let mut sel = vec![0u32; cfg.dsa_topk];
-                        let count = indexer::select(cfg, iw, &xn, &bs.indexer_keys, pos, &mut sel)?;
+                        let count = crate::core::stage("indexer.select", || {
+                            indexer::select(cfg, iw, &xn, &bs.indexer_keys, pos, &mut sel)
+                        })?;
                         sel.truncate(count);
                         Some(sel)
                     }
@@ -691,20 +695,55 @@ fn run_gdp_group<const T: usize>(
     wides: &mut [WideResidual],
 ) -> Result<()> {
     debug_assert_eq!(wides.len(), T);
-    let mut xs: Vec<Vec<f32>> = Vec::with_capacity(T);
-    for wide in wides.iter_mut() {
-        wide.read_logit.clone_from(&block.mixer_conn.read);
-        let h = wide.read()?;
-        xs.push(rms_norm(&h, &block.mixer_norm, cfg.norm_eps)?);
-    }
+    let mut xs: Vec<Vec<f32>> = vec![vec![0.0f32; cfg.dim]; T];
+    read_norm_group(
+        &block.mixer_conn,
+        &block.mixer_norm,
+        cfg.norm_eps,
+        wides,
+        &mut xs,
+    );
     let refs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
     let ys = gdp::forward_batch::<T>(cfg, w, &refs, &mut bs.gdp)?;
-    for (wide, y) in wides.iter_mut().zip(ys) {
-        wide.write_logit.clone_from(&block.mixer_conn.write);
-        wide.retention_logit.clone_from(&block.mixer_conn.retention);
-        wide.write(&y)?;
-    }
+    write_group(&block.mixer_conn, wides, &ys);
     Ok(())
+}
+
+/// The per-token read + RMSNorm glue between two GEMMs, one pool dispatch over
+/// the token block: every token's chain is independent and keeps its order.
+fn read_norm_group(
+    conn: &Connection,
+    norm: &[f32],
+    eps: f32,
+    wides: &mut [WideResidual],
+    xs: &mut [Vec<f32>],
+) {
+    crate::core::stage("glue.read_norm", || {
+        let mut jobs: Vec<(&mut WideResidual, &mut [f32])> = wides
+            .iter_mut()
+            .zip(xs.iter_mut().map(|x| x.as_mut_slice()))
+            .collect();
+        crate::core::for_each_row_mut(&mut jobs, |_, (wide, x)| {
+            wide.read_logit.clone_from(&conn.read);
+            let h = wide.read().expect("validated wide residual");
+            x.copy_from_slice(&rms_norm(&h, norm, eps).expect("validated norm"));
+        });
+    });
+}
+
+/// The per-token wide-residual write of a sublayer output.
+fn write_group(conn: &Connection, wides: &mut [WideResidual], ys: &[Vec<f32>]) {
+    crate::core::stage("glue.write", || {
+        let mut jobs: Vec<(&mut WideResidual, &[f32])> = wides
+            .iter_mut()
+            .zip(ys.iter().map(|y| y.as_slice()))
+            .collect();
+        crate::core::for_each_row_mut(&mut jobs, |_, (wide, y)| {
+            wide.write_logit.clone_from(&conn.write);
+            wide.retention_logit.clone_from(&conn.retention);
+            wide.write(y).expect("validated wide residual");
+        });
+    });
 }
 
 /// The mixer half of [`run_group`] for `T` tokens of one attention slot: the
@@ -727,30 +766,36 @@ fn run_attn_group<const T: usize>(
         xs.push(rms_norm(&h, &block.mixer_norm, cfg.norm_eps)?);
     }
     let mut sels: Vec<Option<Vec<u32>>> = Vec::with_capacity(T);
-    for (t, x) in xs.iter().enumerate() {
-        match indexer {
-            Some(iw) => {
+    match indexer {
+        Some(iw) => {
+            let n = cfg.dsa_head_dim;
+            let xrefs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
+            let mut keys: Vec<Vec<f32>> = vec![vec![0.0f32; n]; T];
+            indexer::keys_batch::<T>(cfg, iw, &xrefs, &mut keys)?;
+            for (t, key) in keys.iter().enumerate() {
                 let pos = base + t;
-                let n = cfg.dsa_head_dim;
-                let key = iw.key(cfg, x)?;
                 bs.indexer_keys.truncate(pos * n);
-                bs.indexer_keys.extend_from_slice(&key);
-                let mut sel = vec![0u32; cfg.dsa_topk];
-                let count = indexer::select(cfg, iw, x, &bs.indexer_keys, pos, &mut sel)?;
-                sel.truncate(count);
-                sels.push(Some(sel));
+                bs.indexer_keys.extend_from_slice(key);
             }
-            None => sels.push(None),
+            // Each token's selection reads only its own causal prefix, which
+            // is complete once every key of the group is appended.
+            let mut sel: Vec<Vec<u32>> = (0..T)
+                .map(|t| vec![0u32; cfg.dsa_topk.min(base + t + 1)])
+                .collect();
+            crate::core::stage("indexer.select", || {
+                crate::core::for_each_row_mut(&mut sel, |t, out| {
+                    let _ = indexer::select(cfg, iw, &xs[t], &bs.indexer_keys, base + t, out)
+                        .expect("validated indexer shapes");
+                });
+            });
+            sels.extend(sel.into_iter().map(Some));
         }
+        None => sels.extend((0..T).map(|_| None)),
     }
     let sel_refs: [Option<&[u32]>; T] = std::array::from_fn(|t| sels[t].as_deref());
     let refs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
     let ys = attention::forward_batch::<T>(cfg, w, &refs, &mut bs.attn, base, &sel_refs)?;
-    for (wide, y) in wides.iter_mut().zip(ys) {
-        wide.write_logit.clone_from(&block.mixer_conn.write);
-        wide.retention_logit.clone_from(&block.mixer_conn.retention);
-        wide.write(&y)?;
-    }
+    write_group(&block.mixer_conn, wides, &ys);
     Ok(())
 }
 
@@ -772,39 +817,39 @@ fn run_ffn_group<const T: usize>(
             }
             let refs: [&[f32]; T] = std::array::from_fn(|t| xs[t].as_slice());
             let ys = ffn::forward_batch::<T>(cfg, w, &refs)?;
-            write_group(block, wides, ys)
+            write_group(&block.ffn_conn, wides, &ys);
+            Ok(())
         }
         Some(Ffn::Moe(w)) => {
-            let mut routeds: Vec<Vec<f32>> = Vec::with_capacity(T);
-            let mut shareds: Vec<Vec<f32>> = Vec::with_capacity(T);
-            for wide in wides.iter_mut() {
-                wide.read_logit.clone_from(&block.ffn_conn.read);
-                let h = wide.read()?;
-                let streams: Vec<f32> = wide.streams.concat();
-                routeds.push(w.shortcut_input(cfg, &streams)?);
-                shareds.push(rms_norm(&h, &block.ffn_norm, cfg.norm_eps)?);
-            }
+            let mut routeds: Vec<Vec<f32>> = vec![vec![0.0f32; cfg.dim]; T];
+            let mut shareds: Vec<Vec<f32>> = vec![vec![0.0f32; cfg.dim]; T];
+            crate::core::stage("glue.moe_in", || {
+                let mut jobs: Vec<(&mut WideResidual, &mut [f32], &mut [f32])> = wides
+                    .iter_mut()
+                    .zip(routeds.iter_mut().map(|x| x.as_mut_slice()))
+                    .zip(shareds.iter_mut().map(|x| x.as_mut_slice()))
+                    .map(|((wide, r), s)| (wide, r, s))
+                    .collect();
+                crate::core::for_each_row_mut(&mut jobs, |_, (wide, routed, shared)| {
+                    wide.read_logit.clone_from(&block.ffn_conn.read);
+                    let h = wide.read().expect("validated wide residual");
+                    let streams = wide.streams.concat();
+                    routed.copy_from_slice(
+                        &w.shortcut_input(cfg, &streams).expect("validated shortcut"),
+                    );
+                    shared.copy_from_slice(
+                        &rms_norm(&h, &block.ffn_norm, cfg.norm_eps).expect("validated norm"),
+                    );
+                });
+            });
             let rrefs: [&[f32]; T] = std::array::from_fn(|t| routeds[t].as_slice());
             let srefs: [&[f32]; T] = std::array::from_fn(|t| shareds[t].as_slice());
             let ys = moe::forward_split_batch::<T>(cfg, w, &rrefs, &srefs)?;
-            write_group(block, wides, ys)
+            write_group(&block.ffn_conn, wides, &ys);
+            Ok(())
         }
         None => Ok(()),
     }
-}
-
-/// Writes grouped mixer outputs back through the FFN connection.
-fn write_group<const T: usize>(
-    block: &Block,
-    wides: &mut [WideResidual],
-    ys: [Vec<f32>; T],
-) -> Result<()> {
-    for (wide, y) in wides.iter_mut().zip(ys) {
-        wide.write_logit.clone_from(&block.ffn_conn.write);
-        wide.retention_logit.clone_from(&block.ffn_conn.retention);
-        wide.write(&y)?;
-    }
-    Ok(())
 }
 
 /// Restarts the wide-residual streams from one token embedding (Q10): every
@@ -828,6 +873,10 @@ fn init_streams(wide: &mut WideResidual, emb: &[f32]) -> Result<()> {
 
 /// RMSNorm `x * rsqrt(mean(x^2) + eps) * w`.
 fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
+    crate::core::stage("glue.norm", || rms_norm_inner(x, w, eps))
+}
+
+fn rms_norm_inner(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
     ensure!(!x.is_empty(), "nemochonk: RMSNorm of an empty vector");
     ensure!(
         x.len() == w.len(),

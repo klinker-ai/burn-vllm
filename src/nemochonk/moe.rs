@@ -27,7 +27,6 @@
 //! the full router over the hidden state. Both share one selection core.
 
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 
 use super::ffn::Fp8Proj;
 use super::{NemoConfig, fp8, mxfp4};
@@ -100,10 +99,12 @@ impl MoeW {
         let n = cfg.n_experts;
         expect_len("gate", self.gate.len(), n * dim)?;
         expect_len("router_biases", self.router_biases.len(), n)?;
-        let scores: Vec<f32> = (0..n)
-            .into_par_iter()
-            .map(|e| sigmoid(dot(&self.gate[e * dim..(e + 1) * dim], x)))
-            .collect();
+        let mut scores = vec![0.0f32; n];
+        crate::core::stage("moe.router", || {
+            crate::core::for_each_row_mut(&mut scores, |e, s| {
+                *s = sigmoid(dot(&self.gate[e * dim..(e + 1) * dim], x));
+            });
+        });
         let mut select = scores.clone();
         for (s, b) in select.iter_mut().zip(&self.router_biases) {
             *s += b;
@@ -304,7 +305,9 @@ pub fn forward_split_batch<const T: usize>(
         for (s, b) in select.iter_mut().zip(&w.router_biases) {
             *s += b;
         }
-        routes.push(select_and_weight(cfg, &select, score)?);
+        routes.push(crate::core::stage("moe.select", || {
+            select_and_weight(cfg, &select, score)
+        })?);
     }
     let selected: Vec<Vec<(usize, f32)>> = routes
         .iter()
@@ -323,74 +326,86 @@ pub fn forward_split_batch<const T: usize>(
     let up_off = offsets(selected.iter().map(|s| s.len() * hidden));
     let q8 = mxfp4::expert_q8_enabled();
     let qx_up: Vec<crate::cpu_moe::QuantX> = if q8 {
-        xls.iter()
-            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
-            .collect()
+        crate::core::stage("moe.quant", || {
+            xls.iter()
+                .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+                .collect()
+        })
     } else {
         Vec::new()
     };
     let mut hiddens = vec![0.0f32; up_off[T]];
-    hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
-        let idx = g * 4;
-        let t = up_off.partition_point(|&o| o <= idx) - 1;
-        let local = idx - up_off[t];
-        expert_up(
-            cfg,
-            &w.experts[selected[t][local / hidden].0],
-            &xls[t],
-            local % hidden,
-            out,
-            qx_up.get(t).map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
-        );
+    crate::core::stage("moe.expert_up", || {
+        crate::core::for_each_chunk_mut(&mut hiddens, 4, |g, out| {
+            let idx = g * 4;
+            let t = up_off.partition_point(|&o| o <= idx) - 1;
+            let local = idx - up_off[t];
+            expert_up(
+                cfg,
+                &w.experts[selected[t][local / hidden].0],
+                &xls[t],
+                local % hidden,
+                out,
+                qx_up.get(t).map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
+            );
+        });
     });
-    for v in &mut hiddens {
-        *v = srelu(*v);
-    }
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
-    let qx_down = q8.then(|| crate::cpu_moe::QuantX::from_f32(&hiddens));
+    let qx_down =
+        q8.then(|| crate::core::stage("moe.quant", || crate::cpu_moe::QuantX::from_f32(&hiddens)));
     let mut outs = vec![0.0f32; down_off[T]];
-    outs.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
-        let idx = g * 4;
-        let t = down_off.partition_point(|&o| o <= idx) - 1;
-        let local = idx - down_off[t];
-        let k = local / latent;
-        let start = up_off[t] + k * hidden;
-        expert_down(
-            cfg,
-            &w.experts[selected[t][k].0],
-            &hiddens[start..][..hidden],
-            local % latent,
-            out,
-            qx_down
-                .as_ref()
-                .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
-        );
+    crate::core::stage("moe.expert_down", || {
+        crate::core::for_each_chunk_mut(&mut outs, 4, |g, out| {
+            let idx = g * 4;
+            let t = down_off.partition_point(|&o| o <= idx) - 1;
+            let local = idx - down_off[t];
+            let k = local / latent;
+            let start = up_off[t] + k * hidden;
+            expert_down(
+                cfg,
+                &w.experts[selected[t][k].0],
+                &hiddens[start..][..hidden],
+                local % latent,
+                out,
+                qx_down
+                    .as_ref()
+                    .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
+            );
+        });
     });
-    let yrs: Vec<Vec<f32>> = (0..T)
-        .map(|t| {
-            let mut routed = vec![0.0f32; latent];
-            for (k, (_, weight)) in selected[t].iter().enumerate() {
-                for (o, v) in routed
-                    .iter_mut()
-                    .zip(&outs[down_off[t] + k * latent..][..latent])
-                {
-                    *o += weight * v;
+    let yrs: Vec<Vec<f32>> = crate::core::stage("moe.combine", || {
+        (0..T)
+            .map(|t| {
+                let mut routed = vec![0.0f32; latent];
+                for (k, (_, weight)) in selected[t].iter().enumerate() {
+                    for (o, v) in routed
+                        .iter_mut()
+                        .zip(&outs[down_off[t] + k * latent..][..latent])
+                    {
+                        *o += weight * v;
+                    }
                 }
-            }
-            rms_norm(&routed, &w.routed_norm, cfg.norm_eps)
-        })
-        .collect::<Result<_>>()?;
+                rms_norm(&routed, &w.routed_norm, cfg.norm_eps)
+            })
+            .collect::<Result<_>>()
+    })?;
     let yrefs: [&[f32]; T] = std::array::from_fn(|t| yrs[t].as_slice());
     let mut ys = matvec_tokens(&w.up, latent, &yrefs);
 
-    let mut shs = w.shared_w1.matvec_tokens(hidden, dim, shareds)?;
-    for sh in &mut shs {
-        for v in sh.iter_mut() {
-            *v = srelu(*v);
-        }
-    }
+    let mut shs = crate::core::stage("moe.shared.w1", || {
+        w.shared_w1.matvec_tokens(hidden, dim, shareds)
+    })?;
+    crate::core::stage("moe.srelu", || {
+        crate::core::for_each_row_mut(&mut shs, |_, sh| {
+            for v in sh.iter_mut() {
+                *v = srelu(*v);
+            }
+        });
+    });
     let refs: [&[f32]; T] = std::array::from_fn(|t| shs[t].as_slice());
-    let sys = w.shared_w2.matvec_tokens(dim, hidden, &refs)?;
+    let sys = crate::core::stage("moe.shared.w2", || {
+        w.shared_w2.matvec_tokens(dim, hidden, &refs)
+    })?;
     for (y, sy) in ys.iter_mut().zip(&sys) {
         for (o, v) in y.iter_mut().zip(sy) {
             *o += v;
@@ -417,18 +432,20 @@ fn router_scores<const T: usize>(cfg: &NemoConfig, w: &MoeW, xs: &[&[f32]; T]) -
     let n = cfg.n_experts;
     let dim = cfg.dim;
     let mut out = vec![[0.0f32; T]; n];
-    out.par_iter_mut().enumerate().for_each(|(e, o)| {
-        let row = &w.gate[e * dim..(e + 1) * dim];
-        let mut a = [0.0f32; T];
-        for (j, &wj) in row.iter().enumerate() {
-            for (t, x) in xs.iter().enumerate() {
-                a[t] += wj * x[j];
+    crate::core::stage("moe.router", || {
+        crate::core::for_each_row_mut(&mut out, |e, o| {
+            let row = &w.gate[e * dim..(e + 1) * dim];
+            let mut a = [0.0f32; T];
+            for (j, &wj) in row.iter().enumerate() {
+                for (t, x) in xs.iter().enumerate() {
+                    a[t] += wj * x[j];
+                }
             }
-        }
-        for v in a.iter_mut() {
-            *v = sigmoid(*v);
-        }
-        *o = a;
+            for v in a.iter_mut() {
+                *v = sigmoid(*v);
+            }
+            *o = a;
+        });
     });
     std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
@@ -458,47 +475,51 @@ fn expert_mix(
     let q8 = mxfp4::expert_q8_enabled();
     let qx_up = q8.then(|| crate::cpu_moe::QuantX::from_f32(xl));
     let mut hiddens = vec![0.0f32; selected.len() * hidden];
-    hiddens.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
-        let idx = g * 4;
-        let e = &w.experts[selected[idx / hidden].0];
-        expert_up(
-            cfg,
-            e,
-            xl,
-            idx % hidden,
-            out,
-            qx_up.as_ref().map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
-        );
+    crate::core::stage("moe.expert_up", || {
+        crate::core::for_each_chunk_mut(&mut hiddens, 4, |g, out| {
+            let idx = g * 4;
+            let e = &w.experts[selected[idx / hidden].0];
+            expert_up(
+                cfg,
+                e,
+                xl,
+                idx % hidden,
+                out,
+                qx_up.as_ref().map(|q| (q.qs_q8.as_slice(), q.d.as_slice())),
+            );
+        });
     });
-    for v in &mut hiddens {
-        *v = srelu(*v);
-    }
     // The Q8 scales are per 32-value block, so one quantization of the whole
     // flat hidden buffer equals quantizing each expert's slice separately.
-    let qx_down = q8.then(|| crate::cpu_moe::QuantX::from_f32(&hiddens));
+    let qx_down =
+        q8.then(|| crate::core::stage("moe.quant", || crate::cpu_moe::QuantX::from_f32(&hiddens)));
     let mut outs = vec![0.0f32; selected.len() * latent];
-    outs.par_chunks_mut(4).enumerate().for_each(|(g, out)| {
-        let idx = g * 4;
-        let (k, r) = (idx / latent, idx % latent);
-        let e = &w.experts[selected[k].0];
-        let start = k * hidden;
-        expert_down(
-            cfg,
-            e,
-            &hiddens[start..][..hidden],
-            r,
-            out,
-            qx_down
-                .as_ref()
-                .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
-        );
+    crate::core::stage("moe.expert_down", || {
+        crate::core::for_each_chunk_mut(&mut outs, 4, |g, out| {
+            let idx = g * 4;
+            let (k, r) = (idx / latent, idx % latent);
+            let e = &w.experts[selected[k].0];
+            let start = k * hidden;
+            expert_down(
+                cfg,
+                e,
+                &hiddens[start..][..hidden],
+                r,
+                out,
+                qx_down
+                    .as_ref()
+                    .map(|q| (&q.qs_q8[start..], &q.d[start / 32..])),
+            );
+        });
     });
     let mut routed = vec![0.0f32; latent];
-    for (k, (_, weight)) in selected.iter().enumerate() {
-        for (o, v) in routed.iter_mut().zip(&outs[k * latent..(k + 1) * latent]) {
-            *o += weight * v;
+    crate::core::stage("moe.combine", || {
+        for (k, (_, weight)) in selected.iter().enumerate() {
+            for (o, v) in routed.iter_mut().zip(&outs[k * latent..(k + 1) * latent]) {
+                *o += weight * v;
+            }
         }
-    }
+    });
 
     let yr = rms_norm(&routed, &w.routed_norm, cfg.norm_eps)?;
     let mut y = vec![0.0f32; dim];
@@ -525,15 +546,17 @@ fn shared_expert(cfg: &NemoConfig, w: &MoeW, shared: &[f32]) -> Result<Vec<f32>>
 fn matvec_tokens<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
     let rows = w.len() / cols;
     let mut out = vec![[0.0f32; T]; rows];
-    out.par_iter_mut().enumerate().for_each(|(r, o)| {
-        let row = &w[r * cols..(r + 1) * cols];
-        let mut a = [0.0f32; T];
-        for (j, &wj) in row.iter().enumerate() {
-            for (t, x) in xs.iter().enumerate() {
-                a[t] += wj * x[j];
+    crate::core::stage("moe.matvec.tok", || {
+        crate::core::for_each_row_mut(&mut out, |r, o| {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut a = [0.0f32; T];
+            for (j, &wj) in row.iter().enumerate() {
+                for (t, x) in xs.iter().enumerate() {
+                    a[t] += wj * x[j];
+                }
             }
-        }
-        *o = a;
+            *o = a;
+        });
     });
     std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
@@ -558,6 +581,9 @@ fn expert_up(
             ds,
             cfg.expert_latent,
         ));
+        for v in out.iter_mut() {
+            *v = srelu(*v);
+        }
         return;
     }
     if out.len() == 4 {
@@ -579,6 +605,9 @@ fn expert_up(
             let r = r0 + i;
             *o = mxfp4::mxfp4_hf_dot(&e.w1[r * wb..][..wb], &e.s1[r * sb..][..sb], xl);
         }
+    }
+    for v in out.iter_mut() {
+        *v = srelu(*v);
     }
 }
 
@@ -713,6 +742,10 @@ fn srelu(h: f32) -> f32 {
 }
 
 fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>> {
+    crate::core::stage("moe.norm", || rms_norm_inner(x, weight, eps))
+}
+
+fn rms_norm_inner(x: &[f32], weight: &[f32], eps: f32) -> Result<Vec<f32>> {
     ensure!(
         x.len() == weight.len(),
         "nemochonk MoE: norm has {} weights for {} values",
@@ -743,9 +776,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), out.len() * cols);
     debug_assert_eq!(x.len(), cols);
-    out.par_chunks_mut(4)
-        .zip(w.par_chunks(4 * cols))
-        .for_each(|(o, ws)| {
+    crate::core::stage("moe.matvec", || {
+        crate::core::for_each_chunk_mut(out, 4, |g, o| {
+            let ws = &w[g * 4 * cols..];
             if o.len() == 4 {
                 o.copy_from_slice(&dot4(ws, cols, x));
             } else {
@@ -754,6 +787,7 @@ fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
                 }
             }
         });
+    });
 }
 
 /// Four independent [`dot`] chains interleaved; each row keeps its own

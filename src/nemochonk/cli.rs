@@ -156,6 +156,7 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
         };
 
         let started = Instant::now();
+        let sampling = crate::core::stats::sampling();
         let mut logits = Vec::new();
         let mut spec = None;
         let mut st = Some(st);
@@ -276,6 +277,7 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
             decode_secs,
             generated as f64 / decode_secs.max(1e-9),
         );
+        crate::core::stats::report(started.elapsed(), sampling);
     }
     Ok(())
 }

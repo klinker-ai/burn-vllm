@@ -1,4 +1,5 @@
 mod bienenelfe;
+mod core;
 mod cpu_moe;
 #[cfg(feature = "cubecl")]
 mod embed;

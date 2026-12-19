@@ -74,6 +74,45 @@ impl IndexerW {
     }
 }
 
+/// [`IndexerW::key`] for a whole token group: the `wk` rows over every token
+/// as one flat dispatch, then one layer norm per token.
+pub fn keys_batch<const T: usize>(
+    cfg: &NemoConfig,
+    w: &IndexerW,
+    xs: &[&[f32]; T],
+    out: &mut [Vec<f32>],
+) -> Result<()> {
+    let dim = cfg.dim;
+    let n = cfg.dsa_head_dim;
+    check_weights(cfg, w)?;
+    for x in xs {
+        ensure!(
+            x.len() == dim,
+            "nemochonk dsa: key input has {} values, expected {dim}",
+            x.len()
+        );
+    }
+    ensure!(
+        out.len() == T && out.iter().all(|o| o.len() == n),
+        "nemochonk dsa: key outputs must be {T} rows of {n}"
+    );
+    let mut raw = vec![0.0f32; T * n];
+    crate::core::stage("indexer.key", || {
+        crate::core::for_each_row_mut(&mut raw, |idx, o| {
+            *o = dot(&w.wk[(idx % n) * dim..(idx % n + 1) * dim], xs[idx / n]);
+        });
+        crate::core::for_each_row_mut(out, |t, key| {
+            key.copy_from_slice(&layer_norm(
+                &raw[t * n..(t + 1) * n],
+                &w.k_norm,
+                &w.k_norm_bias,
+                INDEXER_EPS,
+            ));
+        });
+    });
+    Ok(())
+}
+
 /// Fills `out` with the selected key positions and returns how many were written.
 ///
 /// `k_cache` is the indexer key cache in the layout described on the module:
