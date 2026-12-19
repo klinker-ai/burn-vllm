@@ -6,6 +6,7 @@
 //! process from `NEMO_CPU_CORE` (set selects the pool, unset or `0` keeps
 //! Rayon), so one call site serves both A/B sides.
 
+pub mod arena;
 pub mod pool;
 pub mod stats;
 pub mod work;
