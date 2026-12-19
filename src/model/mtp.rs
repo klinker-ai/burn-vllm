@@ -80,23 +80,9 @@ impl Model {
             let gpu = &self.gpu;
             let hh = gpu.rmsnorm(&x, &self.layers[li].attn_norm, 1, c.hidden, c.eps);
             let ai = self.attn_idx[li].expect("MTP attention layer index");
-            let (kp, vp) = (&self.kv_pool.k_pools[ai], &self.kv_pool.v_pools[ai]);
             let (q, qg, qg_stride) =
                 self.attn_proj_prep(proj, &w.q_norm, &w.k_norm, &hh, 1, ai, pos, st);
-            let o = gpu.attention_paged_strided(
-                &q,
-                &qg,
-                qg_stride,
-                kp,
-                vp,
-                &st.page_table_buf,
-                1,
-                c.n_heads,
-                c.n_kv,
-                c.head_dim,
-                pos,
-                KV_PAGE_SIZE,
-            );
+            let o = self.run_paged_attention(&q, &qg, qg_stride, ai, 1, pos, st);
             gpu.linear_acc(o_w, &o, 1, &x, gm);
         }
         let h2 = self
@@ -133,8 +119,8 @@ impl Model {
             MatchMode::Any
         };
         let m = self
-            .radix
-            .match_prefix(prompt, &mut self.kv_pool.pages, mode, true);
+            .kv_pool
+            .match_prefix_restore(&mut self.radix, &self.gpu, prompt, mode, true);
         let matched = m.matched_tokens;
         let mut carry: Option<Buf> = None;
         if matched > 0 {

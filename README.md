@@ -43,6 +43,7 @@ Options: `--model PATH`, `--temp/--top-k/--top-p/--seed` (`--temp 0` = greedy), 
 `--drop-page-cache` (`POSIX_FADV_DONTNEED` behind streamed reads),
 `--prefetch-threads N` (async disk prefetcher + next-layer router lookahead; `0` = off),
 `--lazy-experts` (skip eager startup preload of expert slots),
+`--kv-quant auto|f16|q8` (`q8` cuts KV VRAM ~49%), `--kv-offload-mb N` (host-RAM Radix KV offload),
 `--mtp K`, `--no-think`, `--raw`. Multi-shard GGUFs (`*-00001-of-0000N.gguf`) merge automatically.
 
 
