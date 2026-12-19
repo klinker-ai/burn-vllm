@@ -556,7 +556,9 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
     }
     // Publish all CPU thread shares before any pool (Rayon, MOE_POOL, Tokio) initializes.
-    threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
+    let user_pinned_moe = threads::CpuBudget::moe_env_set();
+    let cpu_budget = threads::CpuBudget::resolve(args.cpu_threads, None, None, None);
+    cpu_budget.init();
     check_run_mode(&gguf.architecture()?, &args.run_mode())?;
     if nemochonk::is_gguf_checkpoint(&gguf)? {
         return nemochonk::run_gguf(&args, &gguf);
@@ -973,6 +975,9 @@ fn main() -> Result<()> {
     // quokka is the same stack plus its Relay layer.
     if matches!(gguf.architecture()?, "qwen35" | "quokka") {
         return run_qwen35_cpu(&args, &gguf);
+    }
+    if gguf.architecture().ok() == Some("qwen35moe") {
+        cpu_budget.tune_for_gpu_moe(user_pinned_moe);
     }
 
     #[cfg(not(feature = "cubecl"))]
