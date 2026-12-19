@@ -97,6 +97,10 @@ impl WideResidual {
     /// update - the mix a following sublayer sees, and the only value that can
     /// be returned without inventing a second meaning for the streams.
     pub fn write(&mut self, x: &[f32]) -> Result<Vec<f32>> {
+        crate::core::stage("resid.write", || self.write_inner(x))
+    }
+
+    fn write_inner(&mut self, x: &[f32]) -> Result<Vec<f32>> {
         let dim = self.dim()?;
         ensure!(
             x.len() == dim,
@@ -136,21 +140,23 @@ impl WideResidual {
     }
 
     fn read_with(&self, logits: &[f32]) -> Result<Vec<f32>> {
-        let dim = self.dim()?;
-        ensure!(
-            logits.len() == self.streams.len(),
-            "nemochonk: wide residual has {} read logits for {} streams",
-            logits.len(),
-            self.streams.len()
-        );
-        let p: Vec<f32> = logits.iter().map(|&z| sigmoid(z)).collect();
-        let mut h = vec![0.0f32; dim];
-        for (stream, &ps) in self.streams.iter().zip(&p) {
-            for (acc, &v) in h.iter_mut().zip(stream) {
-                *acc += ps * v;
+        crate::core::stage("resid.read", || {
+            let dim = self.dim()?;
+            ensure!(
+                logits.len() == self.streams.len(),
+                "nemochonk: wide residual has {} read logits for {} streams",
+                logits.len(),
+                self.streams.len()
+            );
+            let p: Vec<f32> = logits.iter().map(|&z| sigmoid(z)).collect();
+            let mut h = vec![0.0f32; dim];
+            for (stream, &ps) in self.streams.iter().zip(&p) {
+                for (acc, &v) in h.iter_mut().zip(stream) {
+                    *acc += ps * v;
+                }
             }
-        }
-        Ok(h)
+            Ok(h)
+        })
     }
 
     /// Validates the stream block and returns the model width.

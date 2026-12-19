@@ -106,12 +106,12 @@ pub fn forward_batch<const T: usize>(
     let [q, k, v, gates] = Proj::matvec_tokens_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], xs);
     let mut os: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
     for (t, ((q, k), v)) in q.into_iter().zip(k).zip(v).enumerate() {
-        let mut o = forward_state(cfg, w, xs[t], q, k, v, st)?;
-        gate_and_norm(cfg, w, &mut o, &gates[t]);
+        let mut o = crate::core::stage("gdp.state", || forward_state(cfg, w, xs[t], q, k, v, st))?;
+        crate::core::stage("gdp.gate", || gate_and_norm(cfg, w, &mut o, &gates[t]));
         os[t] = o;
     }
     let refs: [&[f32]; T] = std::array::from_fn(|t| os[t].as_slice());
-    Ok(w.wo.matvec_tokens(&refs))
+    Ok(crate::core::stage("gdp.wo", || w.wo.matvec_tokens(&refs)))
 }
 
 /// The stateful half of a GDP mixer: convolution history, decay/beta and the
@@ -186,29 +186,40 @@ fn forward_state(
         st.conv.len()
     );
 
-    let (q_hist, rest) = st.conv.split_at_mut(hist * qw);
-    let (k_hist, v_hist) = rest.split_at_mut(hist * kw);
-    let q = conv_stream(q_hist, &w.conv_q, &q_raw, kernel);
-    let k = conv_stream(k_hist, &w.conv_k, &k_raw, kernel);
-    let v = conv_stream(v_hist, &w.conv_v, &v_raw, kernel);
+    let (q, k, v) = crate::core::stage("gdp.conv", || {
+        let (q_hist, rest) = st.conv.split_at_mut(hist * qw);
+        let (k_hist, v_hist) = rest.split_at_mut(hist * kw);
+        (
+            conv_stream(q_hist, &w.conv_q, &q_raw, kernel),
+            conv_stream(k_hist, &w.conv_k, &k_raw, kernel),
+            conv_stream(v_hist, &w.conv_v, &v_raw, kernel),
+        )
+    });
 
-    let decay: Vec<f32> = (0..nh)
-        .map(|h| {
-            let z = dot(&w.w_decay[h * dim..(h + 1) * dim], x) + w.dt_bias[h];
-            (-(w.a_log[h].exp()) * softplus(z)).exp()
-        })
-        .collect();
-    let beta: Vec<f32> = (0..hh * nh)
-        .map(|r| sigmoid(dot(&w.w_beta[r * dim..(r + 1) * dim], x)))
-        .collect();
-    let khat: Vec<f32> = (0..hh * nk)
-        .flat_map(|f| l2_normalize(&k[f * dk..(f + 1) * dk], DELTA_EPS))
-        .collect();
-    let q_scale = (dk as f32).sqrt().recip();
-    let qhat: Vec<f32> = (0..nk)
-        .flat_map(|h| l2_normalize(&q[h * dk..(h + 1) * dk], DELTA_EPS))
-        .map(|v| v * q_scale)
-        .collect();
+    let decay: Vec<f32> = crate::core::stage("gdp.decay", || {
+        (0..nh)
+            .map(|h| {
+                let z = dot(&w.w_decay[h * dim..(h + 1) * dim], x) + w.dt_bias[h];
+                (-(w.a_log[h].exp()) * softplus(z)).exp()
+            })
+            .collect()
+    });
+    let beta: Vec<f32> = crate::core::stage("gdp.beta", || {
+        (0..hh * nh)
+            .map(|r| sigmoid(dot(&w.w_beta[r * dim..(r + 1) * dim], x)))
+            .collect()
+    });
+    let (khat, qhat) = crate::core::stage("gdp.heads_norm", || {
+        let khat: Vec<f32> = (0..hh * nk)
+            .flat_map(|f| l2_normalize(&k[f * dk..(f + 1) * dk], DELTA_EPS))
+            .collect();
+        let q_scale = (dk as f32).sqrt().recip();
+        let qhat: Vec<f32> = (0..nk)
+            .flat_map(|h| l2_normalize(&q[h * dk..(h + 1) * dk], DELTA_EPS))
+            .map(|v| v * q_scale)
+            .collect();
+        (khat, qhat)
+    });
 
     // Every `(head, value index)` row is independent: decay, the three factors
     // in ascending order, then the query read-out. Eight rows run interleaved
@@ -216,6 +227,7 @@ fn forward_state(
     // its exact operation order, so the result is bit-identical.
     const ROWS: usize = 8;
     let mut o: Vec<f32> = vec![0.0; st.ssm.len() / dk];
+    crate::core::stage("gdp.recur", || {
     st.ssm
         .par_chunks_mut(ROWS * dk)
         .enumerate()
@@ -307,6 +319,7 @@ fn forward_state(
         .take(o.len())
         .enumerate()
         .for_each(|(i, x)| o[i] = x);
+    });
     Ok(o)
 }
 
@@ -802,12 +815,14 @@ fn tile_into<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K], out: &mut [[f32
         crate::quant::GgmlType::Q5K => crate::q8k::dot_q5_k_q8_k_tile8,
         _ => return false,
     };
-    out.par_chunks_mut(8).enumerate().for_each(|(g, o8)| {
-        with_scratch(8 * T, |tile_buf| {
-            tile(p.rows_from(g * 8), q, T, tile_buf).expect("checked tile shapes");
-            for (r, row) in o8.iter_mut().enumerate() {
-                row.copy_from_slice(&tile_buf[r * T..(r + 1) * T]);
-            }
+    crate::core::stage("gdp.tile", || {
+        crate::core::for_each_chunk_mut(&mut out[..], 8, |g, o8| {
+            with_scratch(8 * T, |tile_buf| {
+                tile(p.rows_from(g * 8), q, T, tile_buf).expect("checked tile shapes");
+                for (r, row) in o8.iter_mut().enumerate() {
+                    row.copy_from_slice(&tile_buf[r * T..(r + 1) * T]);
+                }
+            });
         });
     });
     true
@@ -838,11 +853,13 @@ fn packed_tokens_q<const T: usize>(p: &PackedW, q: &[crate::q8k::Q8K]) -> Option
     }
     let mut out = vec![[0.0f32; T]; p.rows];
     if !tile_into(p, q, &mut out) {
-        out.par_iter_mut().enumerate().for_each(|(r, o)| {
-            with_scratch(9 * T, |s| {
-                let (lanes, obuf) = s.split_at_mut(8 * T);
-                kquant_row_multi(p.ty, p.row(r), q, T, &mut obuf[..T], lanes);
-                o.copy_from_slice(&obuf[..T]);
+        crate::core::stage("gdp.rows", || {
+            crate::core::for_each_row_mut(&mut out, |r, o| {
+                with_scratch(9 * T, |s| {
+                    let (lanes, obuf) = s.split_at_mut(8 * T);
+                    kquant_row_multi(p.ty, p.row(r), q, T, &mut obuf[..T], lanes);
+                    o.copy_from_slice(&obuf[..T]);
+                });
             });
         });
     }
@@ -855,9 +872,11 @@ impl Proj {
         let qx = self.qx(x);
         let mut out = vec![0.0f32; self.rows()];
         let qk = q8k_blocks::<1>(&[x]);
-        out.par_chunks_mut(4).enumerate().for_each(|(g, o)| {
-            let got = self.group_dot(g, x, qx.as_ref(), qk.as_deref());
-            o.copy_from_slice(&got[..o.len()]);
+        crate::core::stage("gdp.proj", || {
+            crate::core::for_each_chunk_mut(&mut out, 4, |g, o| {
+                let got = self.group_dot(g, x, qx.as_ref(), qk.as_deref());
+                o.copy_from_slice(&got[..o.len()]);
+            });
         });
         out
     }
@@ -879,8 +898,10 @@ impl Proj {
         };
         let groups = self.rows().div_ceil(4);
         let mut out = vec![[0.0f32; 4]; groups * T];
-        out.par_chunks_mut(T).enumerate().for_each(|(g, chunk)| {
-            chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs));
+        crate::core::stage("gdp.proj.tok", || {
+            crate::core::for_each_chunk_mut(&mut out, T, |g, chunk| {
+                chunk.copy_from_slice(&self.group_dot_tokens::<T>(g, xs, &qxs));
+            });
         });
         std::array::from_fn(|t| {
             let mut v = vec![0.0f32; self.rows()];
@@ -899,9 +920,11 @@ impl Proj {
         let total: usize = groups.iter().sum();
         let mut out = vec![[0.0f32; 4]; total];
         let qk = q8k_blocks::<1>(&[x]);
-        out.par_iter_mut().enumerate().for_each(|(idx, o)| {
-            let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = ms[m].group_dot(idx - offsets[m], x, qx.as_ref(), qk.as_deref());
+        crate::core::stage("gdp.proj.multi", || {
+            crate::core::for_each_row_mut(&mut out, |idx, o| {
+                let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
+                *o = ms[m].group_dot(idx - offsets[m], x, qx.as_ref(), qk.as_deref());
+            });
         });
         std::array::from_fn(|m| {
             let mut v = vec![0.0f32; ms[m].rows()];
@@ -942,9 +965,11 @@ impl Proj {
         let offsets: [usize; N] = std::array::from_fn(|m| groups[..m].iter().sum());
         let total: usize = groups.iter().sum();
         let mut out = vec![[[0.0f32; 4]; T]; total];
-        out.par_iter_mut().enumerate().for_each(|(idx, o)| {
-            let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
-            *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs);
+        crate::core::stage("gdp.proj.tok.multi", || {
+            crate::core::for_each_row_mut(&mut out, |idx, o| {
+                let m = offsets.iter().rposition(|&off| off <= idx).unwrap_or(0);
+                *o = ms[m].group_dot_tokens::<T>(idx - offsets[m], xs, &qxs);
+            });
         });
         std::array::from_fn(|m| match done[m].take() {
             Some(v) => v,

@@ -5,7 +5,6 @@
 //! block-scaled projections with `srelu` between them.
 
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 
 use super::NemoConfig;
 use super::fp8;
@@ -128,10 +127,12 @@ impl Fp8Proj {
                     .map(|x| crate::cpu_moe::QuantX::from_f32(x))
                     .collect();
                 let mut out = vec![[0.0f32; T]; rows];
-                out.par_iter_mut().enumerate().for_each(|(r, o)| {
-                    for (t, x) in xs.iter().enumerate() {
-                        o[t] = p.q8_row(r, &qxs[t], x);
-                    }
+                crate::core::stage("ffn.matvec.tok", || {
+                    crate::core::for_each_row_mut(&mut out, |r, o| {
+                        for (t, x) in xs.iter().enumerate() {
+                            o[t] = p.q8_row(r, &qxs[t], x);
+                        }
+                    });
                 });
                 Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
             }
@@ -141,7 +142,7 @@ impl Fp8Proj {
 
 /// Parallel row map.
 fn op_rows(out: &mut [f32], f: impl Fn(usize, &mut f32) + Sync + Send) {
-    out.par_iter_mut().enumerate().for_each(|(r, o)| f(r, o));
+    crate::core::for_each_row_mut(out, f);
 }
 
 /// `srelu(h) = (s * tanh(relu(h) / s))^2` with `s = 16` (§7.5).
@@ -201,11 +202,13 @@ pub fn forward_batch<const T: usize>(
         );
     }
     let mut hs = w.w1.matvec_tokens(hidden, dim, xs)?;
-    for h in &mut hs {
-        for v in h.iter_mut() {
-            *v = srelu(*v);
-        }
-    }
+    crate::core::stage("ffn.srelu", || {
+        crate::core::for_each_row_mut(&mut hs, |_, h| {
+            for v in h.iter_mut() {
+                *v = srelu(*v);
+            }
+        });
+    });
     let refs: [&[f32]; T] = std::array::from_fn(|t| hs[t].as_slice());
     w.w2.matvec_tokens(dim, hidden, &refs)
 }
