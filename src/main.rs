@@ -243,6 +243,12 @@ struct Cli {
     /// Skip eager startup preload of VRAM expert slots (fill lazily on demand).
     #[arg(long)]
     lazy_experts: bool,
+    /// KV cache precision: `auto`, `f16`, or `q8` (~49% less KV VRAM).
+    #[arg(long, default = "auto")]
+    kv_quant: String,
+    /// Host-RAM budget (MiB) for offloaded RadixAttention KV pages (`0` disables host offload).
+    #[arg(long, default = "512")]
+    kv_offload_mb: usize,
     /// Speculative decoding: draft K tokens per step with the MTP head (needs a GGUF with the nextn block).
     #[arg(long, default = "0")]
     mtp: usize,
@@ -320,6 +326,16 @@ impl Cli {
             "mmap" => Ok(tier::DiskIoMode::Mmap),
             "pread" | "stream" => Ok(tier::DiskIoMode::Pread),
             other => bail!("invalid --disk-io '{other}' (expected auto, mmap, or pread)"),
+        }
+    }
+
+    #[cfg(feature = "cubecl")]
+    fn parse_kv_quant(&self) -> Result<radix::KvQuantMode> {
+        match self.kv_quant.to_ascii_lowercase().as_str() {
+            "auto" => Ok(radix::KvQuantMode::Auto),
+            "f16" | "fp16" => Ok(radix::KvQuantMode::F16),
+            "q8" | "int8" | "q8_0" => Ok(radix::KvQuantMode::Q8),
+            other => bail!("invalid --kv-quant '{other}' (expected auto, f16, or q8)"),
         }
     }
 }
@@ -1097,6 +1113,7 @@ fn main() -> Result<()> {
             return embed::run(gpu, gguf, &opts);
         }
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let kv_quant = args.parse_kv_quant()?;
         // The loader reserves MTP capacity from the requested value; only the loaded model can
         // tell us whether the head exists, so decoding uses the clamped `spec_k` below.
         let opts = model::LoadOptions {
@@ -1108,6 +1125,8 @@ fn main() -> Result<()> {
             drop_page_cache: args.drop_page_cache.then_some(true),
             prefetch_threads: args.prefetch_threads,
             lazy_experts: args.lazy_experts,
+            kv_quant,
+            kv_host_offload_bytes: args.kv_offload_mb << 20,
             max_ctx: args.ctx,
             spec_k: args.mtp,
             ..Default::default()
@@ -1173,11 +1192,13 @@ fn main() -> Result<()> {
                 Ok(false)
             })?;
             println!();
-            if out.radix_hit > 0 {
+            if out.radix_hit > 0 || model.radix.host_offloads > 0 || model.radix.host_restores > 0 {
                 eprintln!(
-                    "radix cache hit: {}/{} prompt tokens",
+                    "radix cache: {}/{} prompt tokens hit (host offloads {}, restores {})",
                     out.radix_hit,
-                    prompt.len()
+                    prompt.len(),
+                    model.radix.host_offloads,
+                    model.radix.host_restores,
                 );
             }
             if let Some(s) = &out.spec {
@@ -1245,6 +1266,8 @@ mod tests {
             drop_page_cache: false,
             prefetch_threads: 4,
             lazy_experts: false,
+            kv_quant: "auto".into(),
+            kv_offload_mb: 512,
             mtp: 0,
             serve,
             selftest,
@@ -1312,5 +1335,18 @@ mod tests {
         assert_eq!(c.parse_disk_io().unwrap(), tier::DiskIoMode::Mmap);
         c.disk_io = "bogus".into();
         assert!(c.parse_disk_io().is_err());
+    }
+
+    #[cfg(feature = "cubecl")]
+    #[test]
+    fn kv_quant_flag_parsing() {
+        let mut c = cli(false, false, None);
+        assert_eq!(c.parse_kv_quant().unwrap(), radix::KvQuantMode::Auto);
+        c.kv_quant = "q8".into();
+        assert_eq!(c.parse_kv_quant().unwrap(), radix::KvQuantMode::Q8);
+        c.kv_quant = "f16".into();
+        assert_eq!(c.parse_kv_quant().unwrap(), radix::KvQuantMode::F16);
+        c.kv_quant = "bad".into();
+        assert!(c.parse_kv_quant().is_err());
     }
 }
