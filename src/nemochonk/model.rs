@@ -41,7 +41,6 @@ use lm_loader::safetensors::{Dtype, ShardedSafeTensors, TensorView};
 use lm_loader::{
     LayerSlot, NemoChonkConfig, SlotKind, TensorIndex, ValidationMode, validate_nemochonk,
 };
-use rayon::prelude::*;
 
 use super::attention::AttnProj;
 use super::ffn::Fp8Proj;
@@ -204,10 +203,9 @@ impl NemoModel {
         );
         let h = rms_norm(hidden, &self.final_norm, cfg.norm_eps)?;
         let mut logits = vec![0.0f32; cfg.vocab];
-        logits
-            .par_chunks_mut(4)
-            .zip(self.head.par_chunks(4 * cfg.dim))
-            .for_each(|(o, w)| {
+        crate::core::stage("head", || {
+            crate::core::for_each_chunk_mut(&mut logits, 4, |g, o| {
+                let w = &self.head[g * 4 * cfg.dim..];
                 if o.len() == 4 {
                     o.copy_from_slice(&dot4(w, cfg.dim, &h));
                 } else {
@@ -216,6 +214,7 @@ impl NemoModel {
                     }
                 }
             });
+        });
         Ok(logits)
     }
 
@@ -352,6 +351,7 @@ impl NemoModel {
         let cfg = &self.cfg;
         let base = st.pos;
         let mut wides = Vec::with_capacity(tokens.len());
+        crate::core::stage("glue.init", || -> Result<()> {
         for (i, &tok) in tokens.iter().enumerate() {
             ensure!(
                 (tok as usize) < cfg.vocab,
@@ -370,6 +370,8 @@ impl NemoModel {
             wide.readout_logit.clone_from(&self.wide_readout);
             wides.push(wide);
         }
+        Ok(())
+        })?;
 
         for (slot, block) in self.blocks.iter().enumerate() {
             let bs = &mut st.blocks[slot];
@@ -628,11 +630,13 @@ fn run_mixer(
                 let sel = match indexer {
                     Some(iw) => {
                         let n = cfg.dsa_head_dim;
-                        let key = iw.key(cfg, &xn)?;
+                        let key = crate::core::stage("indexer.key", || iw.key(cfg, &xn))?;
                         bs.indexer_keys.truncate(pos * n);
                         bs.indexer_keys.extend_from_slice(&key);
                         let mut sel = vec![0u32; cfg.dsa_topk];
-                        let count = indexer::select(cfg, iw, &xn, &bs.indexer_keys, pos, &mut sel)?;
+                        let count = crate::core::stage("indexer.select", || {
+                            indexer::select(cfg, iw, &xn, &bs.indexer_keys, pos, &mut sel)
+                        })?;
                         sel.truncate(count);
                         Some(sel)
                     }
@@ -732,11 +736,13 @@ fn run_attn_group<const T: usize>(
             Some(iw) => {
                 let pos = base + t;
                 let n = cfg.dsa_head_dim;
-                let key = iw.key(cfg, x)?;
+                let key = crate::core::stage("indexer.key", || iw.key(cfg, x))?;
                 bs.indexer_keys.truncate(pos * n);
                 bs.indexer_keys.extend_from_slice(&key);
                 let mut sel = vec![0u32; cfg.dsa_topk];
-                let count = indexer::select(cfg, iw, x, &bs.indexer_keys, pos, &mut sel)?;
+                let count = crate::core::stage("indexer.select", || {
+                    indexer::select(cfg, iw, x, &bs.indexer_keys, pos, &mut sel)
+                })?;
                 sel.truncate(count);
                 sels.push(Some(sel));
             }
@@ -780,8 +786,8 @@ fn run_ffn_group<const T: usize>(
             for wide in wides.iter_mut() {
                 wide.read_logit.clone_from(&block.ffn_conn.read);
                 let h = wide.read()?;
-                let streams: Vec<f32> = wide.streams.concat();
-                routeds.push(w.shortcut_input(cfg, &streams)?);
+                let streams: Vec<f32> = crate::core::stage("glue.concat", || wide.streams.concat());
+                routeds.push(crate::core::stage("moe.shortcut", || w.shortcut_input(cfg, &streams))?);
                 shareds.push(rms_norm(&h, &block.ffn_norm, cfg.norm_eps)?);
             }
             let rrefs: [&[f32]; T] = std::array::from_fn(|t| routeds[t].as_slice());
@@ -828,6 +834,10 @@ fn init_streams(wide: &mut WideResidual, emb: &[f32]) -> Result<()> {
 
 /// RMSNorm `x * rsqrt(mean(x^2) + eps) * w`.
 fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
+    crate::core::stage("glue.norm", || rms_norm_inner(x, w, eps))
+}
+
+fn rms_norm_inner(x: &[f32], w: &[f32], eps: f32) -> Result<Vec<f32>> {
     ensure!(!x.is_empty(), "nemochonk: RMSNorm of an empty vector");
     ensure!(
         x.len() == w.len(),
