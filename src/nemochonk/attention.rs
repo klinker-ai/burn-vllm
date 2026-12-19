@@ -19,7 +19,6 @@
 //! overwrites the stale tail.
 
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 
 use super::NemoConfig;
 use super::gdp::{self, PackedMode, PackedW};
@@ -95,26 +94,30 @@ impl AttnProj {
             AttnProj::F32(w) => matvec(w, x.len(), x, out),
             AttnProj::Packed(p) if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) => {
                 let q = crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width");
-                out.par_iter_mut().enumerate().for_each(|(r, o)| {
-                    gdp::with_scratch(9, |s| {
-                        let (lanes, obuf) = s.split_at_mut(8);
-                        gdp::kquant_row_multi(p.ty(), p.row(r), &q, 1, &mut obuf[..1], lanes);
-                        *o = obuf[0];
+                crate::core::stage("attn.matvec", || {
+                    crate::core::for_each_row_mut(out, |r, o| {
+                        gdp::with_scratch(9, |s| {
+                            let (lanes, obuf) = s.split_at_mut(8);
+                            gdp::kquant_row_multi(p.ty(), p.row(r), &q, 1, &mut obuf[..1], lanes);
+                            *o = obuf[0];
+                        });
                     });
                 });
             }
             AttnProj::Packed(p) => match p.mode() {
                 PackedMode::Q8 => {
                     let qx = crate::cpu_moe::QuantX::from_f32(x);
-                    out.par_iter_mut()
-                        .enumerate()
-                        .for_each(|(r, o)| *o = p.q8_row(r, &qx, x));
+                    crate::core::stage("attn.matvec", || {
+                        crate::core::for_each_row_mut(out, |r, o| *o = p.q8_row(r, &qx, x));
+                    });
                 }
                 PackedMode::Exact => {
-                    out.par_iter_mut().enumerate().for_each(|(r, o)| {
-                        *o = gdp::with_scratch(p.cols(), |scratch| {
-                            p.dequant_row(r, scratch);
-                            dot(scratch, x)
+                    crate::core::stage("attn.matvec", || {
+                        crate::core::for_each_row_mut(out, |r, o| {
+                            *o = gdp::with_scratch(p.cols(), |scratch| {
+                                p.dequant_row(r, scratch);
+                                dot(scratch, x)
+                            });
                         });
                     });
                 }
@@ -137,19 +140,23 @@ impl AttnProj {
                             .iter()
                             .map(|x| crate::cpu_moe::QuantX::from_f32(x))
                             .collect();
-                        out.par_iter_mut().enumerate().for_each(|(r, o)| {
-                            for (t, x) in xs.iter().enumerate() {
-                                o[t] = p.q8_row(r, &qxs[t], x);
-                            }
+                        crate::core::stage("attn.matvec.tok", || {
+                            crate::core::for_each_row_mut(&mut out, |r, o| {
+                                for (t, x) in xs.iter().enumerate() {
+                                    o[t] = p.q8_row(r, &qxs[t], x);
+                                }
+                            });
                         });
                     }
                     PackedMode::Exact => {
-                        out.par_iter_mut().enumerate().for_each(|(r, o)| {
-                            gdp::with_scratch(p.cols(), |scratch| {
-                                p.dequant_row(r, scratch);
-                                for (t, x) in xs.iter().enumerate() {
-                                    o[t] = dot(scratch, x);
-                                }
+                        crate::core::stage("attn.matvec.tok", || {
+                            crate::core::for_each_row_mut(&mut out, |r, o| {
+                                gdp::with_scratch(p.cols(), |scratch| {
+                                    p.dequant_row(r, scratch);
+                                    for (t, x) in xs.iter().enumerate() {
+                                        o[t] = dot(scratch, x);
+                                    }
+                                });
                             });
                         });
                     }
@@ -245,35 +252,39 @@ pub fn forward(
     let mut v = vec![0.0f32; kv_dim];
     w.wv.matvec(x, &mut v);
 
-    let start = pos * 2 * kv_dim;
-    let end = start + 2 * kv_dim;
-    if st.kv.len() < end {
-        st.kv.resize(end, 0.0);
-    }
-    st.kv[start..start + kv_dim].copy_from_slice(&k);
-    st.kv[start + kv_dim..end].copy_from_slice(&v);
-    st.pos = pos + 1;
+    crate::core::stage("attn.kv", || {
+        let start = pos * 2 * kv_dim;
+        let end = start + 2 * kv_dim;
+        if st.kv.len() < end {
+            st.kv.resize(end, 0.0);
+        }
+        st.kv[start..start + kv_dim].copy_from_slice(&k);
+        st.kv[start + kv_dim..end].copy_from_slice(&v);
+        st.pos = pos + 1;
+    });
 
-    let positions: Vec<usize> = match sel {
+    let positions: Vec<usize> = crate::core::stage("attn.pos", || match sel {
         Some(sel) => sel.iter().map(|&p| p as usize).collect(),
         None => (0..=pos).collect(),
-    };
+    });
     let scale = 1.0 / (hd as f32).sqrt();
     let group = nh / nkv;
     let mut ctx = vec![0.0f32; q_dim];
     // Heads are independent (each reads the shared cache, writes its own
     // slice), so the parallel map is deterministic.
-    ctx.par_chunks_mut(hd).enumerate().for_each(|(h, c)| {
-        let head = head_ctx(
-            &st.kv,
-            kv_dim,
-            h / group,
-            hd,
-            &positions,
-            &q[h * hd..(h + 1) * hd],
-            scale,
-        );
-        c.copy_from_slice(&head);
+    crate::core::stage("attn.heads", || {
+        crate::core::for_each_chunk_mut(&mut ctx, hd, |h, c| {
+            let head = head_ctx(
+                &st.kv,
+                kv_dim,
+                h / group,
+                hd,
+                &positions,
+                &q[h * hd..(h + 1) * hd],
+                scale,
+            );
+            c.copy_from_slice(&head);
+        });
     });
 
     let mut out = vec![0.0f32; cfg.dim];
@@ -336,39 +347,45 @@ pub fn forward_batch<const T: usize>(
     let qs = w.wq.matvec_tokens(xs);
     let ks = w.wk.matvec_tokens(xs);
     let vs = w.wv.matvec_tokens(xs);
-    for t in 0..T {
-        let pos = pos0 + t;
-        let start = pos * 2 * kv_dim;
-        let end = start + 2 * kv_dim;
-        if st.kv.len() < end {
-            st.kv.resize(end, 0.0);
+    crate::core::stage("attn.kv", || {
+        for t in 0..T {
+            let pos = pos0 + t;
+            let start = pos * 2 * kv_dim;
+            let end = start + 2 * kv_dim;
+            if st.kv.len() < end {
+                st.kv.resize(end, 0.0);
+            }
+            st.kv[start..start + kv_dim].copy_from_slice(&ks[t]);
+            st.kv[start + kv_dim..end].copy_from_slice(&vs[t]);
+            st.pos = pos + 1;
         }
-        st.kv[start..start + kv_dim].copy_from_slice(&ks[t]);
-        st.kv[start + kv_dim..end].copy_from_slice(&vs[t]);
-        st.pos = pos + 1;
-    }
+    });
 
-    let positions: Vec<Vec<usize>> = (0..T)
-        .map(|t| match sels[t] {
-            Some(sel) => sel.iter().map(|&p| p as usize).collect(),
-            None => (0..=pos0 + t).collect(),
-        })
-        .collect();
+    let positions: Vec<Vec<usize>> = crate::core::stage("attn.pos", || {
+        (0..T)
+            .map(|t| match sels[t] {
+                Some(sel) => sel.iter().map(|&p| p as usize).collect(),
+                None => (0..=pos0 + t).collect(),
+            })
+            .collect()
+    });
     let scale = 1.0 / (hd as f32).sqrt();
     let group = nh / nkv;
     let mut ctx = vec![0.0f32; T * q_dim];
-    ctx.par_chunks_mut(hd).enumerate().for_each(|(task, c)| {
-        let (t, h) = (task / nh, task % nh);
-        let head = head_ctx(
-            &st.kv,
-            kv_dim,
-            h / group,
-            hd,
-            &positions[t],
-            &qs[t][h * hd..(h + 1) * hd],
-            scale,
-        );
-        c.copy_from_slice(&head);
+    crate::core::stage("attn.heads", || {
+        crate::core::for_each_chunk_mut(&mut ctx, hd, |task, c| {
+            let (t, h) = (task / nh, task % nh);
+            let head = head_ctx(
+                &st.kv,
+                kv_dim,
+                h / group,
+                hd,
+                &positions[t],
+                &qs[t][h * hd..(h + 1) * hd],
+                scale,
+            );
+            c.copy_from_slice(&head);
+        });
     });
     let ctx_refs: [&[f32]; T] = std::array::from_fn(|t| &ctx[t * q_dim..(t + 1) * q_dim]);
     Ok(w.wo.matvec_tokens(&ctx_refs))
@@ -455,24 +472,26 @@ fn head_ctx(
 fn matvec_batch<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
     let rows = w.len() / cols;
     let mut out = vec![[0.0f32; T]; rows];
-    out.par_iter_mut().enumerate().for_each(|(r, o)| {
-        let row = &w[r * cols..(r + 1) * cols];
-        let mut a = [0.0f32; T];
-        for (j, &wj) in row.iter().enumerate() {
-            for (t, x) in xs.iter().enumerate() {
-                a[t] += wj * x[j];
+    crate::core::stage("attn.matvec.tok", || {
+        crate::core::for_each_row_mut(&mut out, |r, o| {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut a = [0.0f32; T];
+            for (j, &wj) in row.iter().enumerate() {
+                for (t, x) in xs.iter().enumerate() {
+                    a[t] += wj * x[j];
+                }
             }
-        }
-        *o = a;
+            *o = a;
+        });
     });
     std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
 
 /// `out[r] = dot(w[r, :], x)` for a row-major `[rows, cols]` matrix.
 fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
-    out.par_chunks_mut(4)
-        .zip(w.par_chunks(4 * cols))
-        .for_each(|(o, ws)| {
+    crate::core::stage("attn.matvec", || {
+        crate::core::for_each_chunk_mut(out, 4, |g, o| {
+            let ws = &w[g * 4 * cols..];
             if o.len() == 4 {
                 o.copy_from_slice(&dot4(ws, cols, x));
             } else {
@@ -481,6 +500,7 @@ fn matvec(w: &[f32], cols: usize, x: &[f32], out: &mut [f32]) {
                 }
             }
         });
+    });
 }
 
 /// Four independent [`dot`] chains interleaved against one activation.
