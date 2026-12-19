@@ -866,12 +866,13 @@ impl Proj {
                 return ys;
             }
         }
-        let qxs: Vec<crate::cpu_moe::QuantX> = if self.needs_scratch() {
-            Vec::new()
-        } else {
+        let qxs: Vec<crate::cpu_moe::QuantX> = if matches!(self, Proj::Packed(p) if p.mode == PackedMode::Q8)
+        {
             xs.iter()
                 .map(|x| crate::cpu_moe::QuantX::from_f32(x))
                 .collect()
+        } else {
+            Vec::new()
         };
         let groups = self.rows().div_ceil(4);
         let mut out = vec![[0.0f32; 4]; groups * T];
