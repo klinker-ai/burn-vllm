@@ -326,9 +326,11 @@ pub fn forward_split_batch<const T: usize>(
     let up_off = offsets(selected.iter().map(|s| s.len() * hidden));
     let q8 = mxfp4::expert_q8_enabled();
     let qx_up: Vec<crate::cpu_moe::QuantX> = if q8 {
-        xls.iter()
-            .map(|x| crate::cpu_moe::QuantX::from_f32(x))
-            .collect()
+        crate::core::stage("moe.quant", || {
+            xls.iter()
+                .map(|x| crate::cpu_moe::QuantX::from_f32(x))
+                .collect()
+        })
     } else {
         Vec::new()
     };
@@ -349,7 +351,8 @@ pub fn forward_split_batch<const T: usize>(
         });
     });
     let down_off = offsets(selected.iter().map(|s| s.len() * latent));
-    let qx_down = q8.then(|| crate::cpu_moe::QuantX::from_f32(&hiddens));
+    let qx_down =
+        q8.then(|| crate::core::stage("moe.quant", || crate::cpu_moe::QuantX::from_f32(&hiddens)));
     let mut outs = vec![0.0f32; down_off[T]];
     crate::core::stage("moe.expert_down", || {
         crate::core::for_each_chunk_mut(&mut outs, 4, |g, out| {
@@ -400,7 +403,9 @@ pub fn forward_split_batch<const T: usize>(
         });
     });
     let refs: [&[f32]; T] = std::array::from_fn(|t| shs[t].as_slice());
-    let sys = crate::core::stage("moe.shared.w2", || w.shared_w2.matvec_tokens(dim, hidden, &refs))?;
+    let sys = crate::core::stage("moe.shared.w2", || {
+        w.shared_w2.matvec_tokens(dim, hidden, &refs)
+    })?;
     for (y, sy) in ys.iter_mut().zip(&sys) {
         for (o, v) in y.iter_mut().zip(sy) {
             *o += v;
@@ -486,7 +491,8 @@ fn expert_mix(
     });
     // The Q8 scales are per 32-value block, so one quantization of the whole
     // flat hidden buffer equals quantizing each expert's slice separately.
-    let qx_down = q8.then(|| crate::cpu_moe::QuantX::from_f32(&hiddens));
+    let qx_down =
+        q8.then(|| crate::core::stage("moe.quant", || crate::cpu_moe::QuantX::from_f32(&hiddens)));
     let mut outs = vec![0.0f32; selected.len() * latent];
     crate::core::stage("moe.expert_down", || {
         crate::core::for_each_chunk_mut(&mut outs, 4, |g, out| {
