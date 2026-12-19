@@ -84,16 +84,22 @@ pub fn forward(cfg: &NemoConfig, w: &GdpW, x: &[f32], st: &mut GdpState) -> Resu
     Ok(w.wo.matvec(&o))
 }
 
-/// `T` independent GDP mixers over one shared state, in token order: the
-/// projections read each weight row once for all `T` activations, the
-/// recurrence stays sequential because each token advances the same state.
+/// `T` independent GDP mixers over one shared state, in token order.
+///
+/// The per-token glue (convolution, decay/beta, head norms, output gate) is
+/// independent across tokens and runs as flat pool dispatches over all `T`
+/// tokens at once; only the delta-product recurrence is sequential in the
+/// token dimension, and it runs as one dispatch: every participant owns a
+/// block of state rows and walks the tokens in order, since a row's update
+/// depends only on its own state and the per-token read-only vectors. Every
+/// per-row operation keeps [`forward_state`]'s exact order.
 pub fn forward_batch<const T: usize>(
     cfg: &NemoConfig,
     w: &GdpW,
     xs: &[&[f32]; T],
     st: &mut GdpState,
 ) -> Result<[Vec<f32>; T]> {
-    ensure!(cfg.dim > 0, "nemochonk: GDP needs a non-zero dim");
+    let d = gdp_dims(cfg, w, st, cfg.dim)?;
     for x in xs {
         ensure!(
             x.len() == cfg.dim,
@@ -102,30 +108,239 @@ pub fn forward_batch<const T: usize>(
             cfg.dim
         );
     }
+    let GdpDims {
+        dim,
+        nk,
+        nh,
+        dk,
+        dv,
+        hh,
+        kernel,
+        qw,
+        kw,
+        vw,
+        ow,
+        hist,
+    } = d;
+
     // q, k, v and the gate all read the same activations: one dispatch.
     let [q, k, v, gates] = Proj::matvec_tokens_multi([&w.wq, &w.wk, &w.wv, &w.wo_gate], xs);
-    let mut os: [Vec<f32>; T] = std::array::from_fn(|_| Vec::new());
-    for (t, ((q, k), v)) in q.into_iter().zip(k).zip(v).enumerate() {
-        let mut o = crate::core::stage("gdp.state", || forward_state(cfg, w, xs[t], q, k, v, st))?;
-        crate::core::stage("gdp.gate", || gate_and_norm(cfg, w, &mut o, &gates[t]));
-        os[t] = o;
-    }
-    let refs: [&[f32]; T] = std::array::from_fn(|t| os[t].as_slice());
+
+    let mut arena = crate::core::arena::F32Arena::take();
+    let per = nh + hh * nh;
+    let kh = hh * nk;
+    let mut parts = arena.split(&[
+        T * qw,                  // q conv output
+        T * kw,                  // k conv output
+        T * vw,                  // v conv output
+        T * per,                 // decay then beta, token-major
+        T * (kh + nk) * dk,      // khat then qhat, token-major
+        (st.ssm.len() / dk) * T, // recurrence output, row-major transposed
+        T * ow,                  // gated and normalized output, token-major
+    ]);
+    let os_flat = parts.pop().unwrap();
+    let ot = parts.pop().unwrap();
+    let kq = parts.pop().unwrap();
+    let db = parts.pop().unwrap();
+    let v_out = parts.pop().unwrap();
+    let k_out = parts.pop().unwrap();
+    let q_out = parts.pop().unwrap();
+
+    // Convolution: every (token, channel) is independent given the history,
+    // so the whole group runs as one dispatch per stream and the history is
+    // advanced once at the end instead of once per token.
+    crate::core::stage("gdp.conv", || {
+        let (q_hist, rest) = st.conv.split_at_mut(hist * qw);
+        let (k_hist, v_hist) = rest.split_at_mut(hist * kw);
+        conv_batch::<T>(q_hist, &w.conv_q, &q, q_out, kernel);
+        conv_batch::<T>(k_hist, &w.conv_k, &k, k_out, kernel);
+        conv_batch::<T>(v_hist, &w.conv_v, &v, v_out, kernel);
+    });
+
+    // decay (nh per token) then beta (hh * nh per token): one flat task space.
+    crate::core::stage("gdp.decay", || {
+        crate::core::for_each_row_mut(db, |i, out| {
+            let (t, r) = (i / per, i % per);
+            if r < nh {
+                let h = r;
+                let z = dot(&w.w_decay[h * dim..(h + 1) * dim], xs[t]) + w.dt_bias[h];
+                *out = (-(w.a_log[h].exp()) * softplus(z)).exp();
+            } else {
+                let r = r - nh;
+                *out = sigmoid(dot(&w.w_beta[r * dim..(r + 1) * dim], xs[t]));
+            }
+        });
+    });
+
+    // Head norms: khat for every (token, factor), qhat for every (token, head).
+    crate::core::stage("gdp.heads_norm", || {
+        crate::core::for_each_chunk_mut(kq, dk, |g, out| {
+            let (t, r) = (g / (kh + nk), g % (kh + nk));
+            let src = if r < kh {
+                &k_out[t * kw + r * dk..][..dk]
+            } else {
+                &q_out[t * qw + (r - kh) * dk..][..dk]
+            };
+            let n2: f32 = src.iter().map(|x| x * x).sum();
+            let inv = 1.0 / (n2 + DELTA_EPS).sqrt();
+            // The query read-out carries the dk^-1/2 scale (#127).
+            let q_scale = if r < kh {
+                1.0
+            } else {
+                (dk as f32).sqrt().recip()
+            };
+            for (o, &x) in out.iter_mut().zip(src) {
+                *o = x * inv * q_scale;
+            }
+        });
+    });
+
+    // Recurrence: one dispatch, token loop inside a participant's row block.
+    const ROWS: usize = 8;
+    crate::core::stage("gdp.recur", || {
+        let mut pairs: Vec<(&mut [f32], &mut [f32])> = st
+            .ssm
+            .chunks_mut(ROWS * dk)
+            .zip(ot.chunks_mut(ROWS * T))
+            .collect();
+        crate::core::for_each_row_mut(&mut pairs, |g, (s8, o8)| {
+            let rem = (s8.len() / dk).min(ROWS);
+            let mut hs = [0usize; ROWS];
+            let mut khs = [0usize; ROWS];
+            let mut es = [0usize; ROWS];
+            for r in 0..rem {
+                let row = g * ROWS + r;
+                hs[r] = row / dv;
+                khs[r] = (row / dv) % nk;
+                es[r] = row % dv;
+            }
+            for t in 0..T {
+                for r in 0..rem {
+                    let dcy = db[t * per + hs[r]];
+                    for j in 0..dk {
+                        s8[r * dk + j] *= dcy;
+                    }
+                }
+                for i in 0..hh {
+                    let mut a = [0.0f32; ROWS];
+                    for j in 0..dk {
+                        for r in 0..rem {
+                            let kv = kq[(t * (kh + nk) + khs[r] * hh + i) * dk + j];
+                            a[r] = s8[r * dk + j].mul_add(kv, a[r]);
+                        }
+                    }
+                    let mut coeff = [0.0f32; ROWS];
+                    for r in 0..rem {
+                        let f = hs[r] * hh + i;
+                        coeff[r] = db[t * per + nh + f] * (v_out[t * vw + f * dv + es[r]] - a[r]);
+                    }
+                    for j in 0..dk {
+                        for r in 0..rem {
+                            let kv = kq[(t * (kh + nk) + khs[r] * hh + i) * dk + j];
+                            s8[r * dk + j] = kv.mul_add(coeff[r], s8[r * dk + j]);
+                        }
+                    }
+                }
+                for r in 0..rem {
+                    let mut a = 0.0f32;
+                    for j in 0..dk {
+                        let qv = kq[(t * (kh + nk) + kh + khs[r]) * dk + j];
+                        a = s8[r * dk + j].mul_add(qv, a);
+                    }
+                    o8[r * T + t] = a;
+                }
+            }
+        });
+    });
+
+    // Output gate and per-head norm: the gate multiplies before the norm
+    // statistic is taken (#127), then the norm and head weight apply.
+    crate::core::stage("gdp.gate", || {
+        crate::core::for_each_row_mut(ot, |idx, v| {
+            *v *= silu(gates[idx % T][idx / T]);
+        });
+        crate::core::for_each_row_mut(os_flat, |idx, out| {
+            let (t, he) = (idx / ow, idx % ow);
+            let h = he / dv;
+            let e = he % dv;
+            let mut ss = 0.0f32;
+            for e2 in 0..dv {
+                let val = ot[(h * dv + e2) * T + t];
+                ss += val * val;
+            }
+            let scale = 1.0 / (ss / dv as f32 + cfg.norm_eps).sqrt();
+            *out = ot[(h * dv + e) * T + t] * scale * w.o_norm[h * dv + e];
+        });
+    });
+
+    let refs: [&[f32]; T] = std::array::from_fn(|t| &os_flat[t * ow..(t + 1) * ow]);
     Ok(crate::core::stage("gdp.wo", || w.wo.matvec_tokens(&refs)))
 }
 
-/// The stateful half of a GDP mixer: convolution history, decay/beta and the
-/// delta-product recurrence, from the projected q/k/v. Returns the value-mix
-/// vector before the output gate.
-fn forward_state(
-    cfg: &NemoConfig,
-    w: &GdpW,
-    x: &[f32],
-    q_raw: Vec<f32>,
-    k_raw: Vec<f32>,
-    v_raw: Vec<f32>,
-    st: &mut GdpState,
-) -> Result<Vec<f32>> {
+/// Causal depthwise convolution of `T` tokens for one stream, written to the
+/// flat `[T][width]` output; the history advances by `T` tokens once.
+fn conv_batch<const T: usize>(
+    hist: &mut [f32],
+    w: &[f32],
+    xs: &[Vec<f32>],
+    out: &mut [f32],
+    kernel: usize,
+) {
+    let width = xs[0].len();
+    let taps = kernel - 1;
+    // A chunk never spans two tokens.
+    let chunk = if width % 128 == 0 { 128 } else { width };
+    crate::core::for_each_chunk_mut(out, chunk, |g, block| {
+        let base = g * chunk;
+        let t = base / width;
+        let c0 = base % width;
+        for (j, o) in block.iter_mut().enumerate() {
+            let c = c0 + j;
+            let mut acc = 0.0f32;
+            for tt in 0..taps {
+                // hist[tt] is x_{t - taps + tt}: oldest first.
+                let idx = t as isize + tt as isize - taps as isize;
+                let val = if idx >= 0 {
+                    xs[idx as usize][c]
+                } else {
+                    hist[(t + tt) * width + c]
+                };
+                acc = val.mul_add(w[c * kernel + tt], acc);
+            }
+            *o = silu(xs[t][c].mul_add(w[c * kernel + taps], acc));
+        }
+    });
+    // hist[tt] = x_{T - taps + tt}; older entries shift down. Ascending tt is
+    // safe in place: new[tt] reads old[T + tt] > tt, which is never written.
+    for tt in 0..taps {
+        let idx = T as isize - taps as isize + tt as isize;
+        if idx >= 0 {
+            hist[tt * width..(tt + 1) * width].copy_from_slice(&xs[idx as usize]);
+        } else {
+            hist.copy_within((T + tt) * width..(T + tt + 1) * width, tt * width);
+        }
+    }
+}
+
+/// Shapes of one GDP mixer, shared by the single-token and grouped paths.
+struct GdpDims {
+    dim: usize,
+    nk: usize,
+    nh: usize,
+    dk: usize,
+    dv: usize,
+    hh: usize,
+    kernel: usize,
+    qw: usize,
+    kw: usize,
+    vw: usize,
+    ow: usize,
+    hist: usize,
+}
+
+/// Validates the GDP weights and state for an input of `x_len` values, sizing
+/// the state buffers on first use.
+fn gdp_dims(cfg: &NemoConfig, w: &GdpW, st: &mut GdpState, x_len: usize) -> Result<GdpDims> {
     let dim = cfg.dim;
     let nk = cfg.gdp_qk_heads;
     let nh = cfg.gdp_v_heads;
@@ -138,9 +353,8 @@ fn forward_state(
         "nemochonk: GDP needs non-zero dim, heads, head dims, householder and conv kernel"
     );
     ensure!(
-        x.len() == dim,
-        "nemochonk: GDP input has {} values, expected {dim}",
-        x.len()
+        x_len == dim,
+        "nemochonk: GDP input has {x_len} values, expected {dim}"
     );
     ensure!(
         nh % nk == 0,
@@ -185,6 +399,49 @@ fn forward_state(
         "nemochonk: GDP conv state has {} values, expected {conv_len}",
         st.conv.len()
     );
+    Ok(GdpDims {
+        dim,
+        nk,
+        nh,
+        dk,
+        dv,
+        hh,
+        kernel,
+        qw,
+        kw,
+        vw,
+        ow,
+        hist,
+    })
+}
+
+/// The stateful half of a GDP mixer: convolution history, decay/beta and the
+/// delta-product recurrence, from the projected q/k/v. Returns the value-mix
+/// vector before the output gate.
+fn forward_state(
+    cfg: &NemoConfig,
+    w: &GdpW,
+    x: &[f32],
+    q_raw: Vec<f32>,
+    k_raw: Vec<f32>,
+    v_raw: Vec<f32>,
+    st: &mut GdpState,
+) -> Result<Vec<f32>> {
+    let d = gdp_dims(cfg, w, st, x.len())?;
+    let GdpDims {
+        dim,
+        nk,
+        nh,
+        dk,
+        dv,
+        hh,
+        kernel,
+        qw,
+        kw,
+        vw,
+        ow,
+        hist,
+    } = d;
 
     let (q, k, v) = crate::core::stage("gdp.conv", || {
         let (q_hist, rest) = st.conv.split_at_mut(hist * qw);
@@ -228,97 +485,98 @@ fn forward_state(
     const ROWS: usize = 8;
     let mut o: Vec<f32> = vec![0.0; st.ssm.len() / dk];
     crate::core::stage("gdp.recur", || {
-    st.ssm
-        .par_chunks_mut(ROWS * dk)
-        .enumerate()
-        .map(|(g, s8)| {
-            let mut out = [0.0f32; ROWS];
-            if s8.len() < ROWS * dk {
-                // Sub-tile tail (small test configs): one row at a time.
-                for (r, out_r) in out.iter_mut().enumerate() {
-                    let Some(s) = s8.get_mut(r * dk..(r + 1) * dk) else {
-                        break;
-                    };
+        st.ssm
+            .par_chunks_mut(ROWS * dk)
+            .enumerate()
+            .map(|(g, s8)| {
+                let mut out = [0.0f32; ROWS];
+                if s8.len() < ROWS * dk {
+                    // Sub-tile tail (small test configs): one row at a time.
+                    for (r, out_r) in out.iter_mut().enumerate() {
+                        let Some(s) = s8.get_mut(r * dk..(r + 1) * dk) else {
+                            break;
+                        };
+                        let row = g * ROWS + r;
+                        let h = row / dv;
+                        let e = row % dv;
+                        let kh = h % nk;
+                        for sv in s.iter_mut() {
+                            *sv *= decay[h];
+                        }
+                        for i in 0..hh {
+                            let f = kh * hh + i;
+                            delta_update_row(
+                                s,
+                                &khat[f * dk..(f + 1) * dk],
+                                beta[h * hh + i],
+                                v[(h * hh + i) * dv + e],
+                            );
+                        }
+                        *out_r = dot(s, &qhat[kh * dk..(kh + 1) * dk]);
+                    }
+                    return out;
+                }
+                let mut rest = s8;
+                let (s0, rest) = rest.split_at_mut(dk);
+                let (s1, rest) = rest.split_at_mut(dk);
+                let (s2, rest) = rest.split_at_mut(dk);
+                let (s3, rest) = rest.split_at_mut(dk);
+                let (s4, rest) = rest.split_at_mut(dk);
+                let (s5, rest) = rest.split_at_mut(dk);
+                let (s6, rest) = rest.split_at_mut(dk);
+                let (s7, _) = rest.split_at_mut(dk);
+                let mut rows: [&mut [f32]; ROWS] = [s0, s1, s2, s3, s4, s5, s6, s7];
+                let mut hs = [0usize; ROWS];
+                let mut khs = [0usize; ROWS];
+                let mut es = [0usize; ROWS];
+                for r in 0..ROWS {
                     let row = g * ROWS + r;
-                    let h = row / dv;
-                    let e = row % dv;
-                    let kh = h % nk;
-                    for sv in s.iter_mut() {
-                        *sv *= decay[h];
-                    }
-                    for i in 0..hh {
-                        let f = kh * hh + i;
-                        delta_update_row(
-                            s,
-                            &khat[f * dk..(f + 1) * dk],
-                            beta[h * hh + i],
-                            v[(h * hh + i) * dv + e],
-                        );
-                    }
-                    *out_r = dot(s, &qhat[kh * dk..(kh + 1) * dk]);
+                    hs[r] = row / dv;
+                    khs[r] = (row / dv) % nk;
+                    es[r] = row % dv;
                 }
-                return out;
-            }
-            let mut rest = s8;
-            let (s0, rest) = rest.split_at_mut(dk);
-            let (s1, rest) = rest.split_at_mut(dk);
-            let (s2, rest) = rest.split_at_mut(dk);
-            let (s3, rest) = rest.split_at_mut(dk);
-            let (s4, rest) = rest.split_at_mut(dk);
-            let (s5, rest) = rest.split_at_mut(dk);
-            let (s6, rest) = rest.split_at_mut(dk);
-            let (s7, _) = rest.split_at_mut(dk);
-            let mut rows: [&mut [f32]; ROWS] = [s0, s1, s2, s3, s4, s5, s6, s7];
-            let mut hs = [0usize; ROWS];
-            let mut khs = [0usize; ROWS];
-            let mut es = [0usize; ROWS];
-            for r in 0..ROWS {
-                let row = g * ROWS + r;
-                hs[r] = row / dv;
-                khs[r] = (row / dv) % nk;
-                es[r] = row % dv;
-            }
-            for r in 0..ROWS {
-                let dcy = decay[hs[r]];
-                for sv in rows[r].iter_mut() {
-                    *sv *= dcy;
+                for r in 0..ROWS {
+                    let dcy = decay[hs[r]];
+                    for sv in rows[r].iter_mut() {
+                        *sv *= dcy;
+                    }
                 }
-            }
-            for i in 0..hh {
-                let k: [&[f32]; ROWS] = std::array::from_fn(|r| {
-                    let f = khs[r] * hh + i;
-                    &khat[f * dk..(f + 1) * dk]
-                });
+                for i in 0..hh {
+                    let k: [&[f32]; ROWS] = std::array::from_fn(|r| {
+                        let f = khs[r] * hh + i;
+                        &khat[f * dk..(f + 1) * dk]
+                    });
+                    let mut a = [0.0f32; ROWS];
+                    for j in 0..dk {
+                        for (r, ar) in a.iter_mut().enumerate() {
+                            *ar = rows[r][j].mul_add(k[r][j], *ar);
+                        }
+                    }
+                    let coeff: [f32; ROWS] = std::array::from_fn(|r| {
+                        beta[hs[r] * hh + i] * (v[(hs[r] * hh + i) * dv + es[r]] - a[r])
+                    });
+                    for j in 0..dk {
+                        for (r, row) in rows.iter_mut().enumerate() {
+                            row[j] = k[r][j].mul_add(coeff[r], row[j]);
+                        }
+                    }
+                }
+                let q: [&[f32]; ROWS] =
+                    std::array::from_fn(|r| &qhat[khs[r] * dk..(khs[r] + 1) * dk]);
                 let mut a = [0.0f32; ROWS];
                 for j in 0..dk {
                     for (r, ar) in a.iter_mut().enumerate() {
-                        *ar = rows[r][j].mul_add(k[r][j], *ar);
+                        *ar = rows[r][j].mul_add(q[r][j], *ar);
                     }
                 }
-                let coeff: [f32; ROWS] = std::array::from_fn(|r| {
-                    beta[hs[r] * hh + i] * (v[(hs[r] * hh + i) * dv + es[r]] - a[r])
-                });
-                for j in 0..dk {
-                    for (r, row) in rows.iter_mut().enumerate() {
-                        row[j] = k[r][j].mul_add(coeff[r], row[j]);
-                    }
-                }
-            }
-            let q: [&[f32]; ROWS] = std::array::from_fn(|r| &qhat[khs[r] * dk..(khs[r] + 1) * dk]);
-            let mut a = [0.0f32; ROWS];
-            for j in 0..dk {
-                for (r, ar) in a.iter_mut().enumerate() {
-                    *ar = rows[r][j].mul_add(q[r][j], *ar);
-                }
-            }
-            a
-        })
-        .collect::<Vec<[f32; ROWS]>>()
-        .into_iter()
-        .flatten()
-        .take(o.len())
-        .enumerate()
-        .for_each(|(i, x)| o[i] = x);
+                a
+            })
+            .collect::<Vec<[f32; ROWS]>>()
+            .into_iter()
+            .flatten()
+            .take(o.len())
+            .enumerate()
+            .for_each(|(i, x)| o[i] = x);
     });
     Ok(o)
 }
@@ -948,12 +1206,17 @@ impl Proj {
             Proj::Packed(p) => qk.as_deref().and_then(|q| packed_tokens_q(p, q)),
             Proj::F32(_) => None,
         });
-        let qxs: Vec<crate::cpu_moe::QuantX> = if ms[0].needs_scratch() {
-            Vec::new()
-        } else {
+        // Only the packed Q8 group path reads the quantized activations; a
+        // matrix already solved by the Q8_K tile must not pay for them.
+        let need_qx = (0..N).any(|m| {
+            done[m].is_none() && matches!(ms[m], Proj::Packed(p) if p.mode == PackedMode::Q8)
+        });
+        let qxs: Vec<crate::cpu_moe::QuantX> = if need_qx {
             xs.iter()
                 .map(|x| crate::cpu_moe::QuantX::from_f32(x))
                 .collect()
+        } else {
+            Vec::new()
         };
         let groups: [usize; N] = std::array::from_fn(|m| {
             if done[m].is_some() {
@@ -1306,6 +1569,58 @@ mod tests {
             hist[(taps - 1) * width..].copy_from_slice(x);
         }
         out
+    }
+
+    #[test]
+    fn batch_matches_per_token_at_real_head_geometry() {
+        let c = NemoConfig {
+            dim: 8,
+            gdp_qk_heads: 24,
+            gdp_v_heads: 24,
+            gdp_qk_dim: 8,
+            gdp_v_dim: 64,
+            gdp_conv_kernel: 4,
+            gdp_householder: 3,
+            norm_eps: 1e-5,
+            ..Default::default()
+        };
+        let mut rng = Lcg::new(9);
+        let w = weights(&c, &mut rng);
+        let xs: Vec<Vec<f32>> = (0..4).map(|_| rng.vec(c.dim, 1.0)).collect();
+        let mut st = GdpState::default();
+        let single: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| forward(&c, &w, x, &mut st).unwrap())
+            .collect();
+        let mut st2 = GdpState::default();
+        let refs: [&[f32]; 4] = std::array::from_fn(|t| xs[t].as_slice());
+        let batch = forward_batch::<4>(&c, &w, &refs, &mut st2).unwrap();
+        for t in 0..4 {
+            assert_eq!(single[t], batch[t], "token {t}");
+        }
+        assert_eq!(st.ssm, st2.ssm, "ssm state");
+        assert_eq!(st.conv, st2.conv, "conv state");
+    }
+
+    #[test]
+    fn batch_matches_per_token() {
+        let c = cfg();
+        let mut rng = Lcg::new(7);
+        let w = weights(&c, &mut rng);
+        let xs: Vec<Vec<f32>> = (0..4).map(|_| rng.vec(c.dim, 1.0)).collect();
+        let mut st = GdpState::default();
+        let single: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| forward(&c, &w, x, &mut st).unwrap())
+            .collect();
+        let mut st2 = GdpState::default();
+        let refs: [&[f32]; 4] = std::array::from_fn(|t| xs[t].as_slice());
+        let batch = forward_batch::<4>(&c, &w, &refs, &mut st2).unwrap();
+        for t in 0..4 {
+            assert_eq!(single[t], batch[t], "token {t}");
+        }
+        assert_eq!(st.ssm, st2.ssm, "ssm state");
+        assert_eq!(st.conv, st2.conv, "conv state");
     }
 
     #[test]

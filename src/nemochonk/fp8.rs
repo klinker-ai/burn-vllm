@@ -269,29 +269,29 @@ pub fn block_matmul_tokens<const T: usize>(
     let mut out = vec![[0.0f32; T]; rows];
     crate::core::stage("fp8.matvec.tok", || {
         crate::core::for_each_row_mut(&mut out, |r, o| {
-        let w_row = &w_bf16[r * cols..(r + 1) * cols];
-        let qs_row = &qscale[r * nb..(r + 1) * nb];
-        #[cfg(target_arch = "aarch64")]
-        {
-            if T == 16 {
-                block_dot_t16_neon(w_row, qs_row, &xt, o);
-                return;
-            }
-        }
-        let mut y = [0.0f32; T];
-        for (b, &scale) in qs_row.iter().enumerate() {
-            let mut p = [0.0f32; T];
-            for j in b * BLOCK..(b + 1) * BLOCK {
-                let wj = bf16_to_f32(w_row[j]);
-                for (t, x) in xs.iter().enumerate() {
-                    p[t] += wj * x[j];
+            let w_row = &w_bf16[r * cols..(r + 1) * cols];
+            let qs_row = &qscale[r * nb..(r + 1) * nb];
+            #[cfg(target_arch = "aarch64")]
+            {
+                if T == 16 {
+                    block_dot_t16_neon(w_row, qs_row, &xt, o);
+                    return;
                 }
             }
-            for (t, a) in y.iter_mut().enumerate() {
-                *a += p[t] * scale;
+            let mut y = [0.0f32; T];
+            for (b, &scale) in qs_row.iter().enumerate() {
+                let mut p = [0.0f32; T];
+                for j in b * BLOCK..(b + 1) * BLOCK {
+                    let wj = bf16_to_f32(w_row[j]);
+                    for (t, x) in xs.iter().enumerate() {
+                        p[t] += wj * x[j];
+                    }
+                }
+                for (t, a) in y.iter_mut().enumerate() {
+                    *a += p[t] * scale;
+                }
             }
-        }
-        *o = y;
+            *o = y;
         });
     });
     Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
