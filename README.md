@@ -93,7 +93,8 @@ message and stream deltas) and the answer in `content`; the `<think>` tags are n
 | `src/gpu.rs` | buffers, launch wrappers, dequant + burn tiled GEMM for prefill |
 | `src/model.rs` | Qwen3.5 MoE weights, expert residency, forward pass |
 | `src/tokenizer.rs` | byte-level BPE from GGUF metadata (qwen35 pre-tokenizer) |
-| `src/selftest.rs` | kernel correctness checks |
+| `src/selftest.rs` | kernel correctness checks and the per-kernel `--bench` timings |
+| `src/bench.rs` | benchmark protocol: interleaved paired A/B, A/A floor calibration, median-of-passes helpers, dump determinism gate, environment record |
 | `src/generate.rs` | one generation turn (prefill, greedy / sampled / MTP decode) shared by the CLI and server; chat template |
 | `src/server.rs` | OpenAI-compatible HTTP API on axum; one engine thread owns the model |
 | `src/embed.rs` | Clipstral (`mistral_contrastive`) weights and forwards: text tower (EOS pooling), ViT + patch merging, temporal encoder, shared projection |

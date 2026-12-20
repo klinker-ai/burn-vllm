@@ -1,3 +1,4 @@
+mod bench;
 mod bienenelfe;
 mod core;
 mod cpu_moe;
@@ -262,6 +263,30 @@ struct Cli {
     /// Time decode-shaped kernels and exit.
     #[arg(long)]
     bench: bool,
+    /// Run the interleaved paired A/B protocol over --bench-arm commands and exit.
+    #[arg(long)]
+    bench_ab: bool,
+    /// Calibrate the A/A noise floor from --bench-arm and print the keep rule, then exit.
+    #[arg(long)]
+    bench_aa: bool,
+    /// Arm command for the bench protocol: `NAME=COMMAND` (repeatable; two arms for A/B).
+    #[arg(long = "bench-arm")]
+    bench_arms: Vec<String>,
+    /// A-B-B-A rounds for the bench protocol (each arm runs twice per round).
+    #[arg(long, default = "3")]
+    bench_rounds: usize,
+    /// Distinct memory placements cycled across rounds (exported as BENCH_PLACEMENT).
+    #[arg(long, default = "1")]
+    bench_placements: usize,
+    /// A/A floor in percent from --bench-aa, cited by the A/B verdict.
+    #[arg(long)]
+    bench_floor: Option<f64>,
+    /// Interpret the arm metric as higher-is-better (throughput) instead of a cost.
+    #[arg(long)]
+    bench_higher_is_better: bool,
+    /// Compare two NEMO_DUMP directories bit-exactly (repeat the flag twice) and exit.
+    #[arg(long = "bench-gate")]
+    bench_gate: Vec<String>,
     /// Total CPU thread budget; per-pool shares are derived from it. CPU paths
     /// that split prefill from decode cap decode at 32 threads.
     #[arg(long)]
@@ -588,6 +613,22 @@ fn main() -> Result<()> {
     let mut args = Cli::parse();
     if args.cpu_threads == Some(0) {
         bail!("--cpu-threads must be greater than zero");
+    }
+    // Protocol modes orchestrate child processes and need no model or device of
+    // their own, so they run before the model path is resolved.
+    if args.bench_ab || args.bench_aa || !args.bench_gate.is_empty() {
+        return bench::run(&bench::Options {
+            ab: args.bench_ab,
+            aa: args.bench_aa,
+            arms: &args.bench_arms,
+            rounds: args.bench_rounds,
+            placements: args.bench_placements,
+            floor: args.bench_floor.map(|p| p / 100.0),
+            gate: &args.bench_gate,
+            higher_is_better: args.bench_higher_is_better,
+            model: args.model.as_deref(),
+            cpu_threads: args.cpu_threads,
+        });
     }
     if args.prompts.is_empty() {
         args.prompts
@@ -1222,6 +1263,9 @@ fn main() -> Result<()> {
                 out.decode_secs,
                 out.generated as f64 / out.decode_secs,
             );
+            if let Some(line) = out.passes.summary() {
+                eprintln!("{line}");
+            }
             for (phase, s) in [
                 ("prefill", &out.prefill_stats),
                 ("decode", &out.decode_stats),
@@ -1273,6 +1317,14 @@ mod tests {
             serve,
             selftest,
             bench,
+            bench_ab: false,
+            bench_aa: false,
+            bench_arms: Vec::new(),
+            bench_rounds: 3,
+            bench_placements: 1,
+            bench_floor: None,
+            bench_higher_is_better: false,
+            bench_gate: Vec::new(),
             cpu_threads: None,
             embed_text: Vec::new(),
             embed_image: Vec::new(),

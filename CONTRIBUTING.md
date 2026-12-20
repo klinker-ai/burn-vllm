@@ -71,6 +71,10 @@ SELFTEST_FILTER=attn SELFTEST_M=1,8 ./target/release/burn-vllm --model model.ggu
 ./target/release/burn-vllm --model model.gguf --bench
 ```
 
+`--bench` is a single-process mean and does not decide whether a change is kept. Keep
+decisions use the paired protocol in [`docs/bench-protocol.md`](./docs/bench-protocol.md)
+(`--bench-ab`, `--bench-aa`, `--bench-gate`) and cite the measured A/A floor.
+
 ## Checks
 
 This is what CI runs (`.github/workflows/ci.yml`) on x86_64 and aarch64:
