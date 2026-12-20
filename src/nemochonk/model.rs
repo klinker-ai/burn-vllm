@@ -966,7 +966,7 @@ fn load_block(
         block.mixer = Some(match kind {
             SlotKind::Gdp => Mixer::Gdp(load_gdp(reader, cfg, &p)?),
             SlotKind::Attn { dsa } => Mixer::Attn {
-                w: load_attn(reader, cfg, &p, dsa)?,
+                w: load_attn(reader, cfg, &p)?,
                 indexer: if dsa {
                     Some(load_indexer(reader, cfg, &p)?)
                 } else {
@@ -1007,22 +1007,11 @@ fn load_connection(
     })
 }
 
-fn load_attn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str, dsa: bool) -> Result<AttnW> {
+fn load_attn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<AttnW> {
     let q = cfg.n_heads * cfg.head_dim;
     let kv = cfg.n_kv_heads * cfg.head_dim;
     let load = |name: &str, rows: usize, cols: usize| -> Result<Vec<f32>> {
-        let w = format!("{p}attention.{name}.weight");
-        if dsa {
-            fp8_effective(
-                reader,
-                &w,
-                &format!("{p}attention.{name}.qscale_weight"),
-                rows,
-                cols,
-            )
-        } else {
-            f32_tensor(reader, &w, rows * cols)
-        }
+        f32_tensor(reader, &format!("{p}attention.{name}.weight"), rows * cols)
     };
     Ok(AttnW {
         wq: AttnProj::F32(load("wq", q, cfg.dim)?),
@@ -1040,11 +1029,9 @@ fn load_indexer(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Resul
             &format!("{p}attention.indexer.wq_b.weight"),
             h * n * d,
         )?,
-        wq_b_qscale: f32_tensor(
-            reader,
-            &format!("{p}attention.indexer.wq_b.qscale_weight"),
-            h * n * (d / fp8::BLOCK),
-        )?,
+        // The stored weight is already dequantized; the checkpoint's FP8 scale
+        // belongs to the training copy, so the projection carries unit scales.
+        wq_b_qscale: vec![1.0; h * n * (d / fp8::BLOCK)],
         wk: f32_tensor(reader, &format!("{p}attention.indexer.wk.weight"), n * d)?,
         weights_proj: f32_tensor(
             reader,
@@ -1160,21 +1147,16 @@ fn load_moe(
             d * latent,
         )?,
         experts,
+        // The consolidated checkpoint stores the dequantized BF16 weight; its
+        // `qscale_weight` belongs to the FP8 training copy, so the projections
+        // carry unit block scales (the same convention as the GGUF path).
         shared_w1: Fp8Proj::f32(
             bf16_tensor(reader, &format!("{p}shared_experts.w1.weight"), hidden * d)?,
-            f32_tensor(
-                reader,
-                &format!("{p}shared_experts.w1.qscale_weight"),
-                hidden * (d / fp8::BLOCK),
-            )?,
+            vec![1.0; hidden * (d / fp8::BLOCK)],
         ),
         shared_w2: Fp8Proj::f32(
             bf16_tensor(reader, &format!("{p}shared_experts.w2.weight"), d * hidden)?,
-            f32_tensor(
-                reader,
-                &format!("{p}shared_experts.w2.qscale_weight"),
-                d * (hidden / fp8::BLOCK),
-            )?,
+            vec![1.0; d * (hidden / fp8::BLOCK)],
         ),
         shortcut_pre_norm: f32_tensor(reader, &format!("{p}shortcut_moe_pre_norm.weight"), d)?,
         shortcut_reader: if shortcut_reader {
@@ -1214,10 +1196,10 @@ fn load_mtp(
         norm_e: f32_tensor(reader, "mtp_norm_e.weight", d)?,
         norm_h: f32_tensor(reader, "mtp_norm_h.weight", d)?,
         linear: bf16_tensor(reader, "mtp_linear.weight", d * 2 * d)?,
-        linear_qscale: f32_tensor(reader, "mtp_linear.qscale_weight", d * (2 * d / fp8::BLOCK))?,
+        linear_qscale: vec![1.0; d * (2 * d / fp8::BLOCK)],
         norm: f32_tensor(reader, "mtp_norm.weight", d)?,
         attn_norm: f32_tensor(reader, &format!("{p}attention_norm.weight"), d)?,
-        attn: load_attn(reader, cfg, p, true)?,
+        attn: load_attn(reader, cfg, p)?,
         indexer: load_indexer(reader, cfg, p)?,
         ffn_norm: f32_tensor(reader, &format!("{p}ffn_norm.weight"), d)?,
         moe: load_moe(reader, cfg, p, false)?,
@@ -1231,55 +1213,13 @@ fn load_dense_ffn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Res
     Ok(FfnW {
         w1: Fp8Proj::f32(
             bf16_tensor(reader, &format!("{p}ffn.ffn.w1.weight"), h * d)?,
-            f32_tensor(
-                reader,
-                &format!("{p}ffn.ffn.w1.qscale_weight"),
-                h * (d / fp8::BLOCK),
-            )?,
+            vec![1.0; h * (d / fp8::BLOCK)],
         ),
         w2: Fp8Proj::f32(
             bf16_tensor(reader, &format!("{p}ffn.ffn.w2.weight"), d * h)?,
-            f32_tensor(
-                reader,
-                &format!("{p}ffn.ffn.w2.qscale_weight"),
-                d * (h / fp8::BLOCK),
-            )?,
+            vec![1.0; d * (h / fp8::BLOCK)],
         ),
     })
-}
-
-/// `bf16(w) * qscale` of one block-scaled projection `[rows, cols]` into its
-/// effective f32 matrix (§7.2).
-fn fp8_effective(
-    reader: &ShardedSafeTensors,
-    name: &str,
-    scale_name: &str,
-    rows: usize,
-    cols: usize,
-) -> Result<Vec<f32>> {
-    ensure!(
-        cols.is_multiple_of(fp8::BLOCK),
-        "nemochonk: {name} has {cols} input columns, not a multiple of {}",
-        fp8::BLOCK
-    );
-    let w = bf16_tensor(reader, name, rows * cols)?;
-    let nb = cols / fp8::BLOCK;
-    let qs = f32_tensor(reader, scale_name, rows * nb)?;
-    let mut out = vec![0.0f32; rows * cols];
-    for r in 0..rows {
-        for b in 0..nb {
-            let scale = qs[r * nb + b];
-            ensure!(
-                fp8::is_ue8m0_scale(scale),
-                "nemochonk: {scale_name}[{}] = {scale} is not a positive power of two",
-                r * nb + b
-            );
-            for j in b * fp8::BLOCK..(b + 1) * fp8::BLOCK {
-                out[r * cols + j] = fp8::bf16_to_f32(w[r * cols + j]) * scale;
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// One tensor by name, checked to hold `expect` elements.
