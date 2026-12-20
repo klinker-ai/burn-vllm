@@ -255,17 +255,21 @@ fn check_moe(cfg: &NemoConfig, w: &MoeW) -> Result<()> {
         );
     }
     expect_len("shared_experts.w1", w.shared_w1.weights_len(), hidden * dim)?;
-    expect_len(
-        "shared_experts.w1.qscale_weight",
-        w.shared_w1.scales_len(),
-        hidden * (dim / fp8::BLOCK),
-    )?;
+    if let Some(scales) = w.shared_w1.scales_len() {
+        expect_len(
+            "shared_experts.w1.qscale_weight",
+            scales,
+            hidden * (dim / fp8::BLOCK),
+        )?;
+    }
     expect_len("shared_experts.w2", w.shared_w2.weights_len(), dim * hidden)?;
-    expect_len(
-        "shared_experts.w2.qscale_weight",
-        w.shared_w2.scales_len(),
-        dim * (hidden / fp8::BLOCK),
-    )?;
+    if let Some(scales) = w.shared_w2.scales_len() {
+        expect_len(
+            "shared_experts.w2.qscale_weight",
+            scales,
+            dim * (hidden / fp8::BLOCK),
+        )?;
+    }
     Ok(())
 }
 

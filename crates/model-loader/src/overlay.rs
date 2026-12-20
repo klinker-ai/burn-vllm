@@ -77,6 +77,24 @@ impl OverlayCheckpoint {
             .iter()
             .any(|shard| shard.tensor(&trellis).is_some())
     }
+
+    /// The EXL3 linear stored under `prefix`, decoded to `[rows, cols]` f32 in
+    /// the Hugging Face `.weight` layout, when an overlay shard has the group.
+    pub fn exl3_f32(&self, prefix: &str, expect: usize) -> Result<Option<Vec<f32>>> {
+        let Some(tensor) = self.exl3(prefix)? else {
+            return Ok(None);
+        };
+        if tensor.k * tensor.n != expect {
+            return Err(crate::Exl3Error(format!(
+                "{prefix}: {}x{} values do not match the expected {expect}",
+                tensor.k, tensor.n
+            ))
+            .into());
+        }
+        let mut out = vec![0.0f32; expect];
+        tensor.dequantize_transposed(&mut out)?;
+        Ok(Some(out))
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +315,12 @@ mod tests {
             }
         }
         assert!(nk.iter().all(|v| v.is_finite()));
+
+        // The same decode through the projection helper.
+        let resolved = reader.exl3_f32("d", 128 * 128).unwrap().unwrap();
+        assert_eq!(resolved, nk);
+        assert!(reader.exl3_f32("d", 64).is_err());
+        assert!(reader.exl3_f32("c", 64).unwrap().is_none());
     }
 
     #[test]
