@@ -9,6 +9,7 @@ pub mod ggml;
 pub mod gguf;
 pub mod iq_grids;
 pub mod models;
+pub mod overlay;
 pub mod safetensors;
 #[cfg(test)]
 pub(crate) mod test_gguf;
@@ -30,6 +31,7 @@ pub use models::{
     validate_llama, validate_nemochonk, validate_olmicro, validate_qwen4, validate_qwen4_with_ple,
     validate_qwen35,
 };
+pub use overlay::OverlayCheckpoint;
 pub use safetensors::{
     Dtype as SafetensorsDtype, SafeTensors, Safetensors, ShardedSafeTensors, StDtype, StTensor,
     TensorInfo as SafetensorsTensorInfo, TensorView as SafetensorsTensorView,

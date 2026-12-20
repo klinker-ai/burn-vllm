@@ -107,6 +107,27 @@ impl<'a> Exl3Tensor<'a> {
             out,
         )
     }
+
+    /// Dequantize into row-major `[n, k]`, the layout of a Hugging Face
+    /// `nn.Linear` `.weight` (the transpose of [`Self::dequantize`]).
+    pub fn dequantize_transposed(&self, out: &mut [f32]) -> Result<()> {
+        let mut kn = vec![0.0f32; self.k * self.n];
+        self.dequantize(&mut kn)?;
+        if out.len() != kn.len() {
+            return Err(Exl3Error(format!(
+                "transposed output has {} values, expected {}",
+                out.len(),
+                kn.len()
+            ))
+            .into());
+        }
+        for i in 0..self.k {
+            for j in 0..self.n {
+                out[j * self.k + i] = kn[i * self.n + j];
+            }
+        }
+        Ok(())
+    }
 }
 
 fn f16_bits(shard: &SafeTensors, name: &str) -> Result<Vec<u16>> {
