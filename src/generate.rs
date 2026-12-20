@@ -136,6 +136,62 @@ pub struct Outcome {
     pub prefill_stats: Stats,
     pub decode_stats: Stats,
     pub spec: Option<SpecStats>,
+    pub passes: PassStats,
+}
+
+/// Per-pass decode timings. Warm-up passes carry graph capture and lazy module
+/// loading, so they are reported separately and never folded into the
+/// steady-state number.
+#[cfg(feature = "cubecl")]
+#[derive(Default)]
+pub struct PassStats {
+    pub warmup_secs: Vec<f64>,
+    pub steady_median_secs: f64,
+    pub steady_mean_secs: f64,
+    pub steady: usize,
+}
+
+#[cfg(feature = "cubecl")]
+impl PassStats {
+    /// `BENCH_WARMUP` passes are warm-up (default 1).
+    fn from_passes(passes: &[f64], warmup: usize) -> Self {
+        let warmup = warmup.min(passes.len());
+        let steady = &passes[warmup..];
+        let mut sorted = steady.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        Self {
+            warmup_secs: passes[..warmup].to_vec(),
+            steady_median_secs: sorted.get(sorted.len() / 2).copied().unwrap_or(0.0),
+            steady_mean_secs: if steady.is_empty() {
+                0.0
+            } else {
+                steady.iter().sum::<f64>() / steady.len() as f64
+            },
+            steady: steady.len(),
+        }
+    }
+
+    /// One summary line; `None` when nothing decoded.
+    pub fn summary(&self) -> Option<String> {
+        if self.steady == 0 && self.warmup_secs.is_empty() {
+            return None;
+        }
+        let warm = if self.warmup_secs.is_empty() {
+            "none".to_string()
+        } else {
+            format!(
+                "{} pass(es), first {:.2} ms",
+                self.warmup_secs.len(),
+                self.warmup_secs[0] * 1e3
+            )
+        };
+        Some(format!(
+            "steady state: median pass {:.2} ms, mean {:.2} ms over {} passes (warm-up: {warm})",
+            self.steady_median_secs * 1e3,
+            self.steady_mean_secs * 1e3,
+            self.steady
+        ))
+    }
 }
 
 /// Prefill `prompt` into `st` (a fresh state from `Model::new_state`), then decode until a stop
@@ -203,6 +259,11 @@ pub fn generate(
     };
     let mut stop = StopReason::MaxNew;
     let mut spec = SpecStats::default();
+    let warmup = std::env::var("BENCH_WARMUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut pass_times: Vec<f64> = Vec::new();
     match mode {
         DecodeMode::Speculative(k) => {
             let mut pending_token = sampler.sample(&logits);
@@ -223,7 +284,9 @@ pub fn generate(
                 let hidden = h_prev
                     .as_ref()
                     .expect("speculative prefill provides a hidden state");
+                let step = Instant::now();
                 let out = model.spec_step(st, pending_token, hidden, k, &mut sampler)?;
+                pass_times.push(step.elapsed().as_secs_f64());
                 spec.steps += 1;
                 spec.drafted += out.drafted;
                 spec.accepted += out.accepted.len();
@@ -258,7 +321,9 @@ pub fn generate(
                     stop = StopReason::ContextFull;
                     break;
                 }
+                let step = Instant::now();
                 next = model.forward_greedy(&[next], st)?;
+                pass_times.push(step.elapsed().as_secs_f64());
             }
         }
         DecodeMode::Sampled => {
@@ -272,7 +337,9 @@ pub fn generate(
                     stop = StopReason::ContextFull;
                     break;
                 }
+                let step = Instant::now();
                 logits = model.forward(&[next], st)?;
+                pass_times.push(step.elapsed().as_secs_f64());
                 dump_row(&logits);
             }
         }
@@ -288,12 +355,28 @@ pub fn generate(
         prefill_stats: stats0.since(&stats_before),
         decode_stats: model.stats.since(&stats0),
         spec: matches!(mode, DecodeMode::Speculative(_)).then_some(spec),
+        passes: PassStats::from_passes(&pass_times, warmup),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::TokenPrinter;
+
+    #[cfg(feature = "cubecl")]
+    #[test]
+    fn pass_stats_keep_warmup_out_of_the_median() {
+        let p = super::PassStats::from_passes(&[100.0, 10.0, 20.0, 30.0], 1);
+        assert_eq!(p.warmup_secs, vec![100.0]);
+        assert_eq!(p.steady, 3);
+        assert!((p.steady_median_secs - 20.0).abs() < 1e-12);
+        assert!((p.steady_mean_secs - 20.0).abs() < 1e-12);
+        assert!(p.summary().unwrap().contains("warm-up"));
+        // More warm-up than passes: nothing steady, still reported.
+        let p = super::PassStats::from_passes(&[5.0], 4);
+        assert_eq!(p.steady, 0);
+        assert!(p.summary().is_some());
+    }
 
     #[test]
     fn token_printer_reassembles_split_chars() {

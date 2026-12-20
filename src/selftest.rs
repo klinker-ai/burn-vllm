@@ -36,6 +36,23 @@ fn filtered() -> bool {
 
 /// Per-kernel decode-shape timings (device-synchronized averages).
 pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
+    // Placement pad: `BENCH_PAD_MIB` shifts where the timed buffers land, so an
+    // A/A calibration can measure the placement spread instead of one lucky layout.
+    let pad_mib = std::env::var("BENCH_PAD_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let _placement_pad = (pad_mib > 0).then(|| gpu.alloc(pad_mib << 18));
+    let total = std::cell::Cell::new(0.0f64);
+    /// Prints the aggregate the paired A/B harness reads as `bench_metric=`
+    /// (see `docs/bench-protocol.md`), including on the early returns below.
+    struct PrintTotal<'a>(&'a std::cell::Cell<f64>);
+    impl Drop for PrintTotal<'_> {
+        fn drop(&mut self) {
+            println!("bench_metric={:.3}", self.0.get());
+        }
+    }
+    let _total = PrintTotal(&total);
     let mut rng = Rng(42);
     let time = |label: &str, iters: usize, f: &mut dyn FnMut()| {
         f();
@@ -47,6 +64,7 @@ pub fn bench(gpu: &Gpu, g: &Gguf) -> Result<()> {
         gpu.sync();
         let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
         println!("{label:<40} {us:>9.1} us");
+        total.set(total.get() + us);
         us
     };
     let small = gpu.upload_f32(&rng.vec(2048));
