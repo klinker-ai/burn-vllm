@@ -30,7 +30,7 @@
 //! (never dequantized to f32), FP8 projections keep their BF16 bits until the
 //! block scale is applied into the effective f32 matrix a component consumes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod gguf_load;
@@ -39,7 +39,8 @@ use anyhow::{Context, Result, bail, ensure};
 use lm_loader::models::nemochonk::INDEX_FILE;
 use lm_loader::safetensors::{Dtype, ShardedSafeTensors, TensorView};
 use lm_loader::{
-    LayerSlot, NemoChonkConfig, SlotKind, TensorIndex, ValidationMode, validate_nemochonk,
+    LayerSlot, NemoChonkConfig, OverlayCheckpoint, SlotKind, TensorIndex, ValidationMode,
+    validate_nemochonk,
 };
 
 use super::attention::AttnProj;
@@ -130,13 +131,17 @@ impl NemoModel {
     /// The index is validated against `params.json` first (`validate_nemochonk`,
     /// text-only mode: vision tensors are a deferred group), then the shards are
     /// mapped and every decoder tensor is loaded into its component.
+    ///
+    /// `NEMO_EXL3=<overlay dir>` layers an EXL3 overlay over the base: a
+    /// projection with a `<prefix>.trellis` group there is decoded instead of
+    /// reading the base's `.weight` (and its `.qscale_weight`).
     pub fn load(dir: &Path) -> Result<Self> {
         let params_path = dir.join("params.json");
         let params = NemoChonkConfig::from_path(&params_path)
             .with_context(|| format!("nemochonk: reading {}", params_path.display()))?;
         let index = TensorIndex::open(dir)?;
         let plan = validate_nemochonk(&index, &params, ValidationMode::TextOnly)?;
-        let reader = ShardedSafeTensors::open_with_index(dir, INDEX_FILE)?;
+        let reader = open_checkpoint(dir)?;
         let cfg = runtime_config(&params);
 
         let embed = Arc::new(f32_tensor(
@@ -952,7 +957,7 @@ fn runtime_config(c: &NemoChonkConfig) -> NemoConfig {
 }
 
 fn load_block(
-    reader: &ShardedSafeTensors,
+    reader: &OverlayCheckpoint,
     cfg: &NemoConfig,
     slot: &LayerSlot,
     layer: usize,
@@ -991,7 +996,7 @@ fn load_block(
 }
 
 fn load_connection(
-    reader: &ShardedSafeTensors,
+    reader: &OverlayCheckpoint,
     p: &str,
     name: &str,
     streams: usize,
@@ -1007,7 +1012,7 @@ fn load_connection(
     })
 }
 
-fn load_attn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<AttnW> {
+fn load_attn(reader: &OverlayCheckpoint, cfg: &NemoConfig, p: &str) -> Result<AttnW> {
     let q = cfg.n_heads * cfg.head_dim;
     let kv = cfg.n_kv_heads * cfg.head_dim;
     let load = |name: &str, rows: usize, cols: usize| -> Result<Vec<f32>> {
@@ -1021,7 +1026,7 @@ fn load_attn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<A
     })
 }
 
-fn load_indexer(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<IndexerW> {
+fn load_indexer(reader: &OverlayCheckpoint, cfg: &NemoConfig, p: &str) -> Result<IndexerW> {
     let (h, n, d) = (cfg.dsa_heads, cfg.dsa_head_dim, cfg.dim);
     Ok(IndexerW {
         wq_b: bf16_tensor(
@@ -1053,7 +1058,7 @@ fn load_indexer(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Resul
     })
 }
 
-fn load_gdp(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<GdpW> {
+fn load_gdp(reader: &OverlayCheckpoint, cfg: &NemoConfig, p: &str) -> Result<GdpW> {
     let nk = cfg.gdp_qk_heads;
     let nh = cfg.gdp_v_heads;
     let dk = cfg.gdp_qk_dim;
@@ -1103,7 +1108,7 @@ fn load_gdp(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<Gd
 }
 
 fn load_moe(
-    reader: &ShardedSafeTensors,
+    reader: &OverlayCheckpoint,
     cfg: &NemoConfig,
     p: &str,
     shortcut_reader: bool,
@@ -1147,17 +1152,8 @@ fn load_moe(
             d * latent,
         )?,
         experts,
-        // The consolidated checkpoint stores the dequantized BF16 weight; its
-        // `qscale_weight` belongs to the FP8 training copy, so the projections
-        // carry unit block scales (the same convention as the GGUF path).
-        shared_w1: Fp8Proj::f32(
-            bf16_tensor(reader, &format!("{p}shared_experts.w1.weight"), hidden * d)?,
-            vec![1.0; hidden * (d / fp8::BLOCK)],
-        ),
-        shared_w2: Fp8Proj::f32(
-            bf16_tensor(reader, &format!("{p}shared_experts.w2.weight"), d * hidden)?,
-            vec![1.0; d * (hidden / fp8::BLOCK)],
-        ),
+        shared_w1: fp8_proj(reader, &format!("{p}shared_experts.w1"), hidden, d)?,
+        shared_w2: fp8_proj(reader, &format!("{p}shared_experts.w2"), d, hidden)?,
         shortcut_pre_norm: f32_tensor(reader, &format!("{p}shortcut_moe_pre_norm.weight"), d)?,
         shortcut_reader: if shortcut_reader {
             f32_tensor(
@@ -1176,7 +1172,7 @@ fn load_moe(
 /// reused DSA+MoE block at `mtp_layers.0`, and the model's own embedding and
 /// output tables (shared, never copied).
 fn load_mtp(
-    reader: &ShardedSafeTensors,
+    reader: &OverlayCheckpoint,
     cfg: &NemoConfig,
     params: &NemoChonkConfig,
     embed: &Arc<Vec<f32>>,
@@ -1208,24 +1204,57 @@ fn load_mtp(
     })))
 }
 
-fn load_dense_ffn(reader: &ShardedSafeTensors, cfg: &NemoConfig, p: &str) -> Result<FfnW> {
+fn load_dense_ffn(reader: &OverlayCheckpoint, cfg: &NemoConfig, p: &str) -> Result<FfnW> {
     let (d, h) = (cfg.dim, cfg.ffn_hidden);
     Ok(FfnW {
-        w1: Fp8Proj::f32(
-            bf16_tensor(reader, &format!("{p}ffn.ffn.w1.weight"), h * d)?,
-            vec![1.0; h * (d / fp8::BLOCK)],
-        ),
-        w2: Fp8Proj::f32(
-            bf16_tensor(reader, &format!("{p}ffn.ffn.w2.weight"), d * h)?,
-            vec![1.0; d * (h / fp8::BLOCK)],
-        ),
+        w1: fp8_proj(reader, &format!("{p}ffn.ffn.w1"), h, d)?,
+        w2: fp8_proj(reader, &format!("{p}ffn.ffn.w2"), d, h)?,
     })
 }
 
+/// Environment variable naming the EXL3 overlay directory.
+pub const NEMO_EXL3_ENV: &str = "NEMO_EXL3";
+
+/// The base checkpoint with the `NEMO_EXL3` overlay layered on, when set.
+fn open_checkpoint(dir: &Path) -> Result<OverlayCheckpoint> {
+    let Some(overlay_dir) = std::env::var_os(NEMO_EXL3_ENV) else {
+        return Ok(OverlayCheckpoint::new(ShardedSafeTensors::open_with_index(
+            dir, INDEX_FILE,
+        )?));
+    };
+    let overlay_dir = PathBuf::from(overlay_dir);
+    let trunk = overlay_dir.join("exl3_h2_full.safetensors");
+    ensure!(
+        trunk.is_file(),
+        "nemochonk: {NEMO_EXL3_ENV} is set but {} is missing",
+        trunk.display()
+    );
+    // The 5-bit head shadows the 6-bit copy stored inside the trunk file.
+    let mut overlays = Vec::new();
+    let head = overlay_dir.join("lm_head_5b.safetensors");
+    if head.is_file() {
+        overlays.push(head);
+    }
+    overlays.push(trunk);
+    Ok(OverlayCheckpoint::open(dir, INDEX_FILE, &overlays)?)
+}
+
+/// An `Fp8Proj` slot: EXL3 when the overlay has it, else the BF16 weight with
+/// unit block scales (the checkpoint stores the dequantized weight).
+fn fp8_proj(reader: &OverlayCheckpoint, prefix: &str, rows: usize, cols: usize) -> Result<Fp8Proj> {
+    if let Some(w) = reader.exl3_f32(prefix, rows * cols)? {
+        return Ok(Fp8Proj::exact(w));
+    }
+    Ok(Fp8Proj::f32(
+        bf16_tensor(reader, &format!("{prefix}.weight"), rows * cols)?,
+        vec![1.0; rows * (cols / fp8::BLOCK)],
+    ))
+}
+
 /// One tensor by name, checked to hold `expect` elements.
-fn tensor<'a>(reader: &'a ShardedSafeTensors, name: &str, expect: usize) -> Result<TensorView<'a>> {
+fn tensor<'a>(reader: &'a OverlayCheckpoint, name: &str, expect: usize) -> Result<TensorView<'a>> {
     let t = reader
-        .tensor_required(name)
+        .tensor(name)
         .with_context(|| format!("nemochonk: reading {name}"))?;
     let numel: usize = t.shape.iter().product();
     ensure!(
@@ -1241,8 +1270,13 @@ fn tensor<'a>(reader: &'a ShardedSafeTensors, name: &str, expect: usize) -> Resu
     Ok(t)
 }
 
-/// A float tensor as f32 (F32, BF16, F16 or F8_E4M3).
-fn f32_tensor(reader: &ShardedSafeTensors, name: &str, expect: usize) -> Result<Vec<f32>> {
+/// A float tensor as f32 (F32, BF16, F16 or F8_E4M3), or an EXL3 group decoded.
+fn f32_tensor(reader: &OverlayCheckpoint, name: &str, expect: usize) -> Result<Vec<f32>> {
+    if let Some(prefix) = name.strip_suffix(".weight")
+        && let Some(w) = reader.exl3_f32(prefix, expect)?
+    {
+        return Ok(w);
+    }
     let t = tensor(reader, name, expect)?;
     Ok(match t.dtype {
         Dtype::F32 => t
@@ -1266,7 +1300,7 @@ fn f32_tensor(reader: &ShardedSafeTensors, name: &str, expect: usize) -> Result<
 }
 
 /// A BF16 tensor as raw bits (the encoding the FP8/MXFP4 consumers take).
-fn bf16_tensor(reader: &ShardedSafeTensors, name: &str, expect: usize) -> Result<Vec<u16>> {
+fn bf16_tensor(reader: &OverlayCheckpoint, name: &str, expect: usize) -> Result<Vec<u16>> {
     let t = tensor(reader, name, expect)?;
     ensure!(
         t.dtype == Dtype::BF16,
@@ -1280,7 +1314,7 @@ fn bf16_tensor(reader: &ShardedSafeTensors, name: &str, expect: usize) -> Result
 }
 
 /// A U8 tensor (packed MXFP4 weights and E8M0 scales).
-fn u8_tensor(reader: &ShardedSafeTensors, name: &str, expect: usize) -> Result<Vec<u8>> {
+fn u8_tensor(reader: &OverlayCheckpoint, name: &str, expect: usize) -> Result<Vec<u8>> {
     let t = tensor(reader, name, expect)?;
     ensure!(
         t.dtype == Dtype::U8,

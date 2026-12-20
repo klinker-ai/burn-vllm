@@ -27,12 +27,14 @@ pub struct FfnW {
     pub w2: Fp8Proj,
 }
 
-/// One FP8-block-scaled projection: BF16 bits plus UE8M0 scales, or the
-/// checkpoint's packed GGML blocks (opt-in through `NEMO_PACKED`).
+/// One FP8-block-scaled projection: BF16 bits plus UE8M0 scales, the
+/// checkpoint's packed GGML blocks (opt-in through `NEMO_PACKED`), or exact
+/// f32 rows from a source with no block scales (an EXL3 overlay).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fp8Proj {
     F32 { w: Vec<u16>, qs: Vec<f32> },
     Packed(PackedW),
+    Exact(Vec<f32>),
 }
 
 impl Default for Fp8Proj {
@@ -49,17 +51,25 @@ impl Fp8Proj {
         Self::F32 { w, qs }
     }
 
+    /// Exact f32 rows, e.g. a decoded EXL3 projection.
+    pub fn exact(w: Vec<f32>) -> Self {
+        Self::Exact(w)
+    }
+
     pub fn weights_len(&self) -> usize {
         match self {
             Fp8Proj::F32 { w, .. } => w.len(),
             Fp8Proj::Packed(p) => p.rows() * p.cols(),
+            Fp8Proj::Exact(w) => w.len(),
         }
     }
 
-    pub fn scales_len(&self) -> usize {
+    /// Stored block-scale count; `None` for exact rows, which have no scales.
+    pub fn scales_len(&self) -> Option<usize> {
         match self {
-            Fp8Proj::F32 { qs, .. } => qs.len(),
-            Fp8Proj::Packed(p) => p.rows() * (p.cols() / fp8::BLOCK),
+            Fp8Proj::F32 { qs, .. } => Some(qs.len()),
+            Fp8Proj::Packed(p) => Some(p.rows() * (p.cols() / fp8::BLOCK)),
+            Fp8Proj::Exact(_) => None,
         }
     }
 
@@ -67,14 +77,18 @@ impl Fp8Proj {
     pub fn as_f32(&self) -> (&[u16], &[f32]) {
         match self {
             Fp8Proj::F32 { w, qs } => (w, qs),
-            Fp8Proj::Packed(_) => panic!("packed FP8 rows are not addressable"),
+            Fp8Proj::Packed(_) | Fp8Proj::Exact(_) => {
+                panic!("only BF16-blocked rows are addressable")
+            }
         }
     }
 
     pub fn as_f32_mut(&mut self) -> (&mut [u16], &mut [f32]) {
         match self {
             Fp8Proj::F32 { w, qs } => (w, qs),
-            Fp8Proj::Packed(_) => panic!("packed FP8 rows are not addressable"),
+            Fp8Proj::Packed(_) | Fp8Proj::Exact(_) => {
+                panic!("only BF16-blocked rows are addressable")
+            }
         }
     }
 
@@ -82,6 +96,7 @@ impl Fp8Proj {
     pub fn matvec(&self, rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
             Fp8Proj::F32 { w, qs } => fp8::block_matvec(w, qs, rows, cols, x, out),
+            Fp8Proj::Exact(w) => exact_matvec(w, rows, cols, x, out),
             Fp8Proj::Packed(p) => {
                 if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) {
                     let q = crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width");
@@ -136,8 +151,54 @@ impl Fp8Proj {
                 });
                 Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
             }
+            Fp8Proj::Exact(w) => {
+                for x in xs {
+                    ensure!(
+                        x.len() == cols,
+                        "nemochonk: matvec input has {} values, expected {cols}",
+                        x.len()
+                    );
+                }
+                let mut out = vec![[0.0f32; T]; rows];
+                crate::core::stage("ffn.matvec.tok", || {
+                    crate::core::for_each_row_mut(&mut out, |r, o| {
+                        let row = &w[r * cols..(r + 1) * cols];
+                        for (t, x) in xs.iter().enumerate() {
+                            o[t] = row.iter().zip(x.iter()).map(|(w, x)| w * x).sum();
+                        }
+                    });
+                });
+                Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
+            }
         }
     }
+}
+
+/// `out[r] = sum_j w[r,j] * x[j]` for exact f32 rows.
+fn exact_matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+    ensure!(
+        w.len() == rows * cols,
+        "nemochonk: exact projection has {} values, expected {rows}x{cols}",
+        w.len()
+    );
+    ensure!(
+        x.len() == cols,
+        "nemochonk: matvec input has {} values, expected {cols}",
+        x.len()
+    );
+    ensure!(
+        out.len() == rows,
+        "nemochonk: matvec output has {} slots, expected {rows}",
+        out.len()
+    );
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = w[r * cols..(r + 1) * cols]
+            .iter()
+            .zip(x)
+            .map(|(w, x)| w * x)
+            .sum();
+    }
+    Ok(())
 }
 
 /// Parallel row map.
