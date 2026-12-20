@@ -5,6 +5,7 @@ pub mod error;
 pub mod exl3;
 #[cfg(target_arch = "aarch64")]
 mod exl3_neon;
+pub mod formats;
 pub mod ggml;
 pub mod gguf;
 pub mod iq_grids;
@@ -21,6 +22,7 @@ pub use exl3::{
     Codebook, Exl3Tensor, decode_codeword, dequantize_linear, reconstruct_inner, tile_codeword,
     tile_row_major_index,
 };
+pub use formats::{FORMATS, FormatCaps, FormatKind, FormatSpec, GpuPath, IqCodebook, spec};
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{

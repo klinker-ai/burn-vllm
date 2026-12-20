@@ -43,158 +43,103 @@ pub enum GgmlType {
 }
 
 impl GgmlType {
-    /// Every [`GgmlType`] variant supported by this crate.
+    /// Number of variants, one per row of [`FORMATS`](crate::formats::FORMATS).
+    pub const COUNT: usize = 21;
+
+    /// Every [`GgmlType`] variant, in [`index`](Self::index) order.
     pub const ALL: &'static [Self] = &[
         Self::F32,
         Self::F16,
         Self::Q4_0,
-        Self::Q5_1,
         Self::Q8_0,
+        Self::Q5_1,
         Self::Q3K,
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
-        Self::Iq2Xxs,
-        Self::Iq2Xs,
-        Self::Iq3Xxs,
-        Self::Iq4Nl,
-        Self::Iq4Xs,
         Self::Iq3S,
+        Self::Iq3Xxs,
         Self::Iq2S,
         Self::Bf16,
         Self::Mxfp4,
         Self::Nvfp4,
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq4Nl,
         Self::Iq1S,
         Self::Iq1M,
         Self::Iq4Xs,
     ];
 
-    /// Decode a raw `ggml_type` u32 discriminant.
-    pub fn from_u32(v: u32) -> Result<Self, LayoutError> {
-        Ok(match v {
-            0 => Self::F32,
-            1 => Self::F16,
-            2 => Self::Q4_0,
-            7 => Self::Q5_1,
-            8 => Self::Q8_0,
-            11 => Self::Q3K,
-            12 => Self::Q4K,
-            13 => Self::Q5K,
-            14 => Self::Q6K,
-            16 => Self::Iq2Xxs,
-            17 => Self::Iq2Xs,
-            18 => Self::Iq3Xxs,
-            19 => Self::Iq1S,
-            20 => Self::Iq4Nl,
-            21 => Self::Iq3S,
-            22 => Self::Iq2S,
-            29 => Self::Iq1M,
-            23 => Self::Iq4Xs,
-            30 => Self::Bf16,
-            39 => Self::Mxfp4,
-            40 => Self::Nvfp4,
-            _ => return Err(LayoutError::UnsupportedGgmlType { raw: v }),
-        })
-    }
-
-    /// Encode this type as its raw `ggml_type` u32 discriminant.
-    pub const fn to_u32(self) -> u32 {
+    /// Dense index into [`FORMATS`](crate::formats::FORMATS).
+    ///
+    /// The one exhaustive per-format match left: everything else reads
+    /// [`spec`](crate::formats::spec). No `_` arm, so a new variant fails to
+    /// compile until it gets an index and a registry row.
+    pub const fn index(self) -> usize {
         match self {
             Self::F32 => 0,
             Self::F16 => 1,
             Self::Q4_0 => 2,
-            Self::Q5_1 => 7,
-            Self::Q8_0 => 8,
-            Self::Q3K => 11,
-            Self::Q4K => 12,
-            Self::Q5K => 13,
-            Self::Q6K => 14,
-            Self::Iq2Xxs => 16,
-            Self::Iq2Xs => 17,
-            Self::Iq3Xxs => 18,
-            Self::Iq1S => 19,
-            Self::Iq4Nl => 20,
-            Self::Iq3S => 21,
-            Self::Iq2S => 22,
-            Self::Iq1M => 29,
-            Self::Iq4Xs => 23,
-            Self::Bf16 => 30,
-            Self::Mxfp4 => 39,
-            Self::Nvfp4 => 40,
+            Self::Q8_0 => 3,
+            Self::Q5_1 => 4,
+            Self::Q3K => 5,
+            Self::Q4K => 6,
+            Self::Q5K => 7,
+            Self::Q6K => 8,
+            Self::Iq3S => 9,
+            Self::Iq3Xxs => 10,
+            Self::Iq2S => 11,
+            Self::Bf16 => 12,
+            Self::Mxfp4 => 13,
+            Self::Nvfp4 => 14,
+            Self::Iq2Xxs => 15,
+            Self::Iq2Xs => 16,
+            Self::Iq4Nl => 17,
+            Self::Iq1S => 18,
+            Self::Iq1M => 19,
+            Self::Iq4Xs => 20,
         }
+    }
+
+    /// Decode a raw `ggml_type` u32 discriminant.
+    pub fn from_u32(v: u32) -> Result<Self, LayoutError> {
+        crate::formats::from_gguf_id(v).ok_or(LayoutError::UnsupportedGgmlType { raw: v })
+    }
+
+    /// Encode this type as its raw `ggml_type` u32 discriminant.
+    pub fn to_u32(self) -> u32 {
+        crate::formats::spec(self).gguf_id
     }
 
     /// Canonical GGML type name.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::F32 => "F32",
-            Self::F16 => "F16",
-            Self::Q4_0 => "Q4_0",
-            Self::Q8_0 => "Q8_0",
-            Self::Q5_1 => "Q5_1",
-            Self::Q3K => "Q3_K",
-            Self::Q4K => "Q4_K",
-            Self::Q5K => "Q5_K",
-            Self::Q6K => "Q6_K",
-            Self::Iq3S => "IQ3_S",
-            Self::Iq3Xxs => "IQ3_XXS",
-            Self::Iq2S => "IQ2_S",
-            Self::Bf16 => "BF16",
-            Self::Mxfp4 => "MXFP4",
-            Self::Nvfp4 => "NVFP4",
-            Self::Iq2Xxs => "IQ2_XXS",
-            Self::Iq2Xs => "IQ2_XS",
-            Self::Iq4Nl => "IQ4_NL",
-            Self::Iq1S => "IQ1_S",
-            Self::Iq1M => "IQ1_M",
-            Self::Iq4Xs => "IQ4_XS",
-        }
+    pub fn as_str(self) -> &'static str {
+        crate::formats::spec(self).name
     }
 
     /// Block geometry `(block_size, type_size)`.
-    pub const fn layout(self) -> BlockLayout {
-        let (block_size, type_size) = match self {
-            Self::F32 => (1, 4),
-            Self::F16 | Self::Bf16 => (1, 2),
-            Self::Q4_0 => (32, 18),
-            Self::Q8_0 => (32, 34),
-            Self::Q5_1 => (32, 24),
-            Self::Q3K => (256, 110),
-            Self::Q4K => (256, 144),
-            Self::Q5K => (256, 176),
-            Self::Q6K => (256, 210),
-            Self::Iq3S => (256, 110),
-            Self::Iq3Xxs => (256, 98),
-            Self::Iq2S => (256, 82),
-            Self::Mxfp4 => (32, 17),
-            Self::Nvfp4 => (64, 36),
-            Self::Iq2Xxs => (256, 66),
-            Self::Iq2Xs => (256, 74),
-            Self::Iq4Nl => (32, 18),
-            Self::Iq1S => (256, 50),
-            Self::Iq1M => (256, 56),
-            Self::Iq4Xs => (256, 136),
-        };
+    pub fn layout(self) -> BlockLayout {
+        let s = crate::formats::spec(self);
         BlockLayout {
-            block_size,
-            type_size,
+            block_size: s.block_elems,
+            type_size: s.block_bytes,
         }
     }
 
     /// Number of scalar elements per block.
-    pub const fn block_size(self) -> usize {
-        self.layout().block_size
+    pub fn block_size(self) -> usize {
+        crate::formats::spec(self).block_elems
     }
 
     /// Encoded bytes per block.
-    pub const fn type_size(self) -> usize {
-        self.layout().type_size
+    pub fn type_size(self) -> usize {
+        crate::formats::spec(self).block_bytes
     }
 
     /// `(elements per block, bytes per block)` tuple.
-    pub const fn block(self) -> (usize, usize) {
-        let l = self.layout();
-        (l.block_size, l.type_size)
+    pub fn block(self) -> (usize, usize) {
+        let s = crate::formats::spec(self);
+        (s.block_elems, s.block_bytes)
     }
 
     /// Byte size of a row containing `elements` scalars, validating block alignment and overflow.
@@ -391,221 +336,244 @@ pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), LayoutEr
             actual_bytes: src.len(),
         });
     }
-    let (be, bb) = ty.block();
-    match ty {
-        GgmlType::F32 => {
-            for (o, c) in out.iter_mut().zip(src.as_chunks::<4>().0) {
-                *o = f32::from_le_bytes(*c);
-            }
+    let decode = crate::formats::spec(ty)
+        .decode
+        .ok_or(LayoutError::NoHostDecoder { ty })?;
+    decode(src, out);
+    Ok(())
+}
+
+/// Per-format host decoders, one block-aligned buffer at a time. The registry
+/// ([`FORMATS`](crate::formats::FORMATS)) points at these; each consumes exactly
+/// its registered block geometry.
+pub(crate) fn dq_f32(src: &[u8], out: &mut [f32]) {
+    for (o, c) in out.iter_mut().zip(src.as_chunks::<4>().0) {
+        *o = f32::from_le_bytes(*c);
+    }
+}
+
+pub(crate) fn dq_f16(src: &[u8], out: &mut [f32]) {
+    for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+        *o = f16::from_le_bytes(*c).to_f32();
+    }
+}
+
+pub(crate) fn dq_q8_0(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(34)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for j in 0..32 {
+            y[j] = d * (b[2 + j] as i8) as f32;
         }
-        GgmlType::F16 => {
-            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
-                *o = f16::from_le_bytes(*c).to_f32();
-            }
+    }
+}
+
+pub(crate) fn dq_q4_0(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(18)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for j in 0..16 {
+            let q = b[2 + j];
+            y[j] = d * ((q & 0xF) as i32 - 8) as f32;
+            y[j + 16] = d * ((q >> 4) as i32 - 8) as f32;
         }
-        GgmlType::Q8_0 => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                for j in 0..32 {
-                    y[j] = d * (b[2 + j] as i8) as f32;
-                }
-            }
+    }
+}
+
+pub(crate) fn dq_q5_1(src: &[u8], out: &mut [f32]) {
+    // ggml dequantize_row_q5_1: y[j] and y[j+16] come from the low and high
+    // nibbles of qs[j], with the fifth bit j and j+16 of qh, then `d*x + m`.
+    for (y, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(24)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        // ggml's block_q5_1 keeps a 32-bit high-bit word: bit j for
+        // the first 16 values, bit j+12 for the second 16, and m is
+        // -min, so dequantization ADDS it.
+        let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let qs = &b[8..24];
+        for j in 0..16 {
+            let lo = ((qs[j] & 0x0F) as u32) | (((qh >> j) & 1) << 4);
+            let hi = ((qs[j] >> 4) as u32) | (((qh >> (j + 12)) & 1) << 4);
+            y[j] = d * lo as f32 + m;
+            y[j + 16] = d * hi as f32 + m;
         }
-        GgmlType::Q4_0 => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                for j in 0..16 {
-                    let q = b[2 + j];
-                    y[j] = d * ((q & 0xF) as i32 - 8) as f32;
-                    y[j + 16] = d * ((q >> 4) as i32 - 8) as f32;
-                }
-            }
+    }
+}
+
+pub(crate) fn dq_mxfp4(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(17)) {
+        let d = e8m0_half(b[0]);
+        for j in 0..16 {
+            y[j] = d * MXFP4_VALUES[(b[1 + j] & 0xF) as usize];
+            y[j + 16] = d * MXFP4_VALUES[(b[1 + j] >> 4) as usize];
         }
-        GgmlType::Q5_1 => {
-            // ggml dequantize_row_q5_1: y[j] and y[j+16] come from the low and high
-            // nibbles of qs[j], with the fifth bit j and j+16 of qh, then `d*x + m`.
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
-                // ggml's block_q5_1 keeps a 32-bit high-bit word: bit j for
-                // the first 16 values, bit j+12 for the second 16, and m is
-                // -min, so dequantization ADDS it.
-                let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-                let qs = &b[8..24];
-                for j in 0..16 {
-                    let lo = ((qs[j] & 0x0F) as u32) | (((qh >> j) & 1) << 4);
-                    let hi = ((qs[j] >> 4) as u32) | (((qh >> (j + 12)) & 1) << 4);
-                    y[j] = d * lo as f32 + m;
-                    y[j + 16] = d * hi as f32 + m;
-                }
-            }
-        }
-        GgmlType::Mxfp4 => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = e8m0_half(b[0]);
-                for j in 0..16 {
-                    y[j] = d * MXFP4_VALUES[(b[1 + j] & 0xF) as usize];
-                    y[j + 16] = d * MXFP4_VALUES[(b[1 + j] >> 4) as usize];
-                }
-            }
-        }
-        GgmlType::Nvfp4 => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                for s in 0..4 {
-                    let d = ue4m3_half(b[s]);
-                    let qs = &b[4 + 8 * s..4 + 8 * s + 8];
-                    let ys = &mut y[16 * s..16 * s + 16];
-                    for j in 0..8 {
-                        ys[j] = d * MXFP4_VALUES[(qs[j] & 0xF) as usize];
-                        ys[j + 8] = d * MXFP4_VALUES[(qs[j] >> 4) as usize];
-                    }
-                }
-            }
-        }
-        GgmlType::Iq4Nl => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                for j in 0..16 {
-                    y[j] = d * KVALUES_IQ4NL[(b[2 + j] & 0xF) as usize] as f32;
-                    y[j + 16] = d * KVALUES_IQ4NL[(b[2 + j] >> 4) as usize] as f32;
-                }
-            }
-        }
-        GgmlType::Iq4Xs => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let scales_h = u16::from_le_bytes([b[2], b[3]]);
-                let scales_l = &b[4..8];
-                let qs = &b[8..136];
-                for ib in 0..8 {
-                    let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
-                        | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
-                    let dl = d * (ls - 32) as f32;
-                    for j in 0..16 {
-                        y[ib * 32 + j] =
-                            dl * KVALUES_IQ4NL[(qs[ib * 16 + j] & 0xF) as usize] as f32;
-                        y[ib * 32 + 16 + j] =
-                            dl * KVALUES_IQ4NL[(qs[ib * 16 + j] >> 4) as usize] as f32;
-                    }
-                }
-            }
-        }
-        GgmlType::Iq2Xxs => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq2xxs_block(b, y);
-            }
-        }
-        GgmlType::Iq2Xs => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq2xs_block(b, y);
-            }
-        }
-        GgmlType::Iq1S => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq1s_block(b, y);
-            }
-        }
-        GgmlType::Iq1M => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq1m_block(b, y);
-            }
-        }
-        GgmlType::Q5K => {
-            #[cfg(target_arch = "aarch64")]
-            {
-                dequant_q5k_neon(src, out);
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                dequant_q5k_scalar(src, out);
-            }
-        }
-        GgmlType::Q6K => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let ql = &b[0..128];
-                let qh = &b[128..192];
-                let sc = &b[192..208];
-                let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
-                for n in 0..2 {
-                    for l in 0..32 {
-                        let is = l / 16;
-                        let (ql, qh, sc) = (&ql[64 * n..], qh[32 * n + l], &sc[8 * n..]);
-                        let q1 = ((ql[l] & 0xF) | ((qh & 3) << 4)) as i32 - 32;
-                        let q2 = ((ql[l + 32] & 0xF) | (((qh >> 2) & 3) << 4)) as i32 - 32;
-                        let q3 = ((ql[l] >> 4) | (((qh >> 4) & 3) << 4)) as i32 - 32;
-                        let q4 = ((ql[l + 32] >> 4) | (((qh >> 6) & 3) << 4)) as i32 - 32;
-                        let y = &mut y[128 * n..];
-                        y[l] = d * (sc[is] as i8) as f32 * q1 as f32;
-                        y[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
-                        y[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
-                        y[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
-                    }
-                }
-            }
-        }
-        GgmlType::Bf16 => {
-            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
-                *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
-            }
-        }
-        GgmlType::Q4K => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
-                let scales = &b[4..16];
-                let qs = &b[16..144];
-                for s in 0..8 {
-                    let (sc, m) = scale_min_k4(s, scales);
-                    let (d1, m1) = (d * sc as f32, dmin * m as f32);
-                    let ql = &qs[32 * (s / 2)..];
-                    for l in 0..32 {
-                        let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
-                        y[s * 32 + l] = d1 * lo as f32 - m1;
-                    }
-                }
-            }
-        }
-        GgmlType::Q3K => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                let hm = &b[0..32];
-                let qs = &b[32..96];
-                let sc = &b[96..108];
-                let d = f16::from_le_bytes([b[108], b[109]]).to_f32();
-                for s in 0..8 {
-                    let (n, j) = (s / 4, s % 4);
-                    for half in 0..2 {
-                        let dl = d * q3k_scale(sc, s * 2 + half) as f32;
-                        for l in 0..16 {
-                            let li = half * 16 + l;
-                            let q = (qs[32 * n + li] >> (2 * j)) & 3;
-                            let hi = if hm[li] & (1 << (n * 4 + j)) != 0 {
-                                0
-                            } else {
-                                4
-                            };
-                            y[s * 32 + li] = dl * (q as i32 - hi) as f32;
-                        }
-                    }
-                }
-            }
-        }
-        GgmlType::Iq3S => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq3s_block(b, y);
-            }
-        }
-        GgmlType::Iq3Xxs => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq3xxs_block(b, y);
-            }
-        }
-        GgmlType::Iq2S => {
-            for (y, b) in out.chunks_exact_mut(be).zip(src.chunks_exact(bb)) {
-                iq2s_block(b, y);
+    }
+}
+
+pub(crate) fn dq_nvfp4(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(64).zip(src.chunks_exact(36)) {
+        for s in 0..4 {
+            let d = ue4m3_half(b[s]);
+            let qs = &b[4 + 8 * s..4 + 8 * s + 8];
+            let ys = &mut y[16 * s..16 * s + 16];
+            for j in 0..8 {
+                ys[j] = d * MXFP4_VALUES[(qs[j] & 0xF) as usize];
+                ys[j + 8] = d * MXFP4_VALUES[(qs[j] >> 4) as usize];
             }
         }
     }
-    Ok(())
+}
+
+pub(crate) fn dq_iq4nl(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(18)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        for j in 0..16 {
+            y[j] = d * KVALUES_IQ4NL[(b[2 + j] & 0xF) as usize] as f32;
+            y[j + 16] = d * KVALUES_IQ4NL[(b[2 + j] >> 4) as usize] as f32;
+        }
+    }
+}
+
+pub(crate) fn dq_iq4xs(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(136)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let scales_h = u16::from_le_bytes([b[2], b[3]]);
+        let scales_l = &b[4..8];
+        let qs = &b[8..136];
+        for ib in 0..8 {
+            let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) as i32
+                | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+            let dl = d * (ls - 32) as f32;
+            for j in 0..16 {
+                y[ib * 32 + j] = dl * KVALUES_IQ4NL[(qs[ib * 16 + j] & 0xF) as usize] as f32;
+                y[ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(qs[ib * 16 + j] >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
+pub(crate) fn dq_iq2xxs(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(66)) {
+        iq2xxs_block(b, y);
+    }
+}
+
+pub(crate) fn dq_iq2xs(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(74)) {
+        iq2xs_block(b, y);
+    }
+}
+
+pub(crate) fn dq_iq1s(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(50)) {
+        iq1s_block(b, y);
+    }
+}
+
+pub(crate) fn dq_iq1m(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(56)) {
+        iq1m_block(b, y);
+    }
+}
+
+pub(crate) fn dq_q5k(src: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dequant_q5k_neon(src, out);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dequant_q5k_scalar(src, out);
+    }
+}
+
+pub(crate) fn dq_q6k(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(210)) {
+        let ql = &b[0..128];
+        let qh = &b[128..192];
+        let sc = &b[192..208];
+        let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
+        for n in 0..2 {
+            for l in 0..32 {
+                let is = l / 16;
+                let (ql, qh, sc) = (&ql[64 * n..], qh[32 * n + l], &sc[8 * n..]);
+                let q1 = ((ql[l] & 0xF) | ((qh & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[l + 32] & 0xF) | (((qh >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[l] >> 4) | (((qh >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[l + 32] >> 4) | (((qh >> 6) & 3) << 4)) as i32 - 32;
+                let y = &mut y[128 * n..];
+                y[l] = d * (sc[is] as i8) as f32 * q1 as f32;
+                y[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
+                y[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
+                y[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
+            }
+        }
+    }
+}
+
+pub(crate) fn dq_bf16(src: &[u8], out: &mut [f32]) {
+    for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+        *o = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+    }
+}
+
+pub(crate) fn dq_q4k(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(144)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+        for s in 0..8 {
+            let (sc, m) = scale_min_k4(s, scales);
+            let (d1, m1) = (d * sc as f32, dmin * m as f32);
+            let ql = &qs[32 * (s / 2)..];
+            for l in 0..32 {
+                let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
+                y[s * 32 + l] = d1 * lo as f32 - m1;
+            }
+        }
+    }
+}
+
+pub(crate) fn dq_q3k(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(110)) {
+        let hm = &b[0..32];
+        let qs = &b[32..96];
+        let sc = &b[96..108];
+        let d = f16::from_le_bytes([b[108], b[109]]).to_f32();
+        for s in 0..8 {
+            let (n, j) = (s / 4, s % 4);
+            for half in 0..2 {
+                let dl = d * q3k_scale(sc, s * 2 + half) as f32;
+                for l in 0..16 {
+                    let li = half * 16 + l;
+                    let q = (qs[32 * n + li] >> (2 * j)) & 3;
+                    let hi = if hm[li] & (1 << (n * 4 + j)) != 0 {
+                        0
+                    } else {
+                        4
+                    };
+                    y[s * 32 + li] = dl * (q as i32 - hi) as f32;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn dq_iq3s(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(110)) {
+        iq3s_block(b, y);
+    }
+}
+
+pub(crate) fn dq_iq3xxs(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(98)) {
+        iq3xxs_block(b, y);
+    }
+}
+
+pub(crate) fn dq_iq2s(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(82)) {
+        iq2s_block(b, y);
+    }
 }
 
 /// Allocate and dequantize `numel` elements from `src` into a `Vec<f32>`.

@@ -68,6 +68,9 @@ pub enum LayoutError {
         expected_bytes: usize,
         actual_bytes: usize,
     },
+    NoHostDecoder {
+        ty: GgmlType,
+    },
 }
 
 impl fmt::Display for LayoutError {
@@ -99,6 +102,9 @@ impl fmt::Display for LayoutError {
                 f,
                 "ggml type {ty}: expected {expected_bytes} source bytes, got {actual_bytes}"
             ),
+            Self::NoHostDecoder { ty } => {
+                write!(f, "ggml type {ty}: no host f32 decoder registered")
+            }
         }
     }
 }
