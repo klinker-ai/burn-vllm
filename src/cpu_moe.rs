@@ -123,6 +123,116 @@ impl QuantX {
     }
 }
 
+/// A native single-row dot: one weight row against a Q8 activation.
+pub(crate) type DotFn = unsafe fn(&[u8], &QuantX) -> f32;
+
+/// A NEON entry point: it performs its own DotProd check and may decline.
+type NeonDotFn = fn(&[u8], &QuantX) -> Option<f32>;
+
+/// A portable arm over the exact f32 activation.
+type ScalarFn = fn(GgmlType, &[u8], &[f32]) -> f32;
+
+/// Materialise `(format, kernel)` rows into a table indexed by [`GgmlType::index`].
+const fn kernel_table<F: Copy, const N: usize>(default: F, rows: &[(GgmlType, F)]) -> [F; N] {
+    let mut table = [default; N];
+    let mut i = 0;
+    while i < rows.len() {
+        let (ty, kernel) = rows[i];
+        table[ty.index()] = kernel;
+        i += 1;
+    }
+    table
+}
+
+/// `true` if no cell was left at the default, i.e. every format has a row.
+const fn fully_populated<F: Copy>(table: &[Option<F>]) -> bool {
+    let mut i = 0;
+    while i < table.len() {
+        match table[i] {
+            Some(_) => {}
+            None => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+macro_rules! dot_entry {
+    ([]) => {
+        None
+    };
+    ([$kernel:expr]) => {
+        Some($kernel as _)
+    };
+}
+
+/// The CPU dot support matrix: one row per format, one column per backend.
+///
+/// A cell is `[kernel]`, or `[]` when that backend has no kernel for the format
+/// and falls back (to scalar for AVX2/NEON, to the portable path for DotProd).
+/// Every backend is a column of the same row, so adding a format forces a
+/// decision for each one instead of a forgotten `_` arm, and `[]` is a recorded
+/// fallback rather than an accident. Each column is materialised once into a
+/// `[Option<...>; GgmlType::COUNT]` table indexed by [`GgmlType::index`].
+macro_rules! dot_kernels {
+    ($($ty:ident => $scalar:tt, $avx2:tt, $neon:tt, $dotprod:tt;)*) => {
+        static SCALAR_DOTS: [Option<ScalarFn>; GgmlType::COUNT] = {
+            let table = kernel_table(None, &[$((GgmlType::$ty, dot_entry!($scalar))),*]);
+            // A new GgmlType variant without a row leaves a hole and fails the build.
+            assert!(fully_populated(&table));
+            table
+        };
+        #[cfg(target_arch = "x86_64")]
+        static AVX2_DOTS: [Option<DotFn>; GgmlType::COUNT] =
+            kernel_table(None, &[$((GgmlType::$ty, dot_entry!($avx2))),*]);
+        #[cfg(target_arch = "aarch64")]
+        static NEON_DOTS: [Option<NeonDotFn>; GgmlType::COUNT] =
+            kernel_table(None, &[$((GgmlType::$ty, dot_entry!($neon))),*]);
+        #[cfg(target_arch = "aarch64")]
+        static DOTPROD_DOTS: [Option<DotFn>; GgmlType::COUNT] =
+            kernel_table(None, &[$((GgmlType::$ty, dot_entry!($dotprod))),*]);
+    };
+}
+
+dot_kernels! {
+    F32    => [scalar_f32],           [],                     [],                         [];
+    F16    => [scalar_f16],           [],                     [],                         [];
+    Q4_0   => [scalar_dequant_row],   [avx2::dot_q4_0_q8],    [],                         [];
+    Q8_0   => [scalar_q8_0],          [avx2::dot_q8_0_q8],    [neon::dot_q8_0_q8],        [neon::dot_q8_0_q8_dotprod];
+    Q5_1   => [scalar_dequant_row],   [],                     [neon::dot_q5_1_q8],        [neon::dot_q5_1_q8_dotprod];
+    Q3K    => [scalar_dequant_row],   [avx2::dot_q3k_q8],     [neon::dot_q3k_q8],         [neon::dot_q3k_q8_dotprod];
+    Q4K    => [scalar_dequant_row],   [avx2::dot_q4k_q8],     [neon::dot_q4k_q8],         [neon::dot_q4k_q8_dotprod];
+    Q5K    => [scalar_q5k],           [avx2::dot_q5k_q8],     [neon::dot_q5k_q8],         [neon::dot_q5k_q8_dotprod];
+    Q6K    => [scalar_q6k],           [avx2::dot_q6k_q8],     [neon::dot_q6k_q8],         [neon::dot_q6k_q8_dotprod];
+    Iq3S   => [scalar_dequant_row],   [avx2::dot_iq3s_q8],    [neon::dot_iq3s_q8],        [neon::dot_iq3s_q8_dotprod];
+    Iq3Xxs => [scalar_dequant_row],   [avx2::dot_iq3xxs_q8],  [neon::dot_iq3xxs_q8],      [neon::dot_iq3xxs_q8_dotprod];
+    Iq2S   => [scalar_dequant_row],   [],                     [neon::dot_iq2s_q8],        [neon::dot_iq2s_q8_dotprod];
+    Bf16   => [scalar_dequant_row],   [],                     [],                         [];
+    Mxfp4  => [scalar_mxfp4],         [avx2::dot_mxfp4_q8],   [neon::dot_mxfp4_q8],       [neon::dot_mxfp4_q8_dotprod];
+    Nvfp4  => [scalar_dequant_row],   [],                     [neon::dot_nvfp4_q8],       [neon::dot_nvfp4_q8_dotprod];
+    Iq2Xxs => [scalar_dequant_row],   [],                     [neon::dot_iq2xxs_q8],      [neon::dot_iq2xxs_q8_dotprod];
+    Iq2Xs  => [scalar_dequant_row],   [],                     [neon::dot_iq2xs_q8],       [neon::dot_iq2xs_q8_dotprod];
+    Iq4Nl  => [scalar_dequant_row],   [avx2::dot_iq4nl_q8],   [neon::dot_iq4nl_q8],       [neon::dot_iq4nl_q8_dotprod];
+    Iq1S   => [scalar_dequant_block], [],                     [neon::dot_iq1s_q8],        [];
+    Iq1M   => [scalar_dequant_block], [],                     [neon::dot_iq1m_q8],        [];
+    Iq4Xs  => [scalar_dequant_block], [],                     [neon::dot_iq4xs_q8],       [];
+}
+
+/// Materialise one table per kernel family from a list of `(format, kernel)` rows.
+///
+/// The secondary NEON entry points (multi-token and GEMM rows) are not
+/// single-row backends, so they get their own short list instead of a column in
+/// `dot_kernels`; a format missing here is an explicit `None` in the table.
+#[cfg(target_arch = "aarch64")]
+macro_rules! kernel_tables {
+    ($($name:ident: $fty:ty { $($ty:ident => $kernel:expr),* $(,)? })*) => {
+        $(
+            pub(super) static $name: [Option<$fty>; GgmlType::COUNT] =
+                kernel_table(None, &[$((GgmlType::$ty, Some($kernel))),*]);
+        )*
+    };
+}
+
 /// Fast quantized dot product using Q8-quantized activation `qx` (with f32 fallback).
 #[inline]
 pub fn dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x_f32: &[f32]) -> f32 {
@@ -263,141 +373,134 @@ pub(crate) unsafe fn neon_quantize_into(x: &[f32], qs: &mut [i8], d: &mut [f32],
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn neon_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> Option<f32> {
     let _ = x;
-    match ty {
-        GgmlType::Mxfp4 => neon::dot_mxfp4_q8(src, qx),
-        GgmlType::Q5K => neon::dot_q5k_q8(src, qx),
-        GgmlType::Q6K => neon::dot_q6k_q8(src, qx),
-        GgmlType::Q4K => neon::dot_q4k_q8(src, qx),
-        GgmlType::Q3K => neon::dot_q3k_q8(src, qx),
-        GgmlType::Q8_0 => neon::dot_q8_0_q8(src, qx),
-        GgmlType::Q5_1 => neon::dot_q5_1_q8(src, qx),
-        GgmlType::Iq4Nl => neon::dot_iq4nl_q8(src, qx),
-        GgmlType::Iq1S => neon::dot_iq1s_q8(src, qx),
-        GgmlType::Iq1M => neon::dot_iq1m_q8(src, qx),
-        GgmlType::Iq4Xs => neon::dot_iq4xs_q8(src, qx),
-        GgmlType::Iq3S => neon::dot_iq3s_q8(src, qx),
-        GgmlType::Iq2S => neon::dot_iq2s_q8(src, qx),
-        GgmlType::Iq2Xxs => neon::dot_iq2xxs_q8(src, qx),
-        GgmlType::Iq2Xs => neon::dot_iq2xs_q8(src, qx),
-        GgmlType::Iq3Xxs => neon::dot_iq3xxs_q8(src, qx),
-        GgmlType::Nvfp4 => neon::dot_nvfp4_q8(src, qx),
-        _ => None,
+    NEON_DOTS[ty.index()]?(src, qx)
+}
+
+/// Whole-row dequant then f32 dot: the portable arm for every format without a
+/// dedicated scalar kernel.
+fn scalar_dequant_row(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut tmp = vec![0.0f32; x.len()];
+    crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
+    tmp.iter().zip(x).map(|(a, b)| a * b).sum()
+}
+
+/// Block-at-a-time dequant then f32 dot, keeping the per-block partial sums.
+fn scalar_dequant_block(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let (be, bb) = ty.block();
+    let mut w = vec![0.0f32; be];
+    let mut sum = 0.0f32;
+    for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(bb)) {
+        crate::quant::dequant(ty, b, &mut w).expect("validated row");
+        sum += w.iter().zip(xc).map(|(a, b)| a * b).sum::<f32>();
     }
+    sum
+}
+
+fn scalar_mxfp4(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(17)) {
+        let d = E8M0_LUT[b[0] as usize];
+        let mut s = 0.0f32;
+        for j in 0..16 {
+            s += MXFP4_VALUES[(b[1 + j] & 0xF) as usize] as f32 * xc[j]
+                + MXFP4_VALUES[(b[1 + j] >> 4) as usize] as f32 * xc[j + 16];
+        }
+        sum += d * s;
+    }
+    sum
+}
+
+fn scalar_q5k(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (xc, b) in x.chunks_exact(256).zip(src.chunks_exact(176)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        for s in 0..8 {
+            let (sc, m) = scale_min_k4(s, scales);
+            let (d1, m1) = (d * sc as f32, dmin * m as f32);
+            let ql = &qs[32 * (s / 2)..];
+            let xs = &xc[s * 32..(s + 1) * 32];
+            let mut sq = 0.0f32;
+            let mut sx = 0.0f32;
+            for l in 0..32 {
+                let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
+                let hi = ((qh[l] >> s) & 1) << 4;
+                sq += (lo | hi) as f32 * xs[l];
+                sx += xs[l];
+            }
+            sum += d1 * sq - m1 * sx;
+        }
+    }
+    sum
+}
+
+fn scalar_q6k(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (xc, b) in x.chunks_exact(256).zip(src.chunks_exact(210)) {
+        let ql = &b[0..128];
+        let qh = &b[128..192];
+        let sc = &b[192..208];
+        let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
+        let mut sb = 0.0f32;
+        for n in 0..2 {
+            let (ql, qh, sc, xn) = (&ql[64 * n..], &qh[32 * n..], &sc[8 * n..], &xc[128 * n..]);
+            for l in 0..32 {
+                let is = l / 16;
+                let qhv = qh[l];
+                let q1 = ((ql[l] & 0xF) | ((qhv & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[l + 32] & 0xF) | (((qhv >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[l] >> 4) | (((qhv >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[l + 32] >> 4) | (((qhv >> 6) & 3) << 4)) as i32 - 32;
+                sb += (sc[is] as i8) as f32 * (q1 as f32) * xn[l]
+                    + (sc[is + 2] as i8) as f32 * (q2 as f32) * xn[l + 32]
+                    + (sc[is + 4] as i8) as f32 * (q3 as f32) * xn[l + 64]
+                    + (sc[is + 6] as i8) as f32 * (q4 as f32) * xn[l + 96];
+            }
+        }
+        sum += d * sb;
+    }
+    sum
+}
+
+fn scalar_q8_0(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(34)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let mut s = 0.0f32;
+        for j in 0..32 {
+            s += (b[2 + j] as i8) as f32 * xc[j];
+        }
+        sum += d * s;
+    }
+    sum
+}
+
+fn scalar_f32(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (&xv, c) in x.iter().zip(src.chunks_exact(4)) {
+        sum += f32::from_le_bytes(c.try_into().unwrap()) * xv;
+    }
+    sum
+}
+
+fn scalar_f16(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (&xv, c) in x.iter().zip(src.chunks_exact(2)) {
+        sum += f16::from_le_bytes([c[0], c[1]]).to_f32() * xv;
+    }
+    sum
 }
 
 pub(crate) fn dot_scalar(ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     let (be, _bb) = ty.block();
     debug_assert_eq!(x.len() % be, 0);
-    let mut sum = 0.0f32;
-    match ty {
-        GgmlType::Iq1S | GgmlType::Iq1M | GgmlType::Iq4Xs => {
-            let mut w = vec![0.0f32; be];
-            for (xc, b) in x.chunks_exact(be).zip(src.chunks_exact(_bb)) {
-                crate::quant::dequant(ty, b, &mut w).expect("validated row");
-                sum += w.iter().zip(xc).map(|(a, b)| a * b).sum::<f32>();
-            }
-        }
-        GgmlType::Mxfp4 => {
-            for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(17)) {
-                let d = E8M0_LUT[b[0] as usize];
-                let mut s = 0.0f32;
-                for j in 0..16 {
-                    s += MXFP4_VALUES[(b[1 + j] & 0xF) as usize] as f32 * xc[j]
-                        + MXFP4_VALUES[(b[1 + j] >> 4) as usize] as f32 * xc[j + 16];
-                }
-                sum += d * s;
-            }
-        }
-        GgmlType::Q5K => {
-            for (xc, b) in x.chunks_exact(256).zip(src.chunks_exact(176)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
-                let scales = &b[4..16];
-                let qh = &b[16..48];
-                let qs = &b[48..176];
-                for s in 0..8 {
-                    let (sc, m) = scale_min_k4(s, scales);
-                    let (d1, m1) = (d * sc as f32, dmin * m as f32);
-                    let ql = &qs[32 * (s / 2)..];
-                    let xs = &xc[s * 32..(s + 1) * 32];
-                    let mut sq = 0.0f32;
-                    let mut sx = 0.0f32;
-                    for l in 0..32 {
-                        let lo = (ql[l] >> (4 * (s & 1))) & 0xF;
-                        let hi = ((qh[l] >> s) & 1) << 4;
-                        sq += (lo | hi) as f32 * xs[l];
-                        sx += xs[l];
-                    }
-                    sum += d1 * sq - m1 * sx;
-                }
-            }
-        }
-        GgmlType::Q6K => {
-            for (xc, b) in x.chunks_exact(256).zip(src.chunks_exact(210)) {
-                let ql = &b[0..128];
-                let qh = &b[128..192];
-                let sc = &b[192..208];
-                let d = f16::from_le_bytes([b[208], b[209]]).to_f32();
-                let mut sb = 0.0f32;
-                for n in 0..2 {
-                    let (ql, qh, sc, xn) =
-                        (&ql[64 * n..], &qh[32 * n..], &sc[8 * n..], &xc[128 * n..]);
-                    for l in 0..32 {
-                        let is = l / 16;
-                        let qhv = qh[l];
-                        let q1 = ((ql[l] & 0xF) | ((qhv & 3) << 4)) as i32 - 32;
-                        let q2 = ((ql[l + 32] & 0xF) | (((qhv >> 2) & 3) << 4)) as i32 - 32;
-                        let q3 = ((ql[l] >> 4) | (((qhv >> 4) & 3) << 4)) as i32 - 32;
-                        let q4 = ((ql[l + 32] >> 4) | (((qhv >> 6) & 3) << 4)) as i32 - 32;
-                        sb += (sc[is] as i8) as f32 * (q1 as f32) * xn[l]
-                            + (sc[is + 2] as i8) as f32 * (q2 as f32) * xn[l + 32]
-                            + (sc[is + 4] as i8) as f32 * (q3 as f32) * xn[l + 64]
-                            + (sc[is + 6] as i8) as f32 * (q4 as f32) * xn[l + 96];
-                    }
-                }
-                sum += d * sb;
-            }
-        }
-        GgmlType::Q8_0 => {
-            for (xc, b) in x.chunks_exact(32).zip(src.chunks_exact(34)) {
-                let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
-                let mut s = 0.0f32;
-                for j in 0..32 {
-                    s += (b[2 + j] as i8) as f32 * xc[j];
-                }
-                sum += d * s;
-            }
-        }
-        GgmlType::F32 => {
-            for (&xv, c) in x.iter().zip(src.chunks_exact(4)) {
-                sum += f32::from_le_bytes(c.try_into().unwrap()) * xv;
-            }
-        }
-        GgmlType::F16 => {
-            for (&xv, c) in x.iter().zip(src.chunks_exact(2)) {
-                sum += f16::from_le_bytes([c[0], c[1]]).to_f32() * xv;
-            }
-        }
-        // Remaining formats (BF16, IQ*): dequantize the row, then plain f32 dot.
-        GgmlType::Bf16 | GgmlType::Iq3S | GgmlType::Iq3Xxs | GgmlType::Iq2S => {
-            let mut tmp = vec![0.0f32; x.len()];
-            crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
-            sum = tmp.iter().zip(x).map(|(a, b)| a * b).sum();
-        }
-        GgmlType::Q4K
-        | GgmlType::Q4_0
-        | GgmlType::Q3K
-        | GgmlType::Q5_1
-        | GgmlType::Nvfp4
-        | GgmlType::Iq2Xxs
-        | GgmlType::Iq2Xs
-        | GgmlType::Iq4Nl => {
-            let mut tmp = vec![0.0f32; x.len()];
-            crate::quant::dequant(ty, src, &mut tmp).expect("validated row buffer");
-            sum = tmp.iter().zip(x).map(|(a, b)| a * b).sum();
-        }
+    match SCALAR_DOTS[ty.index()] {
+        Some(kernel) => kernel(ty, src, x),
+        None => scalar_dequant_row(ty, src, x),
     }
-    sum
 }
 
 /// Exact dequant-then-dot against a Q8_K activation: each weight block is
@@ -1665,18 +1768,10 @@ pub fn run_experts_cpu(
 /// Entry points used by `crate::vec::Avx2`. Kept here so the private kernels stay private.
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn avx2_dot_q8(ty: GgmlType, src: &[u8], qx: &QuantX, x: &[f32]) -> f32 {
-    match ty {
-        GgmlType::Q4_0 => avx2::dot_q4_0_q8(src, qx),
-        GgmlType::Iq4Nl => avx2::dot_iq4nl_q8(src, qx),
-        GgmlType::Mxfp4 => avx2::dot_mxfp4_q8(src, qx),
-        GgmlType::Q5K => avx2::dot_q5k_q8(src, qx),
-        GgmlType::Q6K => avx2::dot_q6k_q8(src, qx),
-        GgmlType::Q4K => avx2::dot_q4k_q8(src, qx),
-        GgmlType::Q3K => avx2::dot_q3k_q8(src, qx),
-        GgmlType::Q8_0 => avx2::dot_q8_0_q8(src, qx),
-        GgmlType::Iq3S => avx2::dot_iq3s_q8(src, qx),
-        GgmlType::Iq3Xxs => avx2::dot_iq3xxs_q8(src, qx),
-        _ => dot_scalar(ty, src, x),
+    match AVX2_DOTS[ty.index()] {
+        // SAFETY: the caller guarantees an AVX2+FMA+F16C host and valid buffers.
+        Some(kernel) => unsafe { kernel(src, qx) },
+        None => dot_scalar(ty, src, x),
     }
 }
 
@@ -1924,23 +2019,7 @@ pub(crate) mod neon {
         if !dotprod_available() {
             return None;
         }
-        Some(match ty {
-            GgmlType::Mxfp4 => dot_mxfp4_q8_dotprod,
-            GgmlType::Q5K => dot_q5k_q8_dotprod,
-            GgmlType::Q6K => dot_q6k_q8_dotprod,
-            GgmlType::Q4K => dot_q4k_q8_dotprod,
-            GgmlType::Q3K => dot_q3k_q8_dotprod,
-            GgmlType::Q8_0 => dot_q8_0_q8_dotprod,
-            GgmlType::Q5_1 => dot_q5_1_q8_dotprod,
-            GgmlType::Iq4Nl => dot_iq4nl_q8_dotprod,
-            GgmlType::Iq3S => dot_iq3s_q8_dotprod,
-            GgmlType::Iq2S => dot_iq2s_q8_dotprod,
-            GgmlType::Iq2Xxs => dot_iq2xxs_q8_dotprod,
-            GgmlType::Iq2Xs => dot_iq2xs_q8_dotprod,
-            GgmlType::Iq3Xxs => dot_iq3xxs_q8_dotprod,
-            GgmlType::Nvfp4 => dot_nvfp4_q8_dotprod,
-            _ => return None,
-        })
+        DOTPROD_DOTS[ty.index()]
     }
 
     /// Two-row MMLA dot: one activation load feeds two weight rows. SMMLA's
@@ -3680,6 +3759,51 @@ pub(crate) mod neon {
         *AVAILABLE.get_or_init(|| is_aarch64_feature_detected!("dotprod"))
     }
 
+    /// Four-token dot kernel (see [`dot_q8_multi4`]).
+    type Multi4Fn = unsafe fn(&[u8], &[&QuantX; 4], *mut f32, usize);
+    /// Eight-token dot kernel (see [`dot_q8_multi8`]).
+    type Multi8Fn = unsafe fn(&[u8], &[&QuantX; 8], *mut f32, usize);
+    /// Sixteen-token dot kernel (see [`dot_q8_multi16`]).
+    type Multi16Fn = unsafe fn(&[u8], &[&QuantX; 16], *mut f32, usize);
+    /// Any-token dot kernel (see [`dot_q8_multi`]).
+    type MultiFn = unsafe fn(&[u8], &[QuantX], &mut [f32], usize);
+    /// One row of a Q8_K GEMM (see [`neon_gemm_row`]).
+    type GemmRowFn = unsafe fn(&[u8], &Q8K) -> f32;
+    /// Token-blocked rows of a Q8_K GEMM (see [`neon_gemm_rows`]).
+    type GemmRowsFn = unsafe fn(&[u8], &[Q8K]) -> Vec<f32>;
+
+    kernel_tables! {
+        MULTI4_DOTS: Multi4Fn {
+            Iq2S => dot_iq2s_q8_multi::<4>,
+            Iq3Xxs => dot_iq3xxs_q8_multi::<4>,
+            Iq3S => dot_iq3s_q8_multi::<4>,
+            Iq4Nl => dot_iq4nl_q8_multi4,
+        }
+        MULTI8_DOTS: Multi8Fn {
+            Iq2S => dot_iq2s_q8_multi::<8>,
+            Iq3Xxs => dot_iq3xxs_q8_multi::<8>,
+            Iq3S => dot_iq3s_q8_multi::<8>,
+        }
+        MULTI16_DOTS: Multi16Fn {
+            // IQ2_S is fastest at 8 tokens (16 costs 10%), so it keeps the two-8 fallback.
+            Iq3Xxs => dot_iq3xxs_q8_multi::<16>,
+            Iq3S => dot_iq3s_q8_multi::<16>,
+        }
+        MULTI_DOTS: MultiFn {
+            Iq4Xs => dot_iq4xs_q8_multi,
+        }
+        GEMM_ROW_DOTS: GemmRowFn {
+            Q4K => gemm_row_q4k,
+            Q5K => gemm_row_q5k,
+            Q6K => gemm_row_q6k,
+        }
+        GEMM_ROWS_DOTS: GemmRowsFn {
+            Q4K => gemm_rows_q4k,
+            Q5K => gemm_rows_q5k,
+            Q6K => gemm_rows_q6k,
+        }
+    }
+
     /// Q6_K superblocks against our per-32 Q8 activations. `None` means DotProd is absent
     /// and the caller should fall back to `dot_scalar`.
     pub fn dot_q6k_q8(src: &[u8], qx: &QuantX) -> Option<f32> {
@@ -3798,7 +3922,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_mxfp4_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_mxfp4_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nb = qx.qs.len() / 32;
             debug_assert!(src.len() >= nb * 17);
@@ -3856,7 +3980,7 @@ pub(crate) mod neon {
     /// that order (rather than a per-group f32 scale) is what makes the result
     /// bit-identical to llama.cpp.
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_iq2s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_iq2s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ2S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
@@ -3909,7 +4033,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_iq2xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_iq2xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ2XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
@@ -3946,7 +4070,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_iq2xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_iq2xs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ2XS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
@@ -4021,7 +4145,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_iq3s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_iq3s_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ3S_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
@@ -4056,7 +4180,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_iq3xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_iq3xxs_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         use lm_loader::iq_grids::IQ3XXS_GRID;
         unsafe {
             let nsb = qx.d.len() / 8;
@@ -4094,7 +4218,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_iq4nl_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_iq4nl_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nb = qx.qs.len() / 32;
             debug_assert!(src.len() >= nb * 18);
@@ -4120,7 +4244,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_nvfp4_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_nvfp4_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nb = qx.qs.len() / 64;
             debug_assert!(src.len() >= nb * 36);
@@ -4153,7 +4277,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q5_1_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_q5_1_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nb = qx.qs.len() / 32;
             debug_assert!(src.len() >= nb * 24);
@@ -4216,7 +4340,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q8_0_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_q8_0_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nb = qx.qs.len() / 32;
             debug_assert!(src.len() >= nb * 34);
@@ -4245,7 +4369,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q5k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_q5k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nsb = qx.qs.len() / 256;
             debug_assert!(src.len() >= nsb * 176);
@@ -4296,7 +4420,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q3k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_q3k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nsb = qx.qs.len() / 256;
             debug_assert!(src.len() >= nsb * 110);
@@ -4344,7 +4468,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q4k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_q4k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 144);
@@ -4400,7 +4524,7 @@ pub(crate) mod neon {
     }
 
     #[target_feature(enable = "dotprod")]
-    unsafe fn dot_q6k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
+    pub(super) unsafe fn dot_q6k_q8_dotprod(src: &[u8], qx: &QuantX) -> f32 {
         unsafe {
             let nsb = qx.d.len() / 8;
             debug_assert!(src.len() >= nsb * 210);
@@ -5186,10 +5310,11 @@ pub fn dot_q8_multi(
 ) {
     let n = qxs.len();
     #[cfg(target_arch = "aarch64")]
-    if ty == GgmlType::Iq4Xs && neon::dotprod_available() {
-        // SAFETY: the runtime check above confirmed DotProd support.
-        unsafe { neon::dot_iq4xs_q8_multi(src, qxs, out, stride) };
-        return;
+    if neon::dotprod_available() {
+        if let Some(kernel) = neon::MULTI_DOTS[ty.index()] {
+            unsafe { kernel(src, qxs, out, stride) };
+            return;
+        }
     }
     let cols = xs.len() / n.max(1);
     for ti in 0..n {
@@ -5309,14 +5434,8 @@ pub(crate) fn neon_gemm_row(ty: GgmlType, w: &[u8], q8: &Q8K) -> Option<f32> {
     if !neon::dotprod_available() {
         return None;
     }
-    Some(unsafe {
-        match ty {
-            GgmlType::Q4K => neon::gemm_row_q4k(w, q8),
-            GgmlType::Q5K => neon::gemm_row_q5k(w, q8),
-            GgmlType::Q6K => neon::gemm_row_q6k(w, q8),
-            _ => return None,
-        }
-    })
+    let kernel = neon::GEMM_ROW_DOTS[ty.index()]?;
+    Some(unsafe { kernel(w, q8) })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -5330,14 +5449,8 @@ pub(crate) fn neon_gemm_rows(ty: GgmlType, w: &[u8], ys: &[Q8K]) -> Option<Vec<f
     if !neon::dotprod_available() {
         return None;
     }
-    Some(unsafe {
-        match ty {
-            GgmlType::Q4K => neon::gemm_rows_q4k(w, ys),
-            GgmlType::Q5K => neon::gemm_rows_q5k(w, ys),
-            GgmlType::Q6K => neon::gemm_rows_q6k(w, ys),
-            _ => return None,
-        }
-    })
+    let kernel = neon::GEMM_ROWS_DOTS[ty.index()]?;
+    Some(unsafe { kernel(w, ys) })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -5473,24 +5586,9 @@ pub unsafe fn dot_q8_multi4(
 ) {
     #[cfg(target_arch = "aarch64")]
     if neon::dotprod_available() {
-        match ty {
-            GgmlType::Iq2S => {
-                unsafe { neon::dot_iq2s_q8_multi::<4>(src, qxs, out, stride) };
-                return;
-            }
-            GgmlType::Iq3Xxs => {
-                unsafe { neon::dot_iq3xxs_q8_multi::<4>(src, qxs, out, stride) };
-                return;
-            }
-            GgmlType::Iq3S => {
-                unsafe { neon::dot_iq3s_q8_multi::<4>(src, qxs, out, stride) };
-                return;
-            }
-            GgmlType::Iq4Nl => {
-                unsafe { neon::dot_iq4nl_q8_multi4(src, qxs, out, stride) };
-                return;
-            }
-            _ => {}
+        if let Some(kernel) = neon::MULTI4_DOTS[ty.index()] {
+            unsafe { kernel(src, qxs, out, stride) };
+            return;
         }
     }
     let cols = xs.len() / 4;
@@ -5517,20 +5615,9 @@ pub unsafe fn dot_q8_multi8(
 ) {
     #[cfg(target_arch = "aarch64")]
     if neon::dotprod_available() {
-        match ty {
-            GgmlType::Iq2S => {
-                unsafe { neon::dot_iq2s_q8_multi::<8>(src, qxs, out, stride) };
-                return;
-            }
-            GgmlType::Iq3Xxs => {
-                unsafe { neon::dot_iq3xxs_q8_multi::<8>(src, qxs, out, stride) };
-                return;
-            }
-            GgmlType::Iq3S => {
-                unsafe { neon::dot_iq3s_q8_multi::<8>(src, qxs, out, stride) };
-                return;
-            }
-            _ => {}
+        if let Some(kernel) = neon::MULTI8_DOTS[ty.index()] {
+            unsafe { kernel(src, qxs, out, stride) };
+            return;
         }
     }
     let cols = xs.len() / 8;
@@ -5558,18 +5645,9 @@ pub unsafe fn dot_q8_multi16(
 ) {
     #[cfg(target_arch = "aarch64")]
     if neon::dotprod_available() {
-        match ty {
-            // IQ2_S is fastest at 8 tokens (16 costs 10%), so it uses the
-            // two-8 fallback below.
-            GgmlType::Iq3Xxs => {
-                unsafe { neon::dot_iq3xxs_q8_multi::<16>(src, qxs, out, stride) };
-                return;
-            }
-            GgmlType::Iq3S => {
-                unsafe { neon::dot_iq3s_q8_multi::<16>(src, qxs, out, stride) };
-                return;
-            }
-            _ => {}
+        if let Some(kernel) = neon::MULTI16_DOTS[ty.index()] {
+            unsafe { kernel(src, qxs, out, stride) };
+            return;
         }
     }
     let cols = xs.len() / 16;
