@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Independent reference implementation of the DeepSeek-V4.1 PLE/Engram row
+hash, written from the algorithm description for fixture generation.
+
+Provenance: this file was written from the published algorithm description
+(rolling XOR-multiply-prime-mod N-gram hashing over a causal token window,
+per-head modulo bucketing with per-head offsets) and the donor GGUF header
+parameters. It shares no code with any external implementation. The
+bit-exact arithmetic is dictated by the format itself. See README.md.
+
+Usage: python3 gen_vectors.py <tools/engram dir>
+Reads params.json, writes token_map_synthetic.bin + vectors.json +
+vectors_generated.rs. The donor token_map is NOT read or committed (see
+README.md); the fixtures use a small synthetic stand-in generated here.
+"""
+import json
+import struct
+import sys
+import os
+
+MASK = (1 << 64) - 1
+DEAD = -1
+NGRAM = 4
+HEADS = 8
+COLS = (NGRAM - 1) * HEADS
+
+SYNTH_VOCAB = 1024
+SYNTH_DEAD_ID = 777
+
+
+def synthetic_token_map():
+    """Small deterministic stand-in for the donor token_map.
+
+    The donor map (129280 i32s of tokenizer data extracted from the
+    checkpoint header) is not committed - CONTRIBUTING.md bars committing
+    tokenizers/model data, and the env-gated tests read it from the GGUF
+    header KV at runtime instead. This fixture exercises the same paths:
+    in-range ids map to canonical ids, SYNTH_DEAD_ID maps to DEAD like an
+    unused donor token, and out-of-range ids stay dead via the length check.
+    """
+    m = [(t * 1103515245 + 12345) % 65536 for t in range(SYNTH_VOCAB)]
+    m[SYNTH_DEAD_ID] = DEAD
+    return m
+
+
+def scramble(row, offset, prime, seed, slot, col):
+    """Deterministic within-bucket row scrambler (SplitMix64 finalizer)."""
+    r = (row - offset) & MASK
+    salt = (seed * 64 + slot * 24 + col + 1) & MASK
+    x = (r + 0x9E3779B97F4A7C15 * salt) & MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & MASK
+    x ^= x >> 31
+    return offset + (x % prime)
+
+
+def row_ids(token_ids, token_map, pad, multipliers, offsets, primes,
+            shuffled=False, seed=42, slot=0):
+    """Row IDs for the causal N-gram window ending at the last token.
+
+    The window walks backwards from the most recent token; any dead
+    (out-of-vocabulary) token pads the window from that position onward.
+    The rolling accumulator XORs token*multiplier products; after each
+    order, every head buckets the accumulator into its own prime-sized
+    range shifted by its offset.
+    """
+    def canon(t):
+        return token_map[t] if 0 <= t < len(token_map) else DEAD
+
+    window = []
+    dead = len(token_ids) == 0
+    for shift in range(NGRAM):
+        idx = len(token_ids) - 1 - shift
+        c = DEAD if idx < 0 else canon(token_ids[idx])
+        dead = dead or c == DEAD
+        window.append(pad if dead else c)
+
+    rows = [0] * COLS
+    acc = (window[0] * multipliers[0]) & MASK
+    for order in range(1, NGRAM):
+        acc = (acc ^ ((window[order] * multipliers[order]) & MASK)) & MASK
+        for h in range(HEADS):
+            col = (order - 1) * HEADS + h
+            row = acc % primes[col] + offsets[col]
+            if shuffled:
+                row = scramble(row, offsets[col], primes[col], seed, slot, col)
+            rows[col] = row
+    return rows
+
+
+def main():
+    d = sys.argv[1]
+    params = json.load(open(os.path.join(d, 'params.json')))
+    token_map = synthetic_token_map()
+    with open(os.path.join(d, 'token_map_synthetic.bin'), 'wb') as f:
+        f.write(struct.pack('<%di' % len(token_map), *token_map))
+
+    mult = params['deepseek41.ple.layer_multipliers'][:4]
+    offs = params['deepseek41.ple.head_offsets'][:24]
+    primes = params['deepseek41.ple.head_vocab_sizes'][:24]
+    pad = params['deepseek41.engram.pad_token_id']
+
+    cases = [
+        ('demo_suffix', [10 + (b % 64) for b in b'attribute-specifier-sequence'], False, 42, 0),
+        ('single_token', [5], False, 42, 0),
+        ('empty', [], False, 42, 0),
+        ('out_of_range', [200000, 7, 3], False, 42, 0),
+        ('negative', [-1, 4], False, 42, 0),
+        ('dead_entry', [SYNTH_DEAD_ID, 5], False, 42, 0),
+        ('long_window', [100, 200, 300, 400, 500, 600, 700, 800, 900], False, 42, 0),
+        ('shuffled_control', [10 + (b % 64) for b in b'attribute-specifier-sequence'], True, 42, 0),
+        ('shuffled_slot3', [11, 22, 33], True, 7, 3),
+    ]
+
+    vectors = []
+    for name, ids, shuffled, seed, slot in cases:
+        rows = row_ids(ids, token_map, pad, mult, offs, primes,
+                       shuffled=shuffled, seed=seed, slot=slot)
+        vectors.append({'name': name, 'ids': ids, 'shuffled': shuffled,
+                        'seed': seed, 'slot': slot, 'rows': rows})
+
+    with open(os.path.join(d, 'vectors.json'), 'w') as f:
+        json.dump(vectors, f, indent=1)
+
+    with open(os.path.join(d, 'vectors_generated.rs'), 'w') as f:
+        f.write('// Generated by gen_vectors.py from the independent reference.\n')
+        f.write('pub struct Vec { pub name: &\'static str, pub ids: &\'static [i64], '
+                'pub shuffled: bool, pub seed: u64, pub slot: u64, pub rows: [u64; 24] }\n')
+        f.write('pub static VECTORS: &[Vec] = &[\n')
+        for v in vectors:
+            ids = ', '.join('%di64' % i for i in v['ids'])
+            rows = ', '.join('%du64' % r for r in v['rows'])
+            f.write('    Vec { name: "%s", ids: &[%s], shuffled: %s, seed: %du64, '
+                    'slot: %du64, rows: [%s] },\n'
+                    % (v['name'], ids, 'true' if v['shuffled'] else 'false',
+                       v['seed'], v['slot'], rows))
+        f.write('];\n')
+    print('generated %d vectors' % len(vectors))
+
+
+if __name__ == '__main__':
+    main()
