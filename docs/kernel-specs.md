@@ -575,3 +575,33 @@ dequantize-then-dot `Exact` mode).
 - `T % 8 != 0` or `R % 8 != 0` with Q6_K: the per-row kernel covers the whole call and
   must stay within the tail-grouping band above.
 - The tile is used only when `R % 8 == 0`, so it never reads rows past `R`.
+
+## 12. Adding a quant format (checklist)
+
+The registry in `crates/model-loader/src/formats.rs` is the single source of
+format metadata. Adding a format is one row plus the kernels you actually
+implement; every other site derives from the row or fails visibly.
+
+1. **Registry row** (`formats.rs`): `GgmlType` variant, `name`, `gguf_id`,
+   `block_elems`/`block_bytes` (`layout`), `decode` (host dequant fn),
+   `codebook` if the format carries one, `gpu: GpuPath` (`Native(kernel id)`
+   only if a CubeCL kernel exists, else `DequantF32`), `caps` (`CPU_DOT`,
+   `CPU_TILE`, `FUSED_MOE` as they really are - do not set aspirational bits).
+   The completeness test fails the build if `FORMATS` and the enum disagree.
+2. **CPU kernels** (`src/cpu_moe.rs`): add the format to the `dot_kernels!`
+   support matrix with one cell per backend - `[kernel]` where a kernel exists,
+   `[]` as a recorded fallback. The scalar column must be fully populated.
+   Multi-token/GEMM tables have their own explicit rows.
+3. **GPU kernel** (`src/kernels.rs`, `src/gpu.rs`, `src/quant.rs::repack`):
+   only if `GpuPath::Native(id)` - add the comptime `decode` branch, the
+   rows-per-plane class, and the `repack` arm. A format without a kernel keeps
+   `DequantF32` and works correctly (slower, and visible in the startup report).
+4. **Numerics contract**: a new kernel changes arithmetic - add the golden
+   tests and the contract section here (reduction order, tolerance, negative
+   controls) before merging.
+5. **Per-model ports**: query `spec(ty).caps` instead of a local match when a
+   model gains a fast path; generic dequant fallbacks need nothing.
+
+Everything else - GGUF ids, validation, host dequant dispatch, codebook
+ownership, the startup `quant:` report - is derived. A format that compiles but
+runs a fallback is visible, not silent.
