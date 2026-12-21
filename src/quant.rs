@@ -12,12 +12,14 @@
 //! - `Q3_K`:  w0 = raw 110-byte superblocks padded to 112 bytes (28 words), w1 unused.
 //! - `IQ3_S`: w0 = raw 110-byte superblocks padded to 112 bytes (28 words), w1 = codebook.
 //! - `IQ2_S`: w0 = raw 82-byte superblocks padded to 84 bytes (21 words), w1 = codebook.
-//! - `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`: host-dequantized into F32 words like `Q5_1`.
+//! - Every format the registry marks [`GpuPath::DequantF32`]: host-dequantized into
+//!   F32 words (the `Q5_1` layout).
 
 use half::f16;
-use lm_loader::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
-pub use lm_loader::{GgmlType, dequant, ksign, q3k_scale};
+use lm_loader::formats::{FormatCaps, GpuPath, IqCodebook, spec};
+pub use lm_loader::{GgmlType, ksign, q3k_scale};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // These two GGML helpers moved into model-loader but are private there. The
 // NEON IQ4_NL/NVFP4 kernels need them locally; keep the values in sync.
@@ -38,53 +40,60 @@ pub(crate) fn ue4m3_half(e: u8) -> f32 {
     raw * 0.5
 }
 
+/// What the GPU does with a format's payload.
+///
+/// This is the registry's [`GpuPath`] made nameable: `Native(id)` runs the GPU
+/// kernel with that id, `DequantF32` host-dequantizes into f32 words and reuses
+/// the F32 kernel. `gpu_fmt` collapses both to a kernel id, but a deopt is
+/// greppable here as `DequantF32` instead of hiding in a `fmt::F32` arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuFmt {
+    /// A dedicated GPU repack/kernel exists for this format.
+    Native(u32),
+    /// No dedicated GPU kernel: the host dequantizes into f32 words.
+    DequantF32,
+}
+
+impl GpuFmt {
+    /// The path the registry records for `ty`.
+    pub fn of(ty: GgmlType) -> Self {
+        match spec(ty).gpu {
+            GpuPath::Native(id) => Self::Native(id),
+            GpuPath::DequantF32 => Self::DequantF32,
+        }
+    }
+
+    /// The comptime format id the CubeCL kernels dispatch on.
+    pub fn kernel_id(self) -> u32 {
+        match self {
+            Self::Native(id) => id,
+            Self::DequantF32 => fmt::F32,
+        }
+    }
+
+    /// Short name for the startup format report.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native(_) => "native",
+            Self::DequantF32 => "dequant-f32",
+        }
+    }
+}
+
 /// The comptime format id the CubeCL kernels dispatch on.
 pub fn gpu_fmt(ty: GgmlType) -> u32 {
-    match ty {
-        GgmlType::F32 => fmt::F32,
-        GgmlType::F16 => fmt::F16,
-        GgmlType::Q4_0 => fmt::Q4_0,
-        GgmlType::Iq4Nl => fmt::IQ4_NL,
-        // Host-dequantized into F32 words by `repack`; no dedicated GPU kernel.
-        GgmlType::Q5_1
-        | GgmlType::Nvfp4
-        | GgmlType::Iq2Xxs
-        | GgmlType::Iq2Xs
-        | GgmlType::Iq1S
-        | GgmlType::Iq1M
-        | GgmlType::Iq4Xs => fmt::F32,
-        GgmlType::Q8_0 => fmt::Q8_0,
-        GgmlType::Mxfp4 => fmt::MXFP4,
-        GgmlType::Q5K => fmt::Q5K,
-        GgmlType::Q6K => fmt::Q6K,
-        GgmlType::Bf16 => fmt::BF16,
-        GgmlType::Q4K => fmt::Q4K,
-        GgmlType::Q3K => fmt::Q3K,
-        GgmlType::Iq3S => fmt::IQ3S,
-        GgmlType::Iq3Xxs => fmt::IQ3XXS,
-        GgmlType::Iq2S => fmt::IQ2S,
-    }
+    GpuFmt::of(ty).kernel_id()
 }
 
 /// Whether the GPU layout keeps a per-tensor codebook in w1 (not poolable per expert).
 #[allow(dead_code)]
 pub fn has_codebook(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Iq3S | GgmlType::Iq3Xxs | GgmlType::Iq2S)
+    spec(ty).codebook.is_some()
 }
 
 /// The per-tensor codebook (GPU w1 contents) of a codebook format.
 pub fn codebook(ty: GgmlType) -> Option<Vec<u32>> {
-    match ty {
-        GgmlType::Iq3S => Some(IQ3S_GRID.to_vec()),
-        GgmlType::Iq3Xxs => Some(IQ3XXS_GRID.to_vec()),
-        GgmlType::Iq2S => Some(
-            IQ2S_GRID
-                .iter()
-                .flat_map(|g| [*g as u32, (*g >> 32) as u32])
-                .collect(),
-        ),
-        _ => None,
-    }
+    spec(ty).codebook.map(IqCodebook::to_u32_words)
 }
 
 /// Kernel format ids.
@@ -105,6 +114,9 @@ pub mod fmt {
     pub const F16: u32 = 13;
 
     /// Whether `w1` stores per-32-block scales (pooled per expert slot, concatenated on fuse).
+    ///
+    /// Scale packing is a kernel-side layout the registry does not describe, so
+    /// it stays here next to [`w1_words`] and [`scale_block_align`].
     pub fn has_per_block_w1(f: u32) -> bool {
         matches!(f, Q8_0 | MXFP4 | Q4_0 | IQ4_NL)
     }
@@ -119,6 +131,12 @@ pub mod fmt {
     }
 
     /// u32 words of w0 per 32-element block (K-quants: per 256-element superblock).
+    ///
+    /// How a block is split between `w0` and `w1` is the kernel's layout, not
+    /// registry metadata: the registry knows the block geometry but not that
+    /// Q8_0/Q4_0/IQ4_NL/MXFP4 move the scale to `w1` or that F16 packs two
+    /// elements per word. [`super::tests::every_registered_gpu_format_has_a_layout`]
+    /// keeps this table in step with the registry.
     pub fn w0_words(f: u32, numel: usize) -> usize {
         match f {
             F32 => numel,
@@ -131,20 +149,89 @@ pub mod fmt {
             Q3K | IQ3S => numel / 256 * 28,
             IQ2S => numel / 256 * 21,
             IQ3XXS => numel / 256 * 25,
-            _ => unreachable!(),
+            other => unreachable!("w0_words: unregistered GPU format id {other}"),
         }
     }
 
     pub fn w1_words(f: u32, numel: usize) -> usize {
+        // Codebook formats hold the registry's codebook, so its length decides.
+        if let Some(c) = super::native_spec(f).and_then(|s| s.codebook) {
+            return super::codebook_words(c);
+        }
         match f {
             Q8_0 | Q4_0 | IQ4_NL => (numel / 32).div_ceil(2),
             MXFP4 => (numel / 32).div_ceil(4),
-            IQ3S => 512,
-            IQ2S => 2048,
-            IQ3XXS => 256,
             _ => 1,
         }
     }
+}
+
+/// The registry row for native kernel id `f`, if any.
+///
+/// Every native id belongs to exactly one format (F32 is the only row with id 0;
+/// the `DequantF32` formats share the F32 kernel but are not native rows), so the
+/// reverse lookup is unambiguous.
+fn native_spec(f: u32) -> Option<&'static lm_loader::FormatSpec> {
+    lm_loader::FORMATS
+        .iter()
+        .find(|s| matches!(s.gpu, GpuPath::Native(id) if id == f))
+}
+
+/// u32 words a codebook occupies in `w1`.
+fn codebook_words(c: IqCodebook) -> usize {
+    match c {
+        IqCodebook::U32(grid) => grid.len(),
+        IqCodebook::U64(grid) => grid.len() * 2,
+    }
+}
+
+/// Formats whose effective paths were already reported, indexed by [`GgmlType::index`].
+static REPORTED: [AtomicBool; GgmlType::COUNT] =
+    [const { AtomicBool::new(false) }; GgmlType::COUNT];
+
+/// One `quant:` line with the effective path of every format-dependent kernel.
+fn format_line(ty: GgmlType) -> String {
+    let s = spec(ty);
+    // CPU_DOT means a dedicated dot exists on at least one backend; the name is
+    // the one this process selected. Without it the dot is scalar everywhere.
+    let cpu = if s.caps.contains(FormatCaps::CPU_DOT) {
+        format!("dot({})", crate::vec::backend().name())
+    } else {
+        "fallback".to_string()
+    };
+    let fused = if s.caps.contains(FormatCaps::FUSED_MOE) {
+        "yes"
+    } else {
+        "no"
+    };
+    format!(
+        "quant: {} cpu={cpu} gpu={} fused={fused}",
+        s.name,
+        GpuFmt::of(ty).label()
+    )
+}
+
+/// Print `ty`'s effective paths once per process.
+///
+/// A format that silently dequantizes to f32 on the GPU or drops to the scalar
+/// dot is a slowdown with no message today; this makes it visible at startup.
+/// [`repack`] and [`dequant`] call it on first use, and a loader that knows the
+/// whole tensor inventory can call it upfront for every distinct format.
+pub fn report_format(ty: GgmlType) {
+    if cfg!(test) {
+        return;
+    }
+    if REPORTED[ty.index()].swap(true, Ordering::Relaxed) {
+        return;
+    }
+    eprintln!("{}", format_line(ty));
+}
+
+/// Host dequantization, reporting the format once per process like [`repack`].
+#[inline]
+pub fn dequant(ty: GgmlType, src: &[u8], out: &mut [f32]) -> Result<(), lm_loader::LayoutError> {
+    report_format(ty);
+    lm_loader::dequant(ty, src, out)
 }
 
 /// A tensor repacked into the GPU layout described in the module docs.
@@ -158,6 +245,7 @@ const PAR_CHUNK_BLOCKS: usize = 1 << 14;
 
 /// Repack raw ggml bytes (a whole number of blocks) into the GPU layout.
 pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
+    report_format(ty);
     let (be, bb) = ty.block();
     let nblocks = src.len() / bb;
     let numel = nblocks * be;
@@ -276,8 +364,8 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
             for (d, b) in w0b.chunks_exact_mut(112).zip(src.chunks_exact(110)) {
                 d[..110].copy_from_slice(b);
             }
-            if ty == GgmlType::Iq3S {
-                w1.copy_from_slice(&IQ3S_GRID);
+            if let Some(cb) = codebook(ty) {
+                w1.copy_from_slice(&cb);
             }
         }
         GgmlType::Iq2S => {
@@ -285,17 +373,14 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
             for (d, b) in w0b.chunks_exact_mut(84).zip(src.chunks_exact(82)) {
                 d[..82].copy_from_slice(b);
             }
-            for (i, g) in IQ2S_GRID.iter().enumerate() {
-                w1[2 * i] = *g as u32;
-                w1[2 * i + 1] = (*g >> 32) as u32;
-            }
+            w1.copy_from_slice(&codebook(ty).expect("IQ2_S codebook"));
         }
         GgmlType::Iq3Xxs => {
             let w0b: &mut [u8] = bytemuck::cast_slice_mut(&mut w0);
             for (d, b) in w0b.chunks_exact_mut(100).zip(src.chunks_exact(98)) {
                 d[..98].copy_from_slice(b);
             }
-            w1.copy_from_slice(&IQ3XXS_GRID);
+            w1.copy_from_slice(&codebook(ty).expect("IQ3_XXS codebook"));
         }
     }
     Packed { fmt: f, w0, w1 }
@@ -360,6 +445,57 @@ mod tests {
         let p = repack(GgmlType::Iq3S, &block);
         assert_eq!(p.fmt, fmt::IQ3S);
         assert_eq!(p.w0.len(), 28);
-        assert_eq!(p.w1, IQ3S_GRID);
+        assert_eq!(p.w1, codebook(GgmlType::Iq3S).unwrap());
+    }
+
+    #[test]
+    fn codebook_presence_and_contents_agree() {
+        for &ty in GgmlType::ALL {
+            assert_eq!(has_codebook(ty), codebook(ty).is_some(), "{ty}");
+        }
+    }
+
+    #[test]
+    fn every_registered_gpu_format_has_a_layout() {
+        for s in lm_loader::FORMATS {
+            if let GpuPath::Native(id) = s.gpu {
+                // Panics in w0_words if the layout table is missing a registry format.
+                assert!(fmt::w0_words(id, 256) > 0, "{}: empty w0", s.name);
+                assert!(fmt::w1_words(id, 256) > 0, "{}: empty w1", s.name);
+            }
+            if let Some(cb) = s.codebook {
+                assert_eq!(
+                    fmt::w1_words(gpu_fmt(s.ty), 256),
+                    codebook_words(cb),
+                    "{}: w1 codebook words",
+                    s.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_kernel_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for s in lm_loader::FORMATS {
+            if let GpuPath::Native(id) = s.gpu {
+                assert!(seen.insert(id), "{} reuses GPU id {id}", s.name);
+                assert_eq!(native_spec(id).map(|n| n.ty), Some(s.ty));
+            }
+        }
+    }
+
+    #[test]
+    fn format_report_names_the_effective_paths() {
+        let line = format_line(GgmlType::Q5K);
+        assert!(line.starts_with("quant: Q5_K cpu=dot("), "{line}");
+        assert!(line.ends_with(" gpu=native fused=yes"), "{line}");
+        assert_eq!(
+            format_line(GgmlType::Iq1S),
+            format!(
+                "quant: IQ1_S cpu=dot({}) gpu=dequant-f32 fused=no",
+                crate::vec::backend().name()
+            )
+        );
     }
 }

@@ -440,7 +440,22 @@ fn qweight(gpu: &Gpu, ty: GgmlType, raw: &[u8], n: usize, k: usize) -> QWeight {
     }
 }
 
+/// One `quant:` line per distinct format in the checkpoint, in registry order,
+/// so a deopt is visible before the first kernel runs.
+fn report_model_formats(g: &Gguf) {
+    let mut used = [false; GgmlType::COUNT];
+    for t in g.tensors.values() {
+        used[t.ty.index()] = true;
+    }
+    for &ty in GgmlType::ALL {
+        if used[ty.index()] {
+            quant::report_format(ty);
+        }
+    }
+}
+
 pub fn run(gpu: &Gpu, g: &Gguf) -> Result<()> {
+    report_model_formats(g);
     let mut rng = Rng(0x1234_5678);
     let cases = [
         ("F32 router", "blk.0.ffn_gate_inp.weight", None, 256),
@@ -552,7 +567,7 @@ fn native_4bit_f16_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
         for i in 0..raw.len() {
             raw[i] = ((rng.f() * 0.5 + 0.5) * 255.0) as u8;
             // Keep f16 scales/values finite and well-scaled (non-NaN/Inf).
-            if matches!(ty, GgmlType::Q4_0 | GgmlType::Iq4Nl) {
+            if quant::fmt::has_per_block_w1(quant::gpu_fmt(ty)) {
                 if i % bb == 1 {
                     let s = half::f16::from_f32(rng.f() * 0.25).to_le_bytes();
                     raw[i - 1] = s[0];
@@ -585,7 +600,7 @@ fn native_4bit_f16_test(gpu: &Gpu, rng: &mut Rng) -> Result<()> {
                 &want,
                 1e-4,
             )?;
-            if matches!(ty, GgmlType::Q4_0 | GgmlType::Iq4Nl) {
+            if quant::fmt::has_per_block_w1(quant::gpu_fmt(ty)) {
                 let got = gpu.linear_swiglu(&w, &w, &xb, m, 80);
                 let want_sw: Vec<f32> = want.iter().map(|&v| v / (1.0 + (-v).exp()) * v).collect();
                 check(
