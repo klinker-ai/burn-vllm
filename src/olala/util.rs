@@ -9,10 +9,10 @@
 //! quantized activation for Q8_0, Q6_K and Q5_K weights (see
 //! [`q8_batch_enabled`]), which changes the arithmetic for those types only.
 //!
-//! Fused dequant+dot is the default for F32/F16/BF16/Q8_0/Q6_K: it skips the
-//! dequant-to-scratch round trip without changing any rounding or summation
-//! order. Set `OLALA_NO_FUSED_DOTS=1` for A/B against the old path. All other
-//! types keep the old path.
+//! Fused dequant+dot is the default for the formats the registry marks
+//! `FUSED_MOE`: it skips the dequant-to-scratch round trip without changing any
+//! rounding or summation order. Set `OLALA_NO_FUSED_DOTS=1` for A/B against the
+//! old path. All other types keep the old path.
 //!
 //! The default AArch64 fused path uses one four-wide f32 accumulator over K
 //! with a horizontal sum at the end (including Q6_K and Q5_K). It changes the
@@ -30,6 +30,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use half::f16;
 use lm_loader::gguf::{Gguf, TensorInfo};
+use lm_loader::{FormatCaps, spec};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -69,20 +70,12 @@ pub fn fused_enabled() -> bool {
     })
 }
 
-/// Types with a fused kernel. Every type but Q5_K is bit-identical to
-/// `quant::dequant` + `dot_exact`; Q5_K's NEON kernel changes the reduction
-/// order and fuses the multiply-add. Everything else keeps the exact path even
-/// when the gate is on.
+/// Types with a fused kernel, from the registry's `FUSED_MOE` bit. Every type
+/// but Q5_K is bit-identical to `quant::dequant` + `dot_exact`; Q5_K's NEON
+/// kernel changes the reduction order and fuses the multiply-add. Everything
+/// else keeps the exact path even when the gate is on.
 pub(crate) fn fused_supported(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::F32
-            | GgmlType::F16
-            | GgmlType::Bf16
-            | GgmlType::Q8_0
-            | GgmlType::Q6K
-            | GgmlType::Q5K
-    )
+    spec(ty).caps.contains(FormatCaps::FUSED_MOE)
 }
 
 /// `dot_exact(dequant(ty, src), x)` without materializing the dequantized row.
