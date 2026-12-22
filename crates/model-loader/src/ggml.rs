@@ -40,11 +40,12 @@ pub enum GgmlType {
     Iq1S,
     Iq1M,
     Iq4Xs,
+    Q2K,
 }
 
 impl GgmlType {
     /// Number of variants, one per row of [`FORMATS`](crate::formats::FORMATS).
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 22;
 
     /// Every [`GgmlType`] variant, in [`index`](Self::index) order.
     pub const ALL: &'static [Self] = &[
@@ -69,6 +70,7 @@ impl GgmlType {
         Self::Iq1S,
         Self::Iq1M,
         Self::Iq4Xs,
+        Self::Q2K,
     ];
 
     /// Dense index into [`FORMATS`](crate::formats::FORMATS).
@@ -99,6 +101,7 @@ impl GgmlType {
             Self::Iq1S => 18,
             Self::Iq1M => 19,
             Self::Iq4Xs => 20,
+            Self::Q2K => 21,
         }
     }
 
@@ -552,6 +555,31 @@ pub(crate) fn dq_q3k(src: &[u8], out: &mut [f32]) {
                         4
                     };
                     y[s * 32 + li] = dl * (q as i32 - hi) as f32;
+                }
+            }
+        }
+    }
+}
+
+/// ggml dequantize_row_q2_K: per 16-element sub-block one byte holds the
+/// 4-bit scale (low nibble) and min (high nibble), 2-bit quants are packed
+/// four per byte, and d/dmin are the trailing f16 super-block scales.
+pub(crate) fn dq_q2k(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(256).zip(src.chunks_exact(84)) {
+        let scales = &b[0..16];
+        let qs = &b[16..80];
+        let d = f16::from_le_bytes([b[80], b[81]]).to_f32();
+        let min = f16::from_le_bytes([b[82], b[83]]).to_f32();
+        for n in 0..2 {
+            for j in 0..4 {
+                for half in 0..2 {
+                    let sc = scales[n * 8 + j * 2 + half];
+                    let dl = d * (sc & 0xF) as f32;
+                    let ml = min * (sc >> 4) as f32;
+                    for l in 0..16 {
+                        let q = (qs[n * 32 + half * 16 + l] >> (2 * j)) & 3;
+                        y[n * 128 + j * 32 + half * 16 + l] = dl * q as f32 - ml;
+                    }
                 }
             }
         }
