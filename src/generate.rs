@@ -29,6 +29,42 @@ pub fn chat_prompt<'a>(
     text
 }
 
+/// Drain everything decidable from `tail` into a String: valid UTF-8 is
+/// emitted as-is, bytes that can never become valid are replaced with one
+/// U+FFFD each, and an incomplete trailing character stays in `tail` for the
+/// next call. Shared by TokenPrinter and the server's streaming decoder so a
+/// bad byte can never stall later output (or stop-string matching) behind it.
+pub(crate) fn drain_utf8(tail: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(tail) {
+            Ok(s) => {
+                out.push_str(s);
+                tail.clear();
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    out.push_str(std::str::from_utf8(&tail[..valid]).expect("valid prefix"));
+                    tail.drain(..valid);
+                    continue;
+                }
+                match e.error_len() {
+                    // An incomplete character: wait for its remaining bytes.
+                    None => return out,
+                    // Bytes that can never be valid: one replacement char, then
+                    // continue so the rest of the stream is not stuck behind them.
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        tail.drain(..bad);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Incremental UTF-8 printer for a stream of token bytes. A character split across
 /// tokens is held until its remaining bytes arrive; bytes that can never become valid
 /// UTF-8 are replaced and dropped so they cannot block later output.
@@ -42,33 +78,7 @@ impl TokenPrinter {
     /// Append one token and write everything that is now decidable.
     pub fn push(&mut self, tok: &[u8], out: &mut impl std::io::Write) -> std::io::Result<()> {
         self.tail.extend_from_slice(tok);
-        loop {
-            match std::str::from_utf8(&self.tail) {
-                Ok(s) => {
-                    out.write_all(s.as_bytes())?;
-                    self.tail.clear();
-                    break;
-                }
-                Err(e) => {
-                    let valid = e.valid_up_to();
-                    if valid > 0 {
-                        out.write_all(&self.tail[..valid])?;
-                        self.tail.drain(..valid);
-                        continue;
-                    }
-                    match e.error_len() {
-                        // An incomplete character: wait for its remaining bytes.
-                        None => break,
-                        // Bytes that can never be valid: one replacement char, then
-                        // continue so the rest of the stream is not stuck behind them.
-                        Some(bad) => {
-                            out.write_all("\u{FFFD}".as_bytes())?;
-                            self.tail.drain(..bad);
-                        }
-                    }
-                }
-            }
-        }
+        out.write_all(drain_utf8(&mut self.tail).as_bytes())?;
         out.flush()
     }
 }
@@ -399,5 +409,28 @@ mod tests {
         p.push(b"!", &mut out).unwrap();
         assert_eq!(out, "ok\u{FFFD}!".as_bytes());
         assert!(p.tail.is_empty());
+    }
+
+    #[test]
+    fn drain_utf8_holds_only_incomplete_chars() {
+        let mut tail = b"abc\xC3".to_vec(); // \xC3 starts a two-byte character
+        assert_eq!(super::drain_utf8(&mut tail), "abc");
+        assert_eq!(tail, b"\xC3");
+        tail.push(0xA9); // completes é (U+00E9)
+        assert_eq!(super::drain_utf8(&mut tail), "\u{E9}");
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn drain_utf8_never_stalls_behind_invalid_bytes() {
+        // The server's old take_utf8 kept everything from the first invalid byte
+        // onward, so one bad byte held all later text - and stop strings - until
+        // generation ended.
+        let mut tail = b"ok\xFF hello STOP more".to_vec();
+        assert_eq!(super::drain_utf8(&mut tail), "ok\u{FFFD} hello STOP more");
+        assert!(tail.is_empty());
+        let mut tail = b"\xFF\xFE".to_vec();
+        assert_eq!(super::drain_utf8(&mut tail), "\u{FFFD}\u{FFFD}");
+        assert!(tail.is_empty());
     }
 }

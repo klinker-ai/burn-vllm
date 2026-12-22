@@ -426,7 +426,8 @@ impl<'a> Text<'a> {
     /// ended the output.
     fn push(&mut self, token: &[u8]) -> (Vec<Piece>, bool) {
         self.utf8_tail.extend_from_slice(token);
-        self.pending.push_str(&take_utf8(&mut self.utf8_tail));
+        self.pending
+            .push_str(&generate::drain_utf8(&mut self.utf8_tail));
         let mut out = Vec::new();
         loop {
             match self.first_boundary() {
@@ -488,16 +489,6 @@ impl<'a> Text<'a> {
         self.emit(&mut out, text);
         out
     }
-}
-
-/// Splits off the longest valid UTF-8 prefix of `bytes`, leaving an incomplete tail in place.
-fn take_utf8(bytes: &mut Vec<u8>) -> String {
-    let valid = match std::str::from_utf8(bytes) {
-        Ok(_) => bytes.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    let tail = bytes.split_off(valid);
-    String::from_utf8(std::mem::replace(bytes, tail)).expect("validated prefix")
 }
 
 #[derive(Clone)]
