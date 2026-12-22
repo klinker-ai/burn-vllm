@@ -44,9 +44,22 @@ pub struct Sampler {
     state: u64,
 }
 
+/// SplitMix64 finalizer: bijective bit mixing so small seeds produce
+/// well-distributed first outputs. mix_seed(0) == 0, hence the caller's
+/// `.max(1)` guard against the xorshift all-zero fixed point.
+fn mix_seed(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
 impl Sampler {
     pub fn new(p: Params) -> Self {
-        let state = p.seed.max(1);
+        // Mix the seed into the xorshift state: the first draw reads only the
+        // state's high bits, which a raw small seed had barely propagated into
+        // (over seeds 1..=100_000 the largest first draw was 5.8e-6), making
+        // the first sampled token effectively greedy at any temperature.
+        let state = mix_seed(p.seed.max(1));
         Self { p, state }
     }
 
@@ -136,5 +149,34 @@ mod tests {
             ..Params::default()
         };
         assert_eq!(Sampler::new(p).sample(&[0.1, -1.0, 3.0, 2.0]), 2);
+    }
+
+    #[test]
+    fn first_draw_is_unbiased_for_small_seeds() {
+        // With the raw seed as the xorshift state, the first draw read only the
+        // state's high bits, which a small seed had barely propagated into:
+        // over seeds 1..=100_000 the largest first draw was 5.8e-6, making the
+        // first sampled token effectively greedy at any temperature.
+        let mut max_first = 0.0f32;
+        for seed in 1..=100_000u64 {
+            let mut s = Sampler::new(Params {
+                seed,
+                ..Params::default()
+            });
+            max_first = max_first.max(s.next_f32());
+        }
+        assert!(
+            max_first > 0.9,
+            "first draws still biased toward zero: max={max_first}"
+        );
+    }
+
+    #[test]
+    fn seed_mixing_is_deterministic() {
+        assert_eq!(mix_seed(0), 0); // why Sampler::new guards with .max(1)
+        assert_eq!(mix_seed(1), 0x5692161d100b05e5);
+        assert_eq!(mix_seed(0x5eed), 0xa18f67d4db95243f);
+        let mut s = Sampler::new(Params::default());
+        assert!((s.next_f32() - 0.38796138).abs() < 1e-6);
     }
 }
