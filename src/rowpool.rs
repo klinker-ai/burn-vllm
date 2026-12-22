@@ -63,13 +63,31 @@ fn unpack(v: u64) -> (usize, usize) {
     ((v >> 32) as usize, (v & 0xffff_ffff) as usize)
 }
 
+/// Dispatch word: generation in the high bits, participant count in the low 6
+/// (participants never exceed MAX_THREADS). Word 0 means no dispatch yet.
+fn pack_word(generation: u64, participants: usize) -> u64 {
+    debug_assert!(participants < 64);
+    (generation << 6) | participants as u64
+}
+
+fn word_generation(word: u64) -> u64 {
+    word >> 6
+}
+
+fn word_participants(word: u64) -> usize {
+    (word & 0x3f) as usize
+}
+
 struct Inner {
+    /// Dispatch word, stored last in [`Pool::run`] so an Acquire load publishes
+    /// the whole dispatch. Workers must read the generation and the width from
+    /// this one word: separate atomics let a worker act on a mix of two
+    /// dispatches' state (a stale job pointer, or `done` counted for the wrong
+    /// dispatch).
     generation: Padded<AtomicU64>,
     done: Padded<AtomicUsize>,
-    /// `*const ErasedJob` as a usize; valid until `done` reaches `limit - 1`.
+    /// `*const ErasedJob` as a usize; valid until `done` reaches `participants - 1`.
     job: Padded<AtomicUsize>,
-    /// Participants in the current dispatch, caller included.
-    limit: Padded<AtomicUsize>,
     /// Remaining `[start, end)` range per participant, packed (steal mode).
     ranges: Box<[Padded<AtomicU64>]>,
     /// Shared cursor (cursor mode) and the dispatch length it drains.
@@ -257,7 +275,9 @@ where
     with_scratch(inner, p, &job.init, |s| {
         if !steal_enabled() {
             let len = inner.len.load(Ordering::Relaxed);
-            let participants = inner.limit.load(Ordering::Relaxed);
+            // The word cannot change while a participant is inside `drain`:
+            // the dispatch completes only once every participant's guard drops.
+            let participants = word_participants(inner.generation.load(Ordering::Relaxed));
             // Hand out chunks so the shared counter is touched a bounded number
             // of times even when the work list is 150k rows long.
             let chunk = (len / (participants * 8)).max(1);
@@ -272,7 +292,7 @@ where
             }
             return;
         }
-        let participants = inner.limit.load(Ordering::Relaxed);
+        let participants = word_participants(inner.generation.load(Ordering::Relaxed));
         loop {
             match take(inner, p) {
                 Some(i) => (job.f)(s, i),
@@ -292,17 +312,18 @@ fn steal_enabled() -> bool {
 
 struct DoneGuard<'a> {
     inner: &'a Inner,
-    generation: u64,
+    /// The dispatch word this participant observed.
+    word: u64,
 }
 
 impl Drop for DoneGuard<'_> {
     fn drop(&mut self) {
-        let target = self.inner.limit.load(Ordering::Relaxed).max(1) - 1;
+        let target = word_participants(self.word).max(1) - 1;
         if self.inner.done.fetch_add(1, Ordering::Release) + 1 != target {
             return;
         }
         let mut slot = self.inner.caller.lock().unwrap();
-        if slot.as_ref().is_some_and(|(g, _)| *g == self.generation) {
+        if slot.as_ref().is_some_and(|(w, _)| *w == self.word) {
             let (_, t) = slot.take().unwrap();
             drop(slot);
             t.unpark();
@@ -326,7 +347,6 @@ impl Pool {
             generation: Padded(AtomicU64::new(0)),
             done: Padded(AtomicUsize::new(0)),
             job: Padded(AtomicUsize::new(0)),
-            limit: Padded(AtomicUsize::new(1)),
             ranges,
             next: Padded(AtomicUsize::new(0)),
             len: Padded(AtomicUsize::new(0)),
@@ -352,7 +372,10 @@ impl Pool {
     /// Dispatch `job` and return how many steals it performed. The gate is
     /// held for the whole call, so the delta belongs to this dispatch alone.
     fn run(&self, participants: usize, job: &ErasedJob) -> u64 {
-        let _gate = GATE.lock().unwrap();
+        // A job panic is re-raised below while the gate is held; recover it so
+        // one bad dispatch cannot poison every later one (core/pool.rs does
+        // the same).
+        let _gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &*self.inner;
         let steals_before = inner.steals.load(Ordering::Relaxed);
         let participants = participants.clamp(1, inner.workers + 1);
@@ -367,15 +390,19 @@ impl Pool {
             }
         }
         inner.done.store(0, Ordering::Relaxed);
-        inner.limit.store(participants, Ordering::Relaxed);
         inner.next.store(0, Ordering::Relaxed);
         inner.len.store(job.len, Ordering::Relaxed);
         inner
             .job
             .store(std::ptr::from_ref(job) as usize, Ordering::Release);
-        let generation = inner.generation.load(Ordering::Relaxed) + 1;
-        *inner.caller.lock().unwrap() = Some((generation, thread::current()));
-        inner.generation.fetch_add(1, Ordering::Release);
+        // Publish the word last: an Acquire load of it guarantees the job
+        // pointer and every counter above are already visible.
+        let word = pack_word(
+            word_generation(inner.generation.load(Ordering::Relaxed)) + 1,
+            participants,
+        );
+        *inner.caller.lock().unwrap() = Some((word, thread::current()));
+        inner.generation.store(word, Ordering::Release);
         for h in self.handles.iter().take(participants - 1) {
             h.thread().unpark();
         }
@@ -414,9 +441,9 @@ fn worker(inner: Arc<Inner>, p: usize) {
     loop {
         let mut spins = 0u32;
         loop {
-            let g = inner.generation.load(Ordering::Acquire);
-            if g != seen {
-                seen = g;
+            let word = inner.generation.load(Ordering::Acquire);
+            if word != seen {
+                seen = word;
                 break;
             }
             if spins < 64 {
@@ -427,13 +454,13 @@ fn worker(inner: Arc<Inner>, p: usize) {
                 spins = 0;
             }
         }
-        if p >= inner.limit.load(Ordering::Relaxed) {
+        if p >= word_participants(seen) {
             continue;
         }
         let job = unsafe { &*(inner.job.load(Ordering::Acquire) as *const ErasedJob) };
         let guard = DoneGuard {
             inner: &inner,
-            generation: seen,
+            word: seen,
         };
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             let _depth = DepthGuard::enter();
@@ -607,5 +634,52 @@ mod tests {
             },
         );
         assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn panicking_dispatch_does_not_poison_the_gate() {
+        install(4, || {
+            let panicked = panic::catch_unwind(|| {
+                for_each_init(64, || (), |_, _| panic!("boom"));
+            });
+            assert!(panicked.is_err());
+            // run() re-raises the job panic while holding GATE; with
+            // GATE.lock().unwrap() that poisoned the gate and every later
+            // dispatch panicked too.
+            let hits: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+            for_each_init(
+                64,
+                || (),
+                |_, i| {
+                    hits[i].fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+        });
+    }
+
+    #[test]
+    fn width_changes_between_dispatches() {
+        // Participants are min(installed width, len), so consecutive
+        // dispatches run at different widths; every index must still run
+        // exactly once.
+        for round in 0..64usize {
+            let width = 1 + round % 8;
+            let len = 64 + round * 7;
+            let hits: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            install(width, || {
+                for_each_init(
+                    len,
+                    || (),
+                    |_, i| {
+                        hits[i].fetch_add(1, Ordering::Relaxed);
+                    },
+                );
+            });
+            assert!(
+                hits.iter().all(|h| h.load(Ordering::Relaxed) == 1),
+                "round {round}: width {width} len {len}"
+            );
+        }
     }
 }
