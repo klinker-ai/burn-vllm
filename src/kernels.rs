@@ -2798,7 +2798,7 @@ pub fn gelu(x: &mut [f32], n: u32) {
     let i = (ABSOLUTE_POS_X + ABSOLUTE_POS_Y * CUBE_COUNT_X * CUBE_DIM_X) as usize;
     if i < n as usize {
         let v = x[i];
-        x[i] = 0.5 * v * (1.0 + erf(v * 0.70710678));
+        x[i] = 0.5 * v * (1.0 + erf(v * std::f32::consts::FRAC_1_SQRT_2));
     }
 }
 

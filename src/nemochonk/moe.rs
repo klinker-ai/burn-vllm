@@ -369,6 +369,9 @@ impl OutRows {
     ///
     /// # Safety
     /// `idx` must be a group the caller owns for the whole dispatch.
+    // Interior mutability through the raw pointer is the design: the dispatch
+    // partition gives each group to exactly one participant (see the Sync impl).
+    #[allow(clippy::mut_from_ref)]
     unsafe fn rows(&self, idx: usize) -> &mut [f32] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(idx), 4) }
     }
