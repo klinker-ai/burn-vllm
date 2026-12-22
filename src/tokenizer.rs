@@ -171,6 +171,18 @@ fn hf_sequence_specials(post: &serde_json::Value) -> (Vec<u32>, Vec<u32>) {
     (prefix, suffix)
 }
 
+/// Pre-tokenizer regex set for a `tokenizer.ggml.pre` value. Hy4 (hy_v4) uses
+/// the deepseek3/hunyuan-dense regex set from llama.cpp; its BPE does not use
+/// `ignore_merges`, matching our default. Anything unrecognized falls back to
+/// the qwen35 regex (the caller warns).
+fn pre_patterns_for(pre: &str) -> &'static [&'static str] {
+    match pre {
+        "hy_v4" => &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN],
+        "inkling2" => &[INKLING2_PRE],
+        _ => &[QWEN35_PRE],
+    }
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let model = g.meta_str("tokenizer.ggml.model")?;
@@ -179,26 +191,12 @@ impl Tokenizer {
         }
         let pre = g.meta_str("tokenizer.ggml.pre").unwrap_or("default");
         // inkling2 and qwen4 use a GPT-2-style BPE whose merges are skipped when a
-        // pre-tokenized piece is already a vocab token; both share the qwen35 regex.
+        // pre-tokenized piece is already a vocab token.
         let ignore_merges = pre == "inkling2" || pre == "qwen4";
-        if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
+        let pre_patterns = pre_patterns_for(pre);
+        if !matches!(pre, "qwen35" | "qwen2" | "inkling2" | "qwen4" | "hy_v4") {
             eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
         }
-        let pre_pattern = if pre == "inkling2" {
-            INKLING2_PRE
-        } else {
-            QWEN35_PRE
-        };
-        // Hy4 (hy_v4) uses the deepseek3/hunyuan-dense regex set from llama.cpp.
-        // Its BPE does not use `ignore_merges`, matching our default.
-        let pre_patterns: &[&str] = if pre == "hy_v4" {
-            &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN]
-        } else {
-            if pre != "qwen35" && pre != "qwen2" && !ignore_merges {
-                eprintln!("warning: pre-tokenizer {pre:?} not recognized, using qwen35 regex");
-            }
-            &[QWEN35_PRE]
-        };
         let pre_regexes = pre_patterns
             .iter()
             .map(|p| Regex::new(p).context("invalid pre-tokenizer regex"))
@@ -730,6 +728,58 @@ mod tests {
         let g = Gguf::open_allow_split(path).unwrap();
         assert_eq!(g.meta_str("tokenizer.ggml.pre").unwrap(), "hy_v4");
         Some(Tokenizer::from_gguf(&g).unwrap())
+    }
+
+    #[test]
+    fn pre_pattern_selection_covers_known_pres() {
+        assert_eq!(pre_patterns_for("inkling2"), &[INKLING2_PRE]);
+        assert_eq!(
+            pre_patterns_for("hy_v4"),
+            &[HY_V4_DIGITS, HY_V4_CJK, HY_V4_MAIN]
+        );
+        for pre in ["qwen35", "qwen2", "qwen4", "default", "something-else"] {
+            assert_eq!(pre_patterns_for(pre), &[QWEN35_PRE], "pre={pre}");
+        }
+    }
+
+    #[test]
+    fn inkling2_pre_groups_digits_unlike_qwen35() {
+        // The inkling2 regex groups digits 1-3 at a time (`\p{N}{1,3}`); the
+        // qwen35 fallback splits every digit, which produced wrong token IDs.
+        fn pieces(re: &Regex, text: &str) -> Vec<String> {
+            re.find_iter(text)
+                .map(|m| m.unwrap().as_str().to_owned())
+                .collect()
+        }
+        let inkling2 = Regex::new(INKLING2_PRE).unwrap();
+        let qwen35 = Regex::new(QWEN35_PRE).unwrap();
+        assert_eq!(pieces(&inkling2, "2026"), ["202", "6"]);
+        assert_eq!(pieces(&qwen35, "2026"), ["2", "0", "2", "6"]);
+    }
+
+    const INKLING2_MODEL: &str =
+        "/mnt/models/unsloth-Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf";
+
+    #[test]
+    fn inkling2_gguf_uses_inkling2_pre_regex() {
+        let path = std::path::Path::new(INKLING2_MODEL);
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            return;
+        }
+        let g = Gguf::open(path).unwrap();
+        assert_eq!(g.meta_str("tokenizer.ggml.pre").unwrap(), "inkling2");
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        assert_eq!(tok.pre.len(), 1);
+        let pieces: Vec<&str> = tok.pre[0]
+            .find_iter("2026")
+            .map(|m| m.unwrap().as_str())
+            .collect();
+        assert_eq!(
+            pieces,
+            ["202", "6"],
+            "inkling2 must use INKLING2_PRE digit grouping, not the qwen35 fallback"
+        );
     }
 
     #[test]
