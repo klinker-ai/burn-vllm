@@ -6,11 +6,10 @@
 //! CLI flags: `--prompt`, `-n`, `--ctx`, `--chunk`, the sampling flags and
 //! `--serve`.
 //!
-//! The checkpoint's `tekken.json` cannot be read in this branch: Tekken
-//! tokenizers live on `tekken-tokenizer` (PR #119). Until that lands, a prompt
-//! is either token ids from `NEMO_PROMPT_IDS`, or text encoded with a Hugging
-//! Face `tokenizer.json` passed via `--tokenizer`; with neither, the model still
-//! runs end to end and prints token ids.
+//! Prompt token ids come from `NEMO_PROMPT_IDS` when set, otherwise the text
+//! is encoded with `--tokenizer` (Hugging Face or Tekken JSON), otherwise with
+//! the checkpoint's own `tekken.json`; with none of those the model still runs
+//! end to end and prints token ids.
 
 use std::io::Write;
 use std::path::Path;
@@ -38,18 +37,19 @@ pub fn is_gguf_checkpoint(gguf: &lm_loader::Gguf) -> Result<bool> {
     Ok(gguf.architecture()? == lm_loader::GGUF_ARCH)
 }
 
-/// The checkpoint tokenizer, when this build can read one.
-fn load_tokenizer(dir: &Path, args: &Cli) -> Result<Option<tokenizer::Tokenizer>> {
-    if let Some(path) = &args.tokenizer {
+/// The checkpoint tokenizer: `--tokenizer` wins (Hugging Face or Tekken JSON,
+/// auto-detected), then the checkpoint's own `tekken.json`; `None` when the
+/// checkpoint carries neither.
+fn load_tokenizer(
+    dir: &Path,
+    tokenizer_flag: Option<&Path>,
+) -> Result<Option<tokenizer::Tokenizer>> {
+    if let Some(path) = tokenizer_flag {
         return Ok(Some(tokenizer::Tokenizer::from_hf_json(path)?));
     }
     let tekken = dir.join("tekken.json");
     if tekken.is_file() {
-        eprintln!(
-            "nemochonk: {} is a Tekken tokenizer, which this build cannot read (branch \
-             tekken-tokenizer, PR #119); pass --tokenizer <tokenizer.json> or set NEMO_PROMPT_IDS",
-            tekken.display()
-        );
+        return Ok(Some(tokenizer::Tokenizer::from_tekken_json(&tekken)?));
     }
     Ok(None)
 }
@@ -73,7 +73,7 @@ fn prompt_ids_from(
             .collect());
     }
     let tok = tok.context(
-        "nemochonk: no tokenizer; pass --tokenizer <tokenizer.json> or set NEMO_PROMPT_IDS",
+        "nemochonk: no tokenizer found; pass --tokenizer <tokenizer.json> or set NEMO_PROMPT_IDS",
     )?;
     tok.encode(text)
 }
@@ -86,12 +86,12 @@ pub fn run(args: &Cli) -> Result<()> {
         .as_deref()
         .context("nemochonk: --model <checkpoint dir> is required")?;
     let model = NemoModel::load(dir)?;
-    let tok = load_tokenizer(dir, args)?;
+    let tok = load_tokenizer(dir, args.tokenizer.as_deref())?;
     run_model(args, model, tok)
 }
 
-/// Runs a NemoChonk GGUF. The file carries the tokenizer, so `--tokenizer` and
-/// `NEMO_PROMPT_IDS` are not needed.
+/// Runs a NemoChonk GGUF. The file carries the tokenizer, so `--tokenizer` is
+/// not needed (`NEMO_PROMPT_IDS` still overrides the prompt text).
 pub fn run_gguf(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
     let model = NemoModel::load_gguf(gguf)?;
     let tok = Some(tokenizer::Tokenizer::from_gguf(gguf)?);
@@ -109,8 +109,10 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
         if args.mtp > 0 {
             eprintln!("warning: --mtp is not wired into the server path; serving plain decode");
         }
-        let tok =
-            tok.context("nemochonk: --serve needs a tokenizer; pass --tokenizer <tokenizer.json>")?;
+        let tok = tok.context(
+            "nemochonk: --serve needs a tokenizer; pass --tokenizer <tokenizer.json> or add \
+             tekken.json to the checkpoint",
+        )?;
         // The server calls the runner through `&self`; the decoder needs
         // `&mut`, so the model is interior-mutable on the one engine thread.
         return server::serve_cpu(
@@ -360,5 +362,41 @@ mod tests {
             [1, 2, 3]
         );
         assert!(prompt_ids_from(None, None, "text").is_err());
+    }
+
+    #[test]
+    fn load_tokenizer_without_any_tokenizer_is_none() {
+        let dir = std::env::temp_dir().join(format!("nemochonk-cli-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(load_tokenizer(&dir, None).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real recipient checkpoint, when present (same skip pattern as the
+    /// tekken tests in `tokenizer.rs`).
+    const TEKKEN_CHECKPOINT: &str = "/mnt/models-3/NemoChonk-Nano/NemoChonk-Nano-95B-A7B-Preview";
+
+    #[test]
+    fn load_tokenizer_reads_the_checkpoint_tekken() {
+        let dir = Path::new(TEKKEN_CHECKPOINT);
+        let tekken = dir.join("tekken.json");
+        if !tekken.is_file() {
+            eprintln!("skipping: {TEKKEN_CHECKPOINT} not present");
+            return;
+        }
+        // The checkpoint's own tekken.json is picked up without any flag.
+        let tok = load_tokenizer(dir, None)
+            .unwrap()
+            .expect("checkpoint tekken.json loads");
+        assert_eq!(tok.eos, 2);
+        // Round-trip: the piece bytes decode back to the input text.
+        let ids = tok.encode("Hello").unwrap();
+        let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.token_bytes(i)).collect();
+        assert_eq!(bytes, b"Hello");
+        // The flag still wins, and from_hf_json auto-detects the tekken layout.
+        let flagged = load_tokenizer(dir, Some(&tekken))
+            .unwrap()
+            .expect("--tokenizer tekken.json loads");
+        assert_eq!(flagged.eos, 2);
     }
 }
