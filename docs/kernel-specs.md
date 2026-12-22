@@ -10,7 +10,7 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 
 ### Inputs & Outputs
 - Weights `W`: `[N, K]` quantized in GGML block order along `K` (`K` must be a multiple of the format's block size; see `burn_vllm_loader::GgmlType::layout`).
-  - Supported formats: `F32`, `F16`, `BF16`, `Q8_0`, `MXFP4`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S` (plus host-dequantized `Q5_1`, `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `Q2_K`).
+  - Supported formats: `F32`, `F16`, `BF16`, `Q8_0`, `MXFP4`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S` (plus host-dequantized `Q5_1`, `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `Q2_K`, `Q5_0`).
 - Activations `X`: `[M, K]` in `f32`.
 - Output `Y`: `[M, N]` in `f32`.
 - For `qmatmul_swiglu`: two weight matrices `G`, `U` of shape `[N, K]`, `X: [M, K]`, output `Y: [M, N]`.
@@ -41,6 +41,11 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 - Block: 84 bytes per 256 elements — `scales[16]` (one byte per 16-element sub-block: low nibble = 4-bit scale, high nibble = 4-bit min), `qs[64]` (2-bit quants, four per byte), trailing f16 `d`/`dmin` super-block scales. Layout verified against ggml `block_q2_K` and empirically against real checkpoints.
 - Math: per sub-block `s`, `dl = d * (scales[s] & 0xF)`, `ml = dmin * (scales[s] >> 4)`; element `i = s*16 + l` reads `q = (qs[(s/8)*32 + (s%2)*16 + l] >> (2*((s%8)/2))) & 3` and `y[i] = dl * q - ml`, all in `f32`.
 - Contract: bit-identical to ggml `dequantize_row_q2_K`. Verified bit-exact against an independent Python float32 reference (`tools/q2k/gen_vectors.py`) on seeded random blocks (always-on fixture test) and on 192 real blocks from a Q2_K checkpoint; the CPU dot is the scalar dequant-then-dot fallback (`cpu=fallback` in the startup report) until a dedicated kernel exists.
+
+### Q5_0 host dequant (`lm_loader::dequant`, `dq_q5_0`)
+- Block: 22 bytes per 32 elements — f16 `d`, then a u32 LE of 5th bits (bit `j` for element `j`, bit `j+12` for element `j+16`), then 16 nibble bytes.
+- Math: `x0 = ((qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10)) - 16`, `x1 = ((qs[j] >> 4) | ((qh >> (j+12)) & 0x10)) - 16`; `y[j] = x0 * d`, `y[j+16] = x1 * d`, in `f32`.
+- Contract: bit-identical to ggml `dequantize_row_q5_0`. Verified bit-exact against an independent Python float32 reference (`tools/q5_0/gen_vectors.py`) on seeded random blocks (always-on fixture test) and on 192 real blocks from an unsloth UD checkpoint; the CPU dot is the scalar dequant-then-dot fallback (`cpu=fallback` in the startup report) until a dedicated kernel exists.
 
 ### Negative-Control Cases
 - `K` not divisible by format `block_size` must be rejected at load/layout time (`LayoutError::BlockAlignment`).

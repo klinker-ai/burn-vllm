@@ -41,11 +41,12 @@ pub enum GgmlType {
     Iq1M,
     Iq4Xs,
     Q2K,
+    Q5_0,
 }
 
 impl GgmlType {
     /// Number of variants, one per row of [`FORMATS`](crate::formats::FORMATS).
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 23;
 
     /// Every [`GgmlType`] variant, in [`index`](Self::index) order.
     pub const ALL: &'static [Self] = &[
@@ -71,6 +72,7 @@ impl GgmlType {
         Self::Iq1M,
         Self::Iq4Xs,
         Self::Q2K,
+        Self::Q5_0,
     ];
 
     /// Dense index into [`FORMATS`](crate::formats::FORMATS).
@@ -102,6 +104,7 @@ impl GgmlType {
             Self::Iq1M => 19,
             Self::Iq4Xs => 20,
             Self::Q2K => 21,
+            Self::Q5_0 => 22,
         }
     }
 
@@ -377,6 +380,24 @@ pub(crate) fn dq_q4_0(src: &[u8], out: &mut [f32]) {
             let q = b[2 + j];
             y[j] = d * ((q & 0xF) as i32 - 8) as f32;
             y[j + 16] = d * ((q >> 4) as i32 - 8) as f32;
+        }
+    }
+}
+
+/// ggml dequantize_row_q5_0: f16 d, then a u32 of 5th bits (bit j for
+/// element j, bit j+12 for element j+16), then 16 nibble bytes.
+pub(crate) fn dq_q5_0(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(22)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+        let qs = &b[6..22];
+        for j in 0..16 {
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let x0 = ((qs[j] & 0x0F) as u32 | xh_0) as i32 - 16;
+            let x1 = ((qs[j] >> 4) as u32 | xh_1) as i32 - 16;
+            y[j] = x0 as f32 * d;
+            y[j + 16] = x1 as f32 * d;
         }
     }
 }
