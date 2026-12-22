@@ -290,7 +290,8 @@ pub fn repack(ty: GgmlType, src: &[u8]) -> Packed {
         | GgmlType::Iq1M
         | GgmlType::Iq4Xs
         | GgmlType::Q2K
-        | GgmlType::Q5_0 => {
+        | GgmlType::Q5_0
+        | GgmlType::Q2_0 => {
             // Host-dequantized into F32 words for formats without a dedicated GPU kernel.
             let mut f = vec![0f32; numel];
             dequant(ty, src, &mut f).expect("repack: invalid quantized buffer");
