@@ -15,10 +15,11 @@ import os
 import struct
 import sys
 
-# Raw GGUF type ids registered in burn-vllm's formats.rs as of 2026-12-21.
-# Keep in sync with ggml-type-enum.md when formats land.
-REGISTERED = {0, 1, 2, 7, 8, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23,
-              29, 30, 39, 40}
+# Raw GGUF type ids registered in burn-vllm's formats.rs as of 2026-12-22
+# (Q5_0, Q2_K and Q2_0 added by PR #162). Keep in sync with
+# ggml-type-enum.md when formats land.
+REGISTERED = {0, 1, 2, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22,
+              23, 29, 30, 39, 40, 42}
 
 KV_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
