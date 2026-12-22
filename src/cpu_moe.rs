@@ -217,6 +217,7 @@ dot_kernels! {
     Iq1M   => [scalar_dequant_block], [],                     [neon::dot_iq1m_q8],        [];
     Iq4Xs  => [scalar_dequant_block], [],                     [neon::dot_iq4xs_q8],       [];
     Q2K    => [scalar_dequant_row],   [],                     [],                          [];
+    Q5_0   => [scalar_dequant_row],   [],                     [],                          [];
 }
 
 /// Materialise one table per kernel family from a list of `(format, kernel)` rows.

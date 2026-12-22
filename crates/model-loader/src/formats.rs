@@ -8,7 +8,7 @@
 
 use crate::ggml::{
     GgmlType, dq_bf16, dq_f16, dq_f32, dq_iq1m, dq_iq1s, dq_iq2s, dq_iq2xs, dq_iq2xxs, dq_iq3s,
-    dq_iq3xxs, dq_iq4nl, dq_iq4xs, dq_mxfp4, dq_nvfp4, dq_q2k, dq_q3k, dq_q4_0, dq_q4k, dq_q5_1,
+    dq_iq3xxs, dq_iq4nl, dq_iq4xs, dq_mxfp4, dq_nvfp4, dq_q2k, dq_q3k, dq_q4_0, dq_q4k, dq_q5_0, dq_q5_1,
     dq_q5k, dq_q6k, dq_q8_0,
 };
 use crate::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
@@ -411,6 +411,18 @@ pub static FORMATS: &[FormatSpec] = &[
         block_bytes: 84,
         kind: FormatKind::KQuant,
         decode: Some(dq_q2k),
+        codebook: None,
+        gpu: GpuPath::DequantF32,
+        caps: FormatCaps(0),
+    },
+    FormatSpec {
+        ty: GgmlType::Q5_0,
+        name: "Q5_0",
+        gguf_id: 6,
+        block_elems: 32,
+        block_bytes: 22,
+        kind: FormatKind::Plain,
+        decode: Some(dq_q5_0),
         codebook: None,
         gpu: GpuPath::DequantF32,
         caps: FormatCaps(0),
