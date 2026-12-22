@@ -42,11 +42,12 @@ pub enum GgmlType {
     Iq4Xs,
     Q2K,
     Q5_0,
+    Q2_0,
 }
 
 impl GgmlType {
     /// Number of variants, one per row of [`FORMATS`](crate::formats::FORMATS).
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 24;
 
     /// Every [`GgmlType`] variant, in [`index`](Self::index) order.
     pub const ALL: &'static [Self] = &[
@@ -73,6 +74,7 @@ impl GgmlType {
         Self::Iq4Xs,
         Self::Q2K,
         Self::Q5_0,
+        Self::Q2_0,
     ];
 
     /// Dense index into [`FORMATS`](crate::formats::FORMATS).
@@ -105,6 +107,7 @@ impl GgmlType {
             Self::Iq4Xs => 20,
             Self::Q2K => 21,
             Self::Q5_0 => 22,
+            Self::Q2_0 => 23,
         }
     }
 
@@ -398,6 +401,19 @@ pub(crate) fn dq_q5_0(src: &[u8], out: &mut [f32]) {
             let x1 = ((qs[j] >> 4) as u32 | xh_1) as i32 - 16;
             y[j] = x0 as f32 * d;
             y[j + 16] = x1 as f32 * d;
+        }
+    }
+}
+
+/// ggml dequantize_row_q2_0: f16 d, then 16 bytes of 2-bit quants
+/// (byte j/4, bit offset (j%4)*2); q - 1 maps 00/01/10/11 to -1/0/+1/+2.
+pub(crate) fn dq_q2_0(src: &[u8], out: &mut [f32]) {
+    for (y, b) in out.chunks_exact_mut(64).zip(src.chunks_exact(18)) {
+        let d = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let qs = &b[2..18];
+        for j in 0..64 {
+            let q = (qs[j / 4] >> ((j % 4) * 2)) & 0x03;
+            y[j] = (q as i32 - 1) as f32 * d;
         }
     }
 }

@@ -10,7 +10,7 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 
 ### Inputs & Outputs
 - Weights `W`: `[N, K]` quantized in GGML block order along `K` (`K` must be a multiple of the format's block size; see `burn_vllm_loader::GgmlType::layout`).
-  - Supported formats: `F32`, `F16`, `BF16`, `Q8_0`, `MXFP4`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S` (plus host-dequantized `Q5_1`, `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `Q2_K`, `Q5_0`).
+  - Supported formats: `F32`, `F16`, `BF16`, `Q8_0`, `MXFP4`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S` (plus host-dequantized `Q5_1`, `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `Q2_K`, `Q5_0`, `Q2_0`).
 - Activations `X`: `[M, K]` in `f32`.
 - Output `Y`: `[M, N]` in `f32`.
 - For `qmatmul_swiglu`: two weight matrices `G`, `U` of shape `[N, K]`, `X: [M, K]`, output `Y: [M, N]`.
@@ -46,6 +46,11 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 - Block: 22 bytes per 32 elements — f16 `d`, then a u32 LE of 5th bits (bit `j` for element `j`, bit `j+12` for element `j+16`), then 16 nibble bytes.
 - Math: `x0 = ((qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10)) - 16`, `x1 = ((qs[j] >> 4) | ((qh >> (j+12)) & 0x10)) - 16`; `y[j] = x0 * d`, `y[j+16] = x1 * d`, in `f32`.
 - Contract: bit-identical to ggml `dequantize_row_q5_0`. Verified bit-exact against an independent Python float32 reference (`tools/q5_0/gen_vectors.py`) on seeded random blocks (always-on fixture test) and on 192 real blocks from an unsloth UD checkpoint; the CPU dot is the scalar dequant-then-dot fallback (`cpu=fallback` in the startup report) until a dedicated kernel exists.
+
+### Q2_0 host dequant (`lm_loader::dequant`, `dq_q2_0`)
+- Block: 18 bytes per 64 elements — f16 `d`, then 16 bytes of 2-bit quants (byte `j/4`, bit offset `(j%4)*2`).
+- Math: `q = (qs[j/4] >> ((j%4)*2)) & 3`; `y[j] = (q - 1) * d` (00=-1, 01=0, 10=+1, 11=+2), in `f32`.
+- Contract: bit-identical to ggml `dequantize_row_q2_0`. Verified bit-exact against an independent Python float32 reference (`tools/q2_0/gen_vectors.py`) on seeded random blocks (always-on fixture test) and on real blocks from an unsloth UD checkpoint; the CPU dot is the scalar dequant-then-dot fallback (`cpu=fallback` in the startup report) until a dedicated kernel exists.
 
 ### Negative-Control Cases
 - `K` not divisible by format `block_size` must be rejected at load/layout time (`LayoutError::BlockAlignment`).
