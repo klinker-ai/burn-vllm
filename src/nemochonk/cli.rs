@@ -67,10 +67,17 @@ fn prompt_ids_from(
     text: &str,
 ) -> Result<Vec<u32>> {
     if let Some(ids) = ids {
-        return Ok(ids
+        // Empty entries (e.g. a trailing comma) are tolerated; anything else
+        // that does not parse is an error, not a silently dropped token.
+        return ids
             .split(',')
-            .filter_map(|t| t.trim().parse::<u32>().ok())
-            .collect());
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| {
+                t.trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("nemochonk: bad NEMO_PROMPT_IDS entry {t:?}"))
+            })
+            .collect();
     }
     let tok = tok.context(
         "nemochonk: no tokenizer found; pass --tokenizer <tokenizer.json> or set NEMO_PROMPT_IDS",
@@ -257,9 +264,12 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
             }
             None => {
                 let st = st.as_mut().expect("plain decode keeps its state");
+                // Same limit as the speculative path: never decode past the
+                // model's maximum position, whatever --ctx says.
+                let limit = args.ctx.min(cfg.max_pos);
                 for _ in 0..args.n {
-                    if st.pos >= args.ctx {
-                        eprintln!("nemochonk: context limit {} reached", args.ctx);
+                    if st.pos >= limit {
+                        eprintln!("nemochonk: context limit {} reached", limit);
                         break;
                     }
                     let next = sampler.sample(&logits);
@@ -291,19 +301,28 @@ fn run_model(args: &Cli, mut model: NemoModel, tok: Option<tokenizer::Tokenizer>
 
 /// Appends next-token logits to `$NEMO_LOGITS` as raw little-endian f32 (the
 /// format the L2 harness reads); a no-op when the variable is unset.
+/// Appends next-token logits to `$NEMO_LOGITS` as raw little-endian f32 (the
+/// format the L2 harness reads); a no-op when the variable is unset, and
+/// open/write failures are reported on stderr rather than swallowed.
 fn dump_logits(logits: &[f32]) {
     let Some(path) = std::env::var_os("NEMO_LOGITS") else {
         return;
     };
-    let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
-    else {
-        return;
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("nemochonk: cannot open {}: {e}", path.to_string_lossy());
+            return;
+        }
     };
     let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let _ = f.write_all(&bytes);
+    if let Err(e) = f.write_all(&bytes) {
+        eprintln!("nemochonk: cannot write {}: {e}", path.to_string_lossy());
+    }
 }
 
 /// Prints one generated token: its bytes through the tokenizer, or the id.
@@ -362,6 +381,16 @@ mod tests {
             [1, 2, 3]
         );
         assert!(prompt_ids_from(None, None, "text").is_err());
+    }
+
+    #[test]
+    fn prompt_ids_reject_bad_entries() {
+        assert!(prompt_ids_from(Some("1,x,3"), None, "ignored").is_err());
+        // A trailing comma is tolerated, garbage is not.
+        assert_eq!(
+            prompt_ids_from(Some("1,2,"), None, "ignored").unwrap(),
+            [1, 2]
+        );
     }
 
     #[test]
