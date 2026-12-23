@@ -1,6 +1,7 @@
 //! Backend-neutral GGUF (v2/v3) loader, GGML block layouts, f32 dequantization, and
 //! strict error reporting.
 
+pub mod engram;
 pub mod error;
 pub mod exl3;
 #[cfg(target_arch = "aarch64")]
@@ -15,6 +16,10 @@ pub mod safetensors;
 #[cfg(test)]
 pub(crate) mod test_gguf;
 
+pub use engram::{
+    CausalCrossTokenizerBridge, DEAD_TOKEN, EngramOptions, HashBridgeError, ShuffleOptions,
+    VocabPiece, compute_engram_row_ids, match_shared_vocabulary, shuffle_in_bucket,
+};
 pub use error::{
     Error, Exl3Error, LayoutError, ParseError, Result, SafetensorsError, ValidationError, ValueKind,
 };
