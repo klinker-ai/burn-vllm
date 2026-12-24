@@ -184,3 +184,26 @@ for what was demonstrated above - the patched build runs the pinned file,
 produces timings, and its per-step logits agree with ours on top-1 for the
 recorded prompt with cosine >= 0.98 - but the band is too wide to gate on the
 logits themselves.
+
+## Hy4.1-flash comparison (2026-12-24)
+
+Weights: AngelSlim Hy4.1-flash-GGUF Q4_K_M shards
+(`Hy4.1-flash-Q4_K_M-0000{1,2}-of-00002.gguf`, 156.78 GiB, 222.68 B params),
+in `/mnt/models-3/Hy4.1-flash-GGUF`. Host: same Ampere Altra, CPU-only, both
+engines pinned to NUMA node 0 (cores 0-31), 32 threads, warm page cache.
+
+| engine | build | pp512 tok/s | tg128 tok/s |
+|---|---|---:|---:|
+| llama.cpp | PR #32517 head `6234f7e` | 45.55 +/- 0.55 (3 reps) | 4.63 +/- 0.01 (3 reps) |
+| burn-vllm | branch `add-f8-e4m3` (master + F8_E4M3) | ~7.8 (65.4 s wall / 512) | ~2.5 (52.3 s wall / 128) |
+
+burn-vllm wall times include ~0.7 s mmap load and first-touch page faults;
+its default prefill is token-by-token (batched prefill is opt-in), the likely
+main prefill gap. Other lanes were active on the host during parts of the
+runs, so treat the burn-vllm numbers as upper-bound noise.
+
+Engine loadability of these shards (empirical, same day): llama.cpp v1.2.0
+and master refuse them (bare F8_E4M3 PLE table without `.scale`,
+`ggml_needs_scale`); ik_llama.cpp master also fails; the PR #32517 head build
+and burn-vllm load and run them. Strata PR #7120, the README's other endorsed
+engine, is also closed unmerged.
