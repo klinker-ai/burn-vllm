@@ -2,9 +2,9 @@
 
 Upstream enum per ggml `ggml.h` / `docs/gguf.md`; ggml 1.0 (Nov 2025) added
 the 41+ entries. Verify against the current ggml source before implementing
-anything — never guess a block layout. Status checked 2026-12-22 against
-`crates/model-loader/src/formats.rs` (24 registered formats; Q5_0, Q2_K and
-Q2_0 landed in PR #162).
+anything — never guess a block layout. Status checked 2026-12-24 against
+`crates/model-loader/src/formats.rs` (25 registered formats; Q5_0, Q2_K and
+Q2_0 landed in PR #162, F8_E4M3 in this PR).
 
 | id | name | registered | notes |
 |----|------|-----------|-------|
@@ -42,7 +42,7 @@ Q2_0 landed in PR #162).
 | 40 | NVFP4 | yes | host-dequant only on GPU |
 | 41 | Q1_0 | no | ggml 1.0 |
 | 42 | Q2_0 | yes | landed in PR #162; ggml 1.0, 73 tensors in local scan (unsloth Inkling-2-Mini UD-*) |
-| 43 | F8_E4M3 | no | ggml 1.0 (reported; verify against current ggml source) |
+| 43 | F8_E4M3 | yes | ggml 1.0; 3 tensors in local scan (AngelSlim Hy4.1-flash-GGUF `per_layer_token_embd.weight`, one per shard-2 file) |
 | 142 | PQ2_0 | no | prism-ml custom (Ternary Bonsai), NOT upstream; 402 tensors in local scan |
 | 143 | PTQ1_0 | no | prism-ml custom (Ternary Bonsai), NOT upstream |
 
@@ -55,7 +55,8 @@ Track as a research issue instead.
 140 GGUF files under `/mnt/models` and `/mnt/models-3`, header-only scan with
 `scan-gguf-types.py`. Raw ids appearing but not registered at scan time.
 Update 2026-12-22: Q5_0 (6), Q2_K (10) and Q2_0 (42) landed in PR #162 and
-are now registered; only the custom prism-ml ids (142/143) remain
+are now registered. Update 2026-12-24: F8_E4M3 (43) registered (this PR);
+only the custom prism-ml ids (142/143) remain
 unsupported:
 
 | id | tensors | where | status |
@@ -63,6 +64,7 @@ unsupported:
 | 6 (Q5_0) | 9 | unsloth MTP drafts (`hc_attn_up`/`hc_ffn_up`), Inkling-2-Mini-UD-IQ4_XS experts | registered in #162 |
 | 10 (Q2_K) | 344 | Kolibri-1-Q2_K (301, full model), GSQ-RCO IQ3_S/IQ3_XXS mixes, kolibri apex token_embd, DeepSeek-V4.1 donor ffn_down_exps | registered in #162 |
 | 42 (Q2_0) | 73 | unsloth Inkling-2-Mini UD-IQ1_M/UD-IQ1_S/UD-IQ2_XXS/UD-Q2_K_XL `ffn_down_exps` | registered in #162 |
+| 43 (F8_E4M3) | 3 | AngelSlim Hy4.1-flash-GGUF shard-2 files (`per_layer_token_embd.weight`) | registered in this PR |
 | 142 (PQ2_0) | 402 | prism-ml Ternary-Bonsai-2-27B-PQ2_0 (custom) | still unsupported |
 
 Re-run the scan after adding models; update this table and the registered
