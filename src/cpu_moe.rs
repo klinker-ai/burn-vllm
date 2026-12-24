@@ -219,6 +219,7 @@ dot_kernels! {
     Q2K    => [scalar_dequant_row],   [],                     [],                          [];
     Q5_0   => [scalar_dequant_row],   [],                     [],                          [];
     Q2_0   => [scalar_dequant_row],   [],                     [],                          [];
+    F8E4M3 => [scalar_dequant_row],   [],                     [],                          [];
 }
 
 /// Materialise one table per kernel family from a list of `(format, kernel)` rows.

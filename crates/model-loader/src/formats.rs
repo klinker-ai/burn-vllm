@@ -7,9 +7,9 @@
 //! the completeness tests at the bottom fail if any of the three is missing.
 
 use crate::ggml::{
-    GgmlType, dq_bf16, dq_f16, dq_f32, dq_iq1m, dq_iq1s, dq_iq2s, dq_iq2xs, dq_iq2xxs, dq_iq3s,
-    dq_iq3xxs, dq_iq4nl, dq_iq4xs, dq_mxfp4, dq_nvfp4, dq_q2_0, dq_q2k, dq_q3k, dq_q4_0, dq_q4k,
-    dq_q5_0, dq_q5_1, dq_q5k, dq_q6k, dq_q8_0,
+    GgmlType, dq_bf16, dq_f8_e4m3, dq_f16, dq_f32, dq_iq1m, dq_iq1s, dq_iq2s, dq_iq2xs, dq_iq2xxs,
+    dq_iq3s, dq_iq3xxs, dq_iq4nl, dq_iq4xs, dq_mxfp4, dq_nvfp4, dq_q2_0, dq_q2k, dq_q3k, dq_q4_0,
+    dq_q4k, dq_q5_0, dq_q5_1, dq_q5k, dq_q6k, dq_q8_0,
 };
 use crate::iq_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
 
@@ -435,6 +435,18 @@ pub static FORMATS: &[FormatSpec] = &[
         block_bytes: 18,
         kind: FormatKind::Plain,
         decode: Some(dq_q2_0),
+        codebook: None,
+        gpu: GpuPath::DequantF32,
+        caps: FormatCaps(0),
+    },
+    FormatSpec {
+        ty: GgmlType::F8E4M3,
+        name: "F8_E4M3",
+        gguf_id: 43,
+        block_elems: 1,
+        block_bytes: 1,
+        kind: FormatKind::Plain,
+        decode: Some(dq_f8_e4m3),
         codebook: None,
         gpu: GpuPath::DequantF32,
         caps: FormatCaps(0),

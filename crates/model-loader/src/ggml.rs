@@ -43,11 +43,12 @@ pub enum GgmlType {
     Q2K,
     Q5_0,
     Q2_0,
+    F8E4M3,
 }
 
 impl GgmlType {
     /// Number of variants, one per row of [`FORMATS`](crate::formats::FORMATS).
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 25;
 
     /// Every [`GgmlType`] variant, in [`index`](Self::index) order.
     pub const ALL: &'static [Self] = &[
@@ -75,6 +76,7 @@ impl GgmlType {
         Self::Q2K,
         Self::Q5_0,
         Self::Q2_0,
+        Self::F8E4M3,
     ];
 
     /// Dense index into [`FORMATS`](crate::formats::FORMATS).
@@ -108,6 +110,7 @@ impl GgmlType {
             Self::Q2K => 21,
             Self::Q5_0 => 22,
             Self::Q2_0 => 23,
+            Self::F8E4M3 => 24,
         }
     }
 
@@ -416,6 +419,30 @@ pub(crate) fn dq_q2_0(src: &[u8], out: &mut [f32]) {
             y[j] = (q as i32 - 1) as f32 * d;
         }
     }
+}
+
+/// ggml dequantize_row_f8_e4m3 (OCP FP8 E4M3 rev 1.1): one byte per element;
+/// 0x7F/0xFF are NaN, exp == 0 is subnormal man * 2^-9, else
+/// (1 + man/8) * 2^(exp-7) built bit-exactly, sign bit passed through.
+pub(crate) fn dq_f8_e4m3(src: &[u8], out: &mut [f32]) {
+    for (o, &b) in out.iter_mut().zip(src.iter()) {
+        *o = f8_e4m3_to_f32(b);
+    }
+}
+
+fn f8_e4m3_to_f32(x: u8) -> f32 {
+    let ax = x & 0x7F;
+    if ax == 0x7F {
+        return f32::NAN;
+    }
+    let exp = u32::from(ax >> 3);
+    let man = u32::from(ax & 0x7);
+    let value = if exp == 0 {
+        man as f32 * (1.0f32 / 512.0f32)
+    } else {
+        f32::from_bits(((exp + 120) << 23) | (man << 20))
+    };
+    f32::from_bits(value.to_bits() | (u32::from(x & 0x80) << 24))
 }
 
 pub(crate) fn dq_q5_1(src: &[u8], out: &mut [f32]) {
