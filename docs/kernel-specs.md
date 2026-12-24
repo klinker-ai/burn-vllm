@@ -10,7 +10,7 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 
 ### Inputs & Outputs
 - Weights `W`: `[N, K]` quantized in GGML block order along `K` (`K` must be a multiple of the format's block size; see `burn_vllm_loader::GgmlType::layout`).
-  - Supported formats: `F32`, `F16`, `BF16`, `Q8_0`, `MXFP4`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S` (plus host-dequantized `Q5_1`, `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `Q2_K`, `Q5_0`, `Q2_0`).
+  - Supported formats: `F32`, `F16`, `BF16`, `Q8_0`, `MXFP4`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S` (plus host-dequantized `Q5_1`, `NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ4_NL`, `Q2_K`, `Q5_0`, `Q2_0`, `F8_E4M3`).
 - Activations `X`: `[M, K]` in `f32`.
 - Output `Y`: `[M, N]` in `f32`.
 - For `qmatmul_swiglu`: two weight matrices `G`, `U` of shape `[N, K]`, `X: [M, K]`, output `Y: [M, N]`.
@@ -51,6 +51,11 @@ All tensor shapes below use row-major indexing (`[outer, ..., contiguous]`), mat
 - Block: 18 bytes per 64 elements — f16 `d`, then 16 bytes of 2-bit quants (byte `j/4`, bit offset `(j%4)*2`).
 - Math: `q = (qs[j/4] >> ((j%4)*2)) & 3`; `y[j] = (q - 1) * d` (00=-1, 01=0, 10=+1, 11=+2), in `f32`.
 - Contract: bit-identical to ggml `dequantize_row_q2_0`. Verified bit-exact against an independent Python float32 reference (`tools/q2_0/gen_vectors.py`) on seeded random blocks (always-on fixture test) and on real blocks from an unsloth UD checkpoint; the CPU dot is the scalar dequant-then-dot fallback (`cpu=fallback` in the startup report) until a dedicated kernel exists.
+
+### F8_E4M3 host dequant (`lm_loader::dequant`, `dq_f8_e4m3`)
+- Block: 1 byte per element (OCP FP8 E4M3 rev 1.1, ggml 1.0 type id 43).
+- Math: `ax = b & 0x7F`; `ax == 0x7F` → NaN; `exp = ax >> 3`, `man = ax & 7`; `exp == 0` → subnormal `man * 2^-9`; otherwise f32 bits `((exp + 120) << 23) | (man << 20)`; sign from `b & 0x80`.
+- Contract: bit-identical to ggml `ggml_f8_e4m3_to_fp32`. Verified bit-exact against an independent Python reference (`tools/f8_e4m3/gen_vectors.py`) exhaustively over all 256 byte values (always-on fixture test) and on real rows of `per_layer_token_embd.weight` from the AngelSlim Hy4.1-flash GGUF shards; the CPU dot is the scalar dequant-then-dot fallback (`cpu=fallback` in the startup report) until a dedicated kernel exists.
 
 ### Negative-Control Cases
 - `K` not divisible by format `block_size` must be rejected at load/layout time (`LayoutError::BlockAlignment`).
