@@ -17,7 +17,15 @@ was actually built and run.
   (`d05926e610eaa78888e7ef07e34e8c2d3faa8a6c`, 2026-12-16), the latest release at
   the time of writing. `src/models/hy-v4-flash.cpp` is native there, so no
   architecture patch is needed. Verified 2026-12-24 on a shallow clone: tag and
-  file present. Not yet built or run against a Hy4 checkpoint.
+  file present. Built CPU-only the same day (configure and build exit 0),
+  but loading the AngelSlim Hy4.1-flash Q4_K_M shards fails at model load:
+  `tensor 'per_layer_token_embd.weight' of type f8_e4m3 requires a weight
+  scale, but 'per_layer_token_embd.scale' is missing or not used by this
+  architecture`. The AngelSlim converter stores the PLE lookup table as
+  bare F8_E4M3 without the companion `.scale` tensor mainline requires
+  (the same `ggml_needs_scale` check is present on master in
+  `src/llama-model-loader.cpp`). burn-vllm loads the same files through
+  its own `hy_v4_flash` path, which reads the table without a scale.
 - The quokka patch does NOT apply to `v1.2.0` (`git apply --check` fails on
   `src/llama-arch.h` and `src/llama-model.cpp`, verified 2026-12-24 on a shallow
   clone), so the Matilda-Quokka recipe below stays pinned to `b13085`.
