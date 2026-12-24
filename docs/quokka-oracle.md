@@ -1,16 +1,26 @@
-# Quokka llama.cpp oracle
+# Quokka / Hy4 llama.cpp oracle
 
-The pinned secondary reference for the `quokka` architecture (Matilda-Quokka 1 40B),
-in the spirit of the other oracle entries: pin the oracle, the weights and the recipe,
-and only claim what was actually built and run.
+The pinned secondary reference for the `quokka` architecture (Matilda-Quokka 1 40B)
+and for `hy_v4_flash` (Hy4-flash / Hy4.1-flash GGUFs), in the spirit of the other
+oracle entries: pin the oracle, the weights and the recipe, and only claim what
+was actually built and run.
 
 ## Pins
 
-- llama.cpp base: tag `b13085` (`aa16847d7c49c1094d076dc8e1cdd2413b485a98`).
+- llama.cpp base for `quokka`: tag `b13085` (`aa16847d7c49c1094d076dc8e1cdd2413b485a98`,
+  2026-12-07).
 - Patch: `tools/oracle/quokka-architecture.patch`, from
   `Maincode/Matilda-Quokka-1-40B-GGUF` (`llama.cpp/0001-quokka-architecture.patch`),
   sha256 `269260b4068989cba22b3533a1306de60f56e69afe3ef39791ea8a2656f24b20`.
   It applies cleanly to `b13085` (`git apply --check`).
+- llama.cpp base for `hy_v4_flash`: tag `v1.2.0`
+  (`d05926e610eaa78888e7ef07e34e8c2d3faa8a6c`, 2026-12-16), the latest release at
+  the time of writing. `src/models/hy-v4-flash.cpp` is native there, so no
+  architecture patch is needed. Verified 2026-12-24 on a shallow clone: tag and
+  file present. Not yet built or run against a Hy4 checkpoint.
+- The quokka patch does NOT apply to `v1.2.0` (`git apply --check` fails on
+  `src/llama-arch.h` and `src/llama-model.cpp`, verified 2026-12-24 on a shallow
+  clone), so the Matilda-Quokka recipe below stays pinned to `b13085`.
 - Weights measured: `Matilda-Quokka-1-40B-Q4_K_M.gguf`, 24,333,398,304 bytes,
   sha256 `d0bde88a1025f24dc2ca199b2980e33e7c929ecc3fc976cae8373e5d1947a616`,
   repo `Maincode/Matilda-Quokka-1-40B-GGUF` at revision
