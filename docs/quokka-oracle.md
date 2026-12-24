@@ -13,18 +13,19 @@ was actually built and run.
   `Maincode/Matilda-Quokka-1-40B-GGUF` (`llama.cpp/0001-quokka-architecture.patch`),
   sha256 `269260b4068989cba22b3533a1306de60f56e69afe3ef39791ea8a2656f24b20`.
   It applies cleanly to `b13085` (`git apply --check`).
-- llama.cpp base for `hy_v4_flash`: tag `v1.2.0`
-  (`d05926e610eaa78888e7ef07e34e8c2d3faa8a6c`, 2026-12-16), the latest release at
-  the time of writing. `src/models/hy-v4-flash.cpp` is native there, so no
-  architecture patch is needed. Verified 2026-12-24 on a shallow clone: tag and
-  file present. Built CPU-only the same day (configure and build exit 0),
-  but loading the AngelSlim Hy4.1-flash Q4_K_M shards fails at model load:
-  `tensor 'per_layer_token_embd.weight' of type f8_e4m3 requires a weight
-  scale, but 'per_layer_token_embd.scale' is missing or not used by this
-  architecture`. The AngelSlim converter stores the PLE lookup table as
-  bare F8_E4M3 without the companion `.scale` tensor mainline requires
-  (the same `ggml_needs_scale` check is present on master in
-  `src/llama-model-loader.cpp`). burn-vllm loads the same files through
+- llama.cpp base for `hy_v4_flash`: PR #32517 head
+  `6234f7e6b5a0dfabd9e6d5918f3ff7f881504b5a` (branch `hy4-flash`, via
+  `git fetch origin pull/32517/head:hy4-flash`), per the AngelSlim
+  Hy4.1-flash-GGUF README (fetched 2026-12-24), which states the support
+  is not merged and instructs checking out the PR branch. The PR itself
+  was closed unmerged on 2026-11-26. Empirical 2026-12-24, CPU-only
+  builds on this host: release `v1.2.0` (`d05926e...`) and current master
+  both refuse the AngelSlim Hy4.1-flash Q4_K_M shards at model load -
+  `per_layer_token_embd.weight` is bare F8_E4M3 without the companion
+  `.scale` tensor that `ggml_needs_scale` requires (check present in
+  `src/llama-model-loader.cpp` on both) - and ik_llama.cpp master also
+  fails to load the file. The PR #32517 head build loads and runs the
+  same shards (222.68 B params recognized). burn-vllm loads them through
   its own `hy_v4_flash` path, which reads the table without a scale.
 - The quokka patch does NOT apply to `v1.2.0` (`git apply --check` fails on
   `src/llama-arch.h` and `src/llama-model.cpp`, verified 2026-12-24 on a shallow
