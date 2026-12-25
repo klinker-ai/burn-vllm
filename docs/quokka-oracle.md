@@ -206,4 +206,9 @@ Engine loadability of these shards (empirical, same day): llama.cpp v1.2.0
 and master refuse them (bare F8_E4M3 PLE table without `.scale`,
 `ggml_needs_scale`); ik_llama.cpp master also fails; the PR #32517 head build
 and burn-vllm load and run them. Strata PR #7120, the README's other endorsed
-engine, is also closed unmerged.
+engine, is also closed unmerged. A one-line patch to current master
+(downgrading the `done_getting_tensors` missing-scale throw to a warning;
+commit `a0e0368` on branch `loader-tolerance`) makes master load the shards
+and generate output identical to the PR #32517 head build on the same prompt
+and seed - matmul weights are already scale-checked at creation time, so the
+post-pass only ever fired for non-matmul uses such as embedding lookups.
