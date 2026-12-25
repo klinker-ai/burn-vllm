@@ -221,6 +221,12 @@ pub fn report_format(ty: GgmlType) {
     if cfg!(test) {
         return;
     }
+    // Plain load first: this runs per dequantized row and the swap is an RMW
+    // on a cache line shared by every format; under thread contention the
+    // LL/SC retries cost more than the dequant itself.
+    if REPORTED[ty.index()].load(Ordering::Relaxed) {
+        return;
+    }
     if REPORTED[ty.index()].swap(true, Ordering::Relaxed) {
         return;
     }
