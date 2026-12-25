@@ -1877,6 +1877,230 @@ unsafe fn dot_q6_k_q8_k_repack_blocks_neon(w_row: &[u8], q8s: &[Q8K]) -> f32 {
     acc_f32
 }
 
+/// Multi-token form of [`dot_q4_k_q8_k_repack_blocks_neon`]: `q8s` holds `n`
+/// tokens x `nb` blocks, token-major, and `out` receives one dot per token.
+/// Each token keeps the single-token kernel's exact op sequence (bit-equal
+/// output); the weight loads and nibble extracts are hoisted out of the token
+/// loop and four token accumulator chains interleave to hide the FMA latency.
+/// Tokens beyond a multiple of four run the single-token kernel verbatim.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q4_k_q8_k_multi_exact_neon(w_row: &[u8], q8s: &[Q8K], n: usize, out: &mut [f32]) {
+    use core::arch::aarch64::*;
+    let nb = q8s.len() / n;
+    let lo_mask = vdupq_n_u8(0xF);
+    let mut ti = 0usize;
+    while ti + 4 <= n {
+        let qt: [&[Q8K]; 4] = [
+            &q8s[ti * nb..(ti + 1) * nb],
+            &q8s[(ti + 1) * nb..(ti + 2) * nb],
+            &q8s[(ti + 2) * nb..(ti + 3) * nb],
+            &q8s[(ti + 3) * nb..(ti + 4) * nb],
+        ];
+        let mut acc = [0.0f32; 4];
+        for b in 0..nb {
+            let w = &w_row[b * Q4_K_SIZE..(b + 1) * Q4_K_SIZE];
+            let d_w = f16_at(w, 0);
+            let m_w = f16_at(w, 2);
+            let scales = &w[4..4 + K_SCALE_SIZE];
+            let mut sb_scale = [0.0f32; 4];
+            let mut sb_min = [0.0f32; 4];
+            for t in 0..4 {
+                sb_scale[t] = d_w * qt[t][b].d;
+                sb_min[t] = m_w * qt[t][b].d;
+            }
+            let mut bias = [0i32; 4];
+            for sb in 0..4 {
+                let (sc_lo, m_lo) = get_scale_min_k4(2 * sb, scales);
+                let (sc_hi, m_hi) = get_scale_min_k4(2 * sb + 1, scales);
+                let bytes = &w[16 + sb * 32..16 + sb * 32 + 32];
+                let b0 = vld1q_u8(bytes.as_ptr());
+                let b1 = vld1q_u8(bytes.as_ptr().add(16));
+                let vlo = vreinterpretq_s8_u8(vandq_u8(b0, lo_mask));
+                let vlo2 = vreinterpretq_s8_u8(vandq_u8(b1, lo_mask));
+                let vhi = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+                let vhi2 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+                for t in 0..4 {
+                    let q = &qt[t][b];
+                    let qlo = vld1q_s8(q.qs[64 * sb..].as_ptr());
+                    let qlo2 = vld1q_s8(q.qs[64 * sb + 16..].as_ptr());
+                    let qhi = vld1q_s8(q.qs[64 * sb + 32..].as_ptr());
+                    let qhi2 = vld1q_s8(q.qs[64 * sb + 48..].as_ptr());
+                    let dot_lo = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vlo, qlo))
+                        + vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vlo2, qlo2));
+                    let dot_hi = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vhi, qhi))
+                        + vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vhi2, qhi2));
+                    acc[t] = sb_scale[t].mul_add((sc_lo as i32 * dot_lo) as f32, acc[t]);
+                    acc[t] = sb_scale[t].mul_add((sc_hi as i32 * dot_hi) as f32, acc[t]);
+                    bias[t] += (q.bsums[4 * sb] as i32 + q.bsums[4 * sb + 1] as i32) * m_lo as i32
+                        + (q.bsums[4 * sb + 2] as i32 + q.bsums[4 * sb + 3] as i32) * m_hi as i32;
+                }
+            }
+            for t in 0..4 {
+                // Multiply then subtract, not a fused operation: same shape as
+                // the single-token kernel.
+                let corr = (bias[t] as f32) * sb_min[t];
+                acc[t] -= corr;
+            }
+        }
+        out[ti..ti + 4].copy_from_slice(&acc);
+        ti += 4;
+    }
+    while ti < n {
+        out[ti] = dot_q4_k_q8_k_repack_blocks_neon(w_row, &q8s[ti * nb..(ti + 1) * nb]);
+        ti += 1;
+    }
+}
+
+/// Multi-token form of [`dot_q6_k_q8_k_repack_blocks_neon`]; see
+/// [`dot_q4_k_q8_k_multi_exact_neon`]. The integer accumulation is
+/// order-free, so only the per-block f32 multiply-add chain must stay in
+/// block order, which the outer block loop preserves per token.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q6_k_q8_k_multi_exact_neon(w_row: &[u8], q8s: &[Q8K], n: usize, out: &mut [f32]) {
+    use core::arch::aarch64::*;
+    let nb = q8s.len() / n;
+    let lo_mask = vdupq_n_u8(0xF);
+    let hi_mask = vdupq_n_u8(0x3);
+    let mut ti = 0usize;
+    while ti + 4 <= n {
+        let qt: [&[Q8K]; 4] = [
+            &q8s[ti * nb..(ti + 1) * nb],
+            &q8s[(ti + 1) * nb..(ti + 2) * nb],
+            &q8s[(ti + 2) * nb..(ti + 3) * nb],
+            &q8s[(ti + 3) * nb..(ti + 4) * nb],
+        ];
+        let mut acc = [0.0f32; 4];
+        for b in 0..nb {
+            let w = &w_row[b * Q6_K_SIZE..(b + 1) * Q6_K_SIZE];
+            let scales: [i8; 16] = std::array::from_fn(|i| w[192 + i] as i8);
+            let d_w = f16_at(w, 208);
+            let mut sb_scale = [0.0f32; 4];
+            let mut bias = [0i32; 4];
+            for t in 0..4 {
+                let q = &qt[t][b];
+                sb_scale[t] = d_w * q.d;
+                let mut bi = 0i32;
+                for i in 0..16 {
+                    bi += scales[i] as i32 * q.bsums[i] as i32;
+                }
+                bias[t] = bi << 5;
+            }
+            let mut int_acc = [0i32; 4];
+            for hf in 0..2 {
+                let ql = &w[hf * 64..hf * 64 + 64];
+                let qh = &w[128 + hf * 32..128 + hf * 32 + 32];
+                for g in 0..8 {
+                    let (ql_off, high) = match g {
+                        0 | 1 => (16 * (g % 2), false),
+                        2 | 3 => (32 + 16 * (g % 2), false),
+                        4 | 5 => (16 * (g % 2), true),
+                        _ => (32 + 16 * (g % 2), true),
+                    };
+                    let qh_off = 16 * (g % 2);
+                    let qlv = vld1q_u8(ql.as_ptr().add(ql_off));
+                    let lo = if high {
+                        vshrq_n_u8(qlv, 4)
+                    } else {
+                        vandq_u8(qlv, lo_mask)
+                    };
+                    let qhv = vld1q_u8(qh.as_ptr().add(qh_off));
+                    let hishifted = match g {
+                        0 | 1 => qhv,
+                        2 | 3 => vshrq_n_u8(qhv, 2),
+                        4 | 5 => vshrq_n_u8(qhv, 4),
+                        _ => vshrq_n_u8(qhv, 6),
+                    };
+                    let hi = vshlq_n_u8(vandq_u8(hishifted, hi_mask), 4);
+                    let val = vreinterpretq_s8_u8(vorrq_u8(lo, hi));
+                    for t in 0..4 {
+                        let q = &qt[t][b];
+                        let qv = vld1q_s8(q.qs.as_ptr().add(hf * 128 + g * 16));
+                        let dot = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), val, qv));
+                        int_acc[t] += dot * scales[hf * 8 + g] as i32;
+                    }
+                }
+            }
+            for t in 0..4 {
+                let ia = int_acc[t] - bias[t];
+                acc[t] += (ia as f32) * sb_scale[t];
+            }
+        }
+        out[ti..ti + 4].copy_from_slice(&acc);
+        ti += 4;
+    }
+    while ti < n {
+        out[ti] = dot_q6_k_q8_k_repack_blocks_neon(w_row, &q8s[ti * nb..(ti + 1) * nb]);
+        ti += 1;
+    }
+}
+
+/// Multi-token dot over one Q4_K weight row, bit-equal to calling
+/// [`dot_q4_k_q8_k_repack_blocks`] once per token. `q8s` holds `n` tokens x
+/// `nb` blocks, token-major; `out` receives one f32 per token. Used by hy4's
+/// grouped expert dispatch, where one weight row serves every token that
+/// selected the expert.
+pub fn dot_q4_k_q8_k_row_multi_exact(
+    w_row: &[u8],
+    q8s: &[Q8K],
+    n: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    if n == 0 || !q8s.len().is_multiple_of(n) || out.len() < n {
+        bail!("bad Q4_K multi-exact shape");
+    }
+    let nb = q8s.len() / n;
+    if w_row.len() < nb * Q4_K_SIZE {
+        bail!(
+            "Q4_K row needs {} bytes, got {}",
+            nb * Q4_K_SIZE,
+            w_row.len()
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dotprod_available() {
+        // SAFETY: DotProd support detected at runtime.
+        unsafe { dot_q4_k_q8_k_multi_exact_neon(w_row, q8s, n, out) };
+        return Ok(());
+    }
+    for ti in 0..n {
+        out[ti] = dot_q4_k_q8_k_repack_blocks(w_row, &q8s[ti * nb..(ti + 1) * nb])?;
+    }
+    Ok(())
+}
+
+/// Multi-token dot over one Q6_K weight row; see
+/// [`dot_q4_k_q8_k_row_multi_exact`].
+pub fn dot_q6_k_q8_k_row_multi_exact(
+    w_row: &[u8],
+    q8s: &[Q8K],
+    n: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    if n == 0 || !q8s.len().is_multiple_of(n) || out.len() < n {
+        bail!("bad Q6_K multi-exact shape");
+    }
+    let nb = q8s.len() / n;
+    if w_row.len() < nb * Q6_K_SIZE {
+        bail!(
+            "Q6_K row needs {} bytes, got {}",
+            nb * Q6_K_SIZE,
+            w_row.len()
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dotprod_available() {
+        // SAFETY: DotProd support detected at runtime.
+        unsafe { dot_q6_k_q8_k_multi_exact_neon(w_row, q8s, n, out) };
+        return Ok(());
+    }
+    for ti in 0..n {
+        out[ti] = dot_q6_k_q8_k_repack_blocks(w_row, &q8s[ti * nb..(ti + 1) * nb])?;
+    }
+    Ok(())
+}
+
 pub fn dot_q4_k_q8_k_repack_blocks(w_row: &[u8], q8s: &[Q8K]) -> Result<f32> {
     if w_row.len() < q8s.len() * Q4_K_SIZE {
         bail!(
@@ -2118,6 +2342,64 @@ mod tests {
             let neon6 = dot_q6_k_q8_k_repack_blocks(&w6, &q8s).unwrap();
             let ref6 = dot_q6_k_q8_k_repack_blocks_scalar(&w6, &q8s);
             assert_eq!(neon6.to_bits(), ref6.to_bits(), "q6k case {case}");
+        }
+    }
+
+    /// The multi-exact row kernels must be bit-equal to the per-token
+    /// `repack_blocks` dots: hy4's grouped expert dispatch replaces the
+    /// per-(row, token) calls with one multi-token call per row, which is
+    /// only sound if every output keeps the same op sequence. (The older
+    /// `row_multi` kernels fail this gate -- different reduction order.)
+    #[test]
+    fn row_multi_exact_bit_equal_repack_blocks() {
+        if !dotprod_available() {
+            eprintln!("skipping: host has no DotProd support");
+            return;
+        }
+        let mut s = 0xfeed_beef_cafe_f00du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for case in 0..32usize {
+            let nb = 1 + case % 6;
+            let n = 1 + case % 5;
+            let mut w4 = vec![0u8; nb * Q4_K_SIZE];
+            let mut w6 = vec![0u8; nb * Q6_K_SIZE];
+            for b in w4.iter_mut().chain(w6.iter_mut()) {
+                *b = next() as u8;
+            }
+            let mut q_all = Vec::new();
+            let mut ref4 = Vec::new();
+            let mut ref6 = Vec::new();
+            for _ in 0..n {
+                let x: Vec<f32> = (0..QK_K * nb)
+                    .map(|_| ((next() % 16_384) as i32 - 8192) as f32 / 8192.0)
+                    .collect();
+                let q8s = quantize_q8_k_blocks(&x).expect("quantize");
+                ref4.push(dot_q4_k_q8_k_repack_blocks(&w4, &q8s).unwrap());
+                ref6.push(dot_q6_k_q8_k_repack_blocks(&w6, &q8s).unwrap());
+                q_all.extend(q8s);
+            }
+            let mut out = vec![0.0f32; n];
+            dot_q4_k_q8_k_row_multi_exact(&w4, &q_all, n, &mut out).unwrap();
+            for ti in 0..n {
+                assert_eq!(
+                    out[ti].to_bits(),
+                    ref4[ti].to_bits(),
+                    "q4k case {case} token {ti}"
+                );
+            }
+            dot_q6_k_q8_k_row_multi_exact(&w6, &q_all, n, &mut out).unwrap();
+            for ti in 0..n {
+                assert_eq!(
+                    out[ti].to_bits(),
+                    ref6[ti].to_bits(),
+                    "q6k case {case} token {ti}"
+                );
+            }
         }
     }
 
