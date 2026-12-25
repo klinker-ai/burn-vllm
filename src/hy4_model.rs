@@ -656,6 +656,36 @@ fn experts_matvec_grouped_with(
                     return;
                 }
                 let base = &raw[e * per..(e + 1) * per];
+                // K-quant path: one multi-token kernel call per row serves the
+                // whole group, bit-equal to the per-token dots below.
+                if let Some(qs) = q8s {
+                    let g = grp.len();
+                    let nb = qs[0].len();
+                    let mut qcat = Vec::with_capacity(g * nb);
+                    for &(ti, slot) in grp {
+                        let qi = if per_slot { ti * n_used + slot } else { ti };
+                        qcat.extend_from_slice(&qs[qi]);
+                    }
+                    let mut tmp = vec![0.0f32; g];
+                    for r in 0..rows {
+                        let row = &base[r * rb..(r + 1) * rb];
+                        match t.ty {
+                            GgmlType::Q4K => {
+                                crate::q8k::dot_q4_k_q8_k_row_multi_exact(row, &qcat, g, &mut tmp)
+                                    .expect("hy4: q4k multi-exact")
+                            }
+                            GgmlType::Q6K => {
+                                crate::q8k::dot_q6_k_q8_k_row_multi_exact(row, &qcat, g, &mut tmp)
+                                    .expect("hy4: q6k multi-exact")
+                            }
+                            _ => unreachable!("kquant plan covers Q4_K/Q6_K only"),
+                        }
+                        for gi in 0..g {
+                            out_e[gi * rows + r] = tmp[gi];
+                        }
+                    }
+                    return;
+                }
                 for r in 0..rows {
                     let row = &base[r * rb..(r + 1) * rb];
                     for (gi, &(ti, slot)) in grp.iter().enumerate() {
