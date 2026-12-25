@@ -270,16 +270,34 @@ fn dot_dequant(ty: GgmlType, scratch: &[f32], x: &[f32]) -> f32 {
     if ty == GgmlType::Bf16 {
         let mut acc = 0.0f64;
         for (a, &b) in scratch.iter().zip(x) {
-            // ggml_fp32_to_bf16: round-to-nearest-even on the top 16 bits.
-            let bits = b.to_bits();
-            let rounded = bits.wrapping_add(0x8000 + ((bits >> 16) & 1)) >> 16;
-            let b = f32::from_bits(rounded << 16);
-            acc += f64::from(a * b);
+            acc += f64::from(a * round_bf16(b));
         }
         acc as f32
     } else {
         scratch.iter().zip(x).map(|(a, b)| a * b).sum()
     }
+}
+
+/// Round-to-nearest-even to BF16 and back, as ggml_fp32_to_bf16 does on the
+/// top 16 bits.
+fn round_bf16(b: f32) -> f32 {
+    let bits = b.to_bits();
+    let rounded = bits.wrapping_add(0x8000 + ((bits >> 16) & 1)) >> 16;
+    f32::from_bits(rounded << 16)
+}
+
+/// BF16 row dot matching the oracle's ggml_vec_dot_bf16 on aarch64: the weight
+/// widens exactly (u16 << 16), the activation is pre-rounded to BF16, products
+/// are f32 (exact for BF16 operands) accumulated in f64 in ascending order,
+/// converted once at the end. Fused with the dequant so no scratch row is
+/// materialized; bit-identical to dequant-then-dot_dequant.
+fn dot_bf16_row(row: &[u8], x_rounded: &[f32]) -> f32 {
+    let mut acc = 0.0f64;
+    for (c, &b) in row.as_chunks::<2>().0.iter().zip(x_rounded) {
+        let a = f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+        acc += f64::from(a * b);
+    }
+    acc as f32
 }
 
 fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
@@ -289,6 +307,11 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let qx = (t.ty == GgmlType::Q8_0 && q8dot_enabled() && x.len() % 32 == 0)
         .then(|| QuantX::from_f32(x));
+    // BF16 rows dot against the activation rounded to BF16; the rounding is
+    // per-element, so hoist it out of the per-row loop (it was repeated for
+    // every one of the rows).
+    let x_bf16 =
+        (t.ty == GgmlType::Bf16).then(|| x.iter().map(|&b| round_bf16(b)).collect::<Vec<_>>());
     let mut out = vec![0.0f32; rows];
     let chunk = rayon_chunk_size(rows);
     out.par_chunks_mut(chunk).enumerate().for_each_init(
@@ -301,6 +324,8 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
                     dot_q8(t.ty, row, qx, x)
                 } else if t.ty == GgmlType::F32 {
                     crate::cpu_moe::dot_scalar(t.ty, row, x)
+                } else if let Some(xr) = &x_bf16 {
+                    dot_bf16_row(row, xr)
                 } else {
                     dequant(t.ty, row, scratch).expect("hy4: row length");
                     dot_dequant(t.ty, scratch, x)
