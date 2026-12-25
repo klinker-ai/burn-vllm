@@ -190,6 +190,7 @@ pub struct Model<'a> {
     g: &'a Gguf,
     pub cfg: Config,
     shard2: Option<std::path::PathBuf>,
+    engram: Option<crate::hy4_engram::Engram<'a>>,
 }
 
 /// Dump directory from `HY4_DUMP`; `None` means every dump is a no-op.
@@ -1706,7 +1707,16 @@ struct TokenWork {
 
 impl<'a> Model<'a> {
     pub fn new(g: &'a Gguf, cfg: Config, shard2: Option<std::path::PathBuf>) -> Result<Self> {
-        Ok(Self { g, cfg, shard2 })
+        let engram = shard2
+            .as_deref()
+            .map(|p| crate::hy4_engram::Engram::new(g, p, &cfg))
+            .transpose()?;
+        Ok(Self {
+            g,
+            cfg,
+            shard2,
+            engram,
+        })
     }
 
     pub fn config(&self) -> &Config {
@@ -1739,11 +1749,7 @@ impl<'a> Model<'a> {
         let mut logits = Vec::new();
         for chunk in tokens.chunks(bsz) {
             st.fa_ubatch = chunk.len();
-            let engram = self
-                .shard2
-                .as_ref()
-                .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
-                .transpose()?;
+            let engram = self.engram.as_ref();
             let mut works = Vec::with_capacity(chunk.len());
             // Tokens earlier in this chunk are not committed to `st` yet, but the
             // Engram n-gram hash must see them just as the sequential path would.
@@ -1759,9 +1765,7 @@ impl<'a> Model<'a> {
                 let b = format!("blk.{il}.");
                 // Phase 1: Engram per token; iHC gates and the attention
                 // projections batched across the chunk (same per-row dots).
-                phase_time::time(0, || {
-                    self.layer_pre_many(&mut works, il, &b, engram.as_ref())
-                })?;
+                phase_time::time(0, || self.layer_pre_many(&mut works, il, &b, engram))?;
                 // Phase 2: one Rayon dispatch for q_nope @ wk_b across every token/head.
                 let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
                 let qnope: Vec<Vec<f32>> = works.iter().map(|w| w.qnope.clone()).collect();
@@ -1836,16 +1840,11 @@ impl<'a> Model<'a> {
 
     fn forward_one(&self, st: &mut State, token: u32, need_logits: bool) -> Result<Vec<f32>> {
         let mut w = phase_time::time(0, || self.token_work(st, token, st.pos))?;
-        let engram = phase_time::time(0, || {
-            self.shard2
-                .as_ref()
-                .map(|p| crate::hy4_engram::Engram::new(self.g, p, &self.cfg))
-                .transpose()
-        })?;
+        let engram = self.engram.as_ref();
         for il in 0..self.cfg.n_layers - self.cfg.nextn_layers {
             DUMP_LAYER.store(il, Ordering::Relaxed);
             let b = format!("blk.{il}.");
-            phase_time::time(0, || self.layer_pre(&mut w, il, &b, engram.as_ref()))?;
+            phase_time::time(0, || self.layer_pre(&mut w, il, &b, engram))?;
             let (kt, kraw) = tensor(self.g, &format!("{b}attn_k_b.weight"))?;
             w.qabsorbed = phase_time::time(1, || {
                 heads_matvec_many(kt, kraw, self.cfg.head_counts[il], &[w.qnope.clone()])

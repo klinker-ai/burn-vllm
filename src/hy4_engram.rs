@@ -187,7 +187,11 @@ impl LookupTable {
 /// The four Engram modules of Hy4-flash, usable without changing the common forward.
 pub struct Engram<'a> {
     g1: &'a Gguf,
-    cfg: &'a Config,
+    ple_ngram: usize,
+    ple_heads_per_ngram: usize,
+    hidden: usize,
+    hc_count: usize,
+    ple_head_dim: usize,
     token_map: Vec<u32>,
     ple_layers: Vec<usize>,
     multipliers: Vec<u64>,
@@ -200,7 +204,7 @@ pub struct Engram<'a> {
 
 impl<'a> Engram<'a> {
     /// `shard2` is the second GGUF, containing the F8_E4M3 lookup tensor.
-    pub fn new(g1: &'a Gguf, shard2: &Path, cfg: &'a Config) -> Result<Self> {
+    pub fn new(g1: &'a Gguf, shard2: &Path, cfg: &Config) -> Result<Self> {
         let p = "hy_v4_flash.";
         let u64s = |key: &str| -> Result<Vec<u64>> {
             g1.meta_array(&format!("{p}{key}"))?
@@ -263,7 +267,11 @@ impl<'a> Engram<'a> {
         );
         Ok(Self {
             g1,
-            cfg,
+            ple_ngram: cfg.ple_ngram,
+            ple_heads_per_ngram: cfg.ple_heads_per_ngram,
+            hidden: cfg.hidden,
+            hc_count: cfg.hc_count,
+            ple_head_dim: cfg.ple_head_dim,
             token_map,
             ple_layers,
             multipliers,
@@ -287,9 +295,9 @@ impl<'a> Engram<'a> {
 
     fn hash(&self, e: usize, token: u32, prev: &[u32]) -> (Vec<i32>, Vec<bool>) {
         hash_ids(
-            self.cfg.ple_ngram,
-            self.cfg.ple_heads_per_ngram,
-            &self.multipliers[e * self.cfg.ple_ngram..(e + 1) * self.cfg.ple_ngram],
+            self.ple_ngram,
+            self.ple_heads_per_ngram,
+            &self.multipliers[e * self.ple_ngram..(e + 1) * self.ple_ngram],
             &self.primes[e * self.n_cols..(e + 1) * self.n_cols],
             &self.offsets[e * self.n_cols..(e + 1) * self.n_cols],
             self.pad,
@@ -321,8 +329,8 @@ impl<'a> Engram<'a> {
         let e = self
             .engram_index(layer)
             .context("layer has no Engram/PLE module")?;
-        let n = self.cfg.hidden;
-        let hc = self.cfg.hc_count;
+        let n = self.hidden;
+        let hc = self.hc_count;
         ensure!(
             streams.len() == n * hc,
             "expected {} stream elements, got {}",
@@ -333,7 +341,7 @@ impl<'a> Engram<'a> {
 
         // Gather and RMS-norm each looked-up head row, then apply its norm weight
         // and the n-gram validity mask.
-        let d = self.cfg.ple_head_dim;
+        let d = self.ple_head_dim;
         let ln = self.f32_vec(
             &format!("blk.{layer}.engram_lookup_norm.weight"),
             d * ids.len(),
