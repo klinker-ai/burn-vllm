@@ -793,9 +793,9 @@ fn experts_matvec_pair_grouped(
 ///
 /// `inputs[i]` is one token's head-major activation `[heads * cols]`; the result is the
 /// same-shaped concatenation of `heads` matvecs against `W[.., .., h]`. With prefill
-/// batching enabled every (token, head, row) is one Rayon dispatch; otherwise the
-/// original serial token/head/row loops are used. Both paths use the exact same per-row
-/// dequant/dot and element order, so predictions are bit-identical.
+/// batching enabled every (token, head, row) is one Rayon dispatch; a single activation
+/// row splits one task per head. All paths use the exact same per-row dequant/dot and
+/// element order, so predictions are bit-identical.
 /// Two weight rows against one activation with the 2-row MMLA kernel;
 /// `None` falls back to two single-row dots.
 #[cfg(target_arch = "aarch64")]
@@ -827,25 +827,28 @@ fn heads_matvec_many(
     let rb = t.ty.row_bytes(cols).expect("hy4: row_bytes");
     let per = raw.len() / heads;
     let mut out = vec![vec![0.0f32; heads * rows]; inputs.len()];
-    // A single activation row is the plain per-element kernel.
+    // A single activation row is the plain per-element kernel, one Rayon task
+    // per head: every (head, row) dot is independent and keeps its exact kernel.
     if inputs.len() == 1 {
-        for (o, x) in out.iter_mut().zip(inputs) {
-            for h in 0..heads {
+        let x = &inputs[0];
+        let q8ok = t.ty == GgmlType::Q8_0 && q8dot_enabled();
+        out[0].par_chunks_mut(rows).enumerate().for_each_init(
+            || vec![0.0f32; cols],
+            |scratch, (h, o)| {
                 let base = &raw[h * per..(h + 1) * per];
                 let xh = &x[h * cols..(h + 1) * cols];
                 let qx = QuantX::from_f32(xh);
-                let mut scratch = vec![0.0f32; cols];
-                for r in 0..rows {
+                for (r, v) in o.iter_mut().enumerate() {
                     let row = &base[r * rb..(r + 1) * rb];
-                    o[h * rows + r] = if t.ty == GgmlType::Q8_0 && q8dot_enabled() {
+                    *v = if q8ok {
                         crate::cpu_moe::dot_q8_3d(t.ty, row, &qx, xh)
                     } else {
-                        dequant(t.ty, row, &mut scratch).expect("hy4: row length");
-                        dot_dequant(t.ty, &scratch, xh)
+                        dequant(t.ty, row, scratch).expect("hy4: row length");
+                        dot_dequant(t.ty, scratch, xh)
                     };
                 }
-            }
-        }
+            },
+        );
         return out;
     }
     // Several activation rows: group by weight row. Each (head, row) is read
