@@ -3,8 +3,10 @@
 //! [`crate::pool::barrier`] is one persistent barrier pool for wide, frequent
 //! stages; [`work`] partitions rows across it; [`stats`] measures stage wall
 //! time and thread states. The dispatchers below pick the pool or Rayon for
-//! the whole process from `NEMO_CPU_CORE` (set selects the pool, unset or `0`
-//! keeps Rayon), so one call site serves both A/B sides.
+//! the whole process from `NEMO_CPU_CORE` (unset selects the pool, `0` keeps
+//! Rayon), so one call site serves both A/B sides. The pool is the default: it
+//! measured faster than Rayon on both prefill and decode, with bit-identical
+//! outputs.
 
 pub mod arena;
 pub mod pmu;
@@ -17,9 +19,10 @@ use std::sync::OnceLock;
 pub use stats::stage;
 
 /// Whether the persistent barrier pool replaces Rayon for this process.
+/// Default is the pool; `NEMO_CPU_CORE=0` keeps Rayon for A/B.
 pub fn use_pool() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("NEMO_CPU_CORE").is_ok_and(|v| v != "0"))
+    *ENABLED.get_or_init(|| !matches!(std::env::var("NEMO_CPU_CORE").as_deref(), Ok("0")))
 }
 
 /// Pool width: the CLI thread budget, one participant per allowed CPU.
