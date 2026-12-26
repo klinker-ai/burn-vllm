@@ -600,15 +600,6 @@ fn cpu_options(args: &Cli, addr: std::net::SocketAddr, name: &str) -> server::Op
     }
 }
 
-/// Gives a CPU-only path the whole `--cpu-threads` budget: it never touches the
-/// MoE or server pools, so splitting the budget only idles threads.
-fn give_cpu_path_all_threads() {
-    if std::env::var_os("BURN_DECODE_ALL_THREADS").is_none() {
-        // SAFETY: single-threaded startup, before Rayon/Tokio initialization.
-        unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
-    }
-}
-
 fn main() -> Result<()> {
     let mut args = Cli::parse();
     if args.cpu_threads == Some(0) {
@@ -643,11 +634,12 @@ fn main() -> Result<()> {
     if nemochonk::is_checkpoint(&model_path) {
         // NemoChonk is CPU-only and never touches the MoE pool, so its Rayon
         // share gets the whole budget (as Olala does).
-        if args.serve.is_none() {
-            give_cpu_path_all_threads();
-        }
-        // Publish all CPU thread shares before the model's Rayon pools initialize.
-        threads::CpuBudget::resolve(args.cpu_threads, None, None, None).init();
+        let budget = if args.serve.is_none() {
+            threads::CpuBudget::resolve_cpu_only(args.cpu_threads)
+        } else {
+            threads::CpuBudget::resolve(args.cpu_threads, None, None, None)
+        };
+        budget.init();
         check_run_mode("nemochonk", &args.run_mode())?;
         return nemochonk::run(&args);
     }
@@ -683,22 +675,21 @@ fn main() -> Result<()> {
         Err(_) => lm_loader::Gguf::open(&model_path)
             .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?,
     };
-    // Olala is CPU-only and never touches the MOE or server pools, so give its
-    // entire --cpu-threads budget to decode before any pool initializes.
-    if gguf.architecture()? == "olala" && std::env::var_os("BURN_DECODE_ALL_THREADS").is_none() {
-        // SAFETY: single-threaded startup, before Rayon/Tokio initialization.
-        unsafe { std::env::set_var("BURN_DECODE_ALL_THREADS", "1") };
-    }
-    if args.serve.is_none() && nemochonk::is_gguf_checkpoint(&gguf)? {
-        give_cpu_path_all_threads();
-    }
+    // CPU-only paths (olala always; nemochonk GGUFs when not serving) never
+    // touch the MoE or server pools, so their whole budget goes to decode.
+    let cpu_only = gguf.architecture()? == "olala"
+        || (args.serve.is_none() && nemochonk::is_gguf_checkpoint(&gguf)?);
     // Resolve the budget before any pool (Rayon, MOE_POOL, Tokio) initializes.
     let user_pinned_moe = threads::CpuBudget::moe_env_set();
-    let cpu_budget = threads::CpuBudget::resolve(args.cpu_threads, None, None, None);
-    let cpu_budget = if gguf.architecture().ok() == Some("qwen35moe") {
-        cpu_budget.tuned_for_gpu_moe(user_pinned_moe)
+    let resolved = if cpu_only {
+        threads::CpuBudget::resolve_cpu_only(args.cpu_threads)
     } else {
-        cpu_budget
+        threads::CpuBudget::resolve(args.cpu_threads, None, None, None)
+    };
+    let cpu_budget = if gguf.architecture().ok() == Some("qwen35moe") {
+        resolved.tuned_for_gpu_moe(user_pinned_moe)
+    } else {
+        resolved
     };
     cpu_budget.init();
     check_run_mode(&gguf.architecture()?, &args.run_mode())?;

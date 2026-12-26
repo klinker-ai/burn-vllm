@@ -58,7 +58,27 @@ impl CpuBudget {
         moe: Option<usize>,
         server: Option<usize>,
     ) -> Self {
-        let all_decode = std::env::var("BURN_DECODE_ALL_THREADS").as_deref() == Ok("1");
+        Self::resolve_inner(total, decode, moe, server, all_decode_env())
+    }
+
+    /// Budget for a CPU-only path (olala, or nemochonk without `--serve`): the
+    /// whole total goes to `decode` because the MoE and server pools are never
+    /// touched. An explicit `BURN_DECODE_ALL_THREADS` still wins either way.
+    pub fn resolve_cpu_only(total: Option<usize>) -> Self {
+        let all_decode = match std::env::var("BURN_DECODE_ALL_THREADS") {
+            Ok(v) => v == "1",
+            Err(_) => true,
+        };
+        Self::resolve_inner(total, None, None, None, all_decode)
+    }
+
+    fn resolve_inner(
+        total: Option<usize>,
+        decode: Option<usize>,
+        moe: Option<usize>,
+        server: Option<usize>,
+        all_decode: bool,
+    ) -> Self {
         let total = total
             .or(env_usize(TOTAL_VAR))
             .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
@@ -118,9 +138,16 @@ impl CpuBudget {
             .num_threads(budget.decode)
             .build_global()
             .expect("cpu budget: global Rayon pool initialized before CpuBudget::init");
+        // Report what the pool actually got, not just the plan; the lazy pools
+        // (MOE_POOL, parked) read the same budget when they first initialize.
+        debug_assert_eq!(rayon::current_num_threads(), budget.decode);
         eprintln!(
-            "cpu budget: total={} decode={} moe={} server={}",
-            budget.total, budget.decode, budget.moe, budget.server
+            "cpu budget: total={} decode={} moe={} server={} (global rayon: {})",
+            budget.total,
+            budget.decode,
+            budget.moe,
+            budget.server,
+            rayon::current_num_threads()
         );
     }
 
@@ -181,6 +208,10 @@ pub fn decode_phase_threads(rayon_threads: usize) -> usize {
     rayon_threads.min(32).max(1)
 }
 
+fn all_decode_env() -> bool {
+    std::env::var("BURN_DECODE_ALL_THREADS").as_deref() == Ok("1")
+}
+
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name)
         .ok()
@@ -216,6 +247,15 @@ mod tests {
         assert_eq!(b.decode, 11); // 16 - 2 - 3
         assert_eq!(b.moe, 2);
         assert_eq!(b.server, 3);
+    }
+
+    #[test]
+    fn cpu_only_budget_gives_the_whole_total_to_decode() {
+        let b = CpuBudget::resolve_inner(Some(32), None, None, None, true);
+        assert_eq!((b.decode, b.moe, b.server), (32, 0, 0));
+        // The same total split across pools keeps the sum within the total.
+        let b = CpuBudget::resolve_inner(Some(32), None, None, None, false);
+        assert_eq!((b.decode, b.moe, b.server), (27, 4, 1));
     }
 
     #[test]
