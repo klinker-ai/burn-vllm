@@ -24,9 +24,11 @@ use std::thread::{self, JoinHandle};
 /// Never exceed this many threads, however many CPUs the host reports.
 const MAX_THREADS: usize = 32;
 
-/// Resolve the parked pool's width from the environment. `BURN_ROWPOOL_THREADS`
-/// is the pool's own override; the fallback is the Rayon share, not
-/// `BURN_CPU_THREADS`, which is the MoE pool's budget and not a row-pool width.
+/// Resolve the parked pool's width. `BURN_ROWPOOL_THREADS` is the pool's own
+/// override; then the decode share of the resolved CPU budget when
+/// `threads::CpuBudget::init` ran, then the environment fallbacks that only
+/// matter for direct module users (unit tests, examples). The budget share is
+/// the decode share, not `BURN_CPU_THREADS`, which is the MoE pool's budget.
 /// `0` (a share of nothing) is not a width either, so it falls through.
 fn thread_count() -> usize {
     let env = |name: &str| {
@@ -36,6 +38,10 @@ fn thread_count() -> usize {
             .filter(|&n| n > 0)
     };
     env("BURN_ROWPOOL_THREADS")
+        .or_else(|| {
+            crate::threads::CpuBudget::initialized()
+                .then(|| crate::threads::CpuBudget::resolved().decode)
+        })
         .or_else(|| env("RAYON_NUM_THREADS"))
         .or_else(|| thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(8)

@@ -31,8 +31,12 @@
 
 #[path = "../src/cpu_moe.rs"]
 mod cpu_moe;
+
 #[path = "../src/quant.rs"]
 mod quant;
+#[path = "../src/threads.rs"]
+#[allow(dead_code, clippy::all)]
+mod threads;
 #[path = "../src/vec.rs"]
 mod vec;
 
