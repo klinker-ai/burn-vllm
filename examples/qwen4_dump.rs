@@ -16,6 +16,7 @@
 #[path = "../src/cpu_moe.rs"]
 #[allow(dead_code, clippy::all)]
 mod cpu_moe;
+
 #[path = "../src/pool/parked.rs"]
 #[allow(dead_code, clippy::all)]
 pub mod parked;
@@ -26,6 +27,9 @@ mod q8k;
 mod quant;
 #[path = "../src/qwen4.rs"]
 mod qwen4;
+#[path = "../src/threads.rs"]
+#[allow(dead_code, clippy::all)]
+mod threads;
 
 mod pool {
     //! qwen4.rs reaches the parked pool as `crate::pool::parked`; the example

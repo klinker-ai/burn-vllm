@@ -1337,26 +1337,31 @@ mod avx2 {
     }
 }
 
-/// Sized by `threads::CpuBudget::init` before first use; the fallbacks below only matter
-/// when this module is exercised directly (unit tests) rather than through `main`.
+/// Sized from the resolved CPU budget when `threads::CpuBudget::init` ran; the
+/// environment fallbacks only matter when this module is exercised directly
+/// (unit tests, examples) rather than through `main`.
 static MOE_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
-    let n = std::env::var("BURN_CPU_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| {
-            std::env::var("RAYON_NUM_THREADS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-        })
-        .unwrap_or_else(|| {
-            let avail = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8);
-            // On hybrid/SMT CPUs, using ~5/8 of logical threads (capped at 10)
-            // maximizes DRAM bandwidth without hyperthread contention.
-            (avail * 5 / 8).clamp(4, 10)
-        })
-        .max(1);
+    let n = if crate::threads::CpuBudget::initialized() {
+        crate::threads::CpuBudget::resolved().moe
+    } else {
+        std::env::var("BURN_CPU_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("RAYON_NUM_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+            })
+            .unwrap_or_else(|| {
+                let avail = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(8);
+                // On hybrid/SMT CPUs, using ~5/8 of logical threads (capped at 10)
+                // maximizes DRAM bandwidth without hyperthread contention.
+                (avail * 5 / 8).clamp(4, 10)
+            })
+    }
+    .max(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .thread_name(|i| format!("moe-cpu-{i}"))

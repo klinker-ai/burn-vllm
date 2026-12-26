@@ -2,8 +2,9 @@
 //!
 //! Every component used to pick its own thread count: Rayon defaulted to all 128 logical
 //! CPUs, `MOE_POOL` to 10, and Tokio to 128. That oversubscribes the host and makes results
-//! depend on whichever pool happened to initialize first. This module owns one budget and
-//! hands each component an explicit share before any pool is created.
+//! depend on whichever pool happened to initialize first. This module owns one budget;
+//! [`CpuBudget::init`] stores it and builds the global Rayon pool at the decode share,
+//! and every other component reads its share from [`CpuBudget::resolved`].
 //!
 //! Call [`CpuBudget::init`] once at the very start of `main`, before the first Rayon
 //! iterator, `MOE_POOL` access or Tokio runtime is built.
@@ -103,25 +104,31 @@ impl CpuBudget {
         Self::resolve(None, None, None, None)
     }
 
-    /// Publish the shares through the environment variables each pool already reads,
-    /// and remember the resolved budget for later consumers. Rayon's global pool and
-    /// `MOE_POOL` are `LazyLock`s, so this must run before either is first touched.
+    /// Store the resolved budget and build the global Rayon pool at the decode
+    /// share. Every other component reads its share from [`CpuBudget::resolved`],
+    /// so this must run before the first Rayon iterator, `MOE_POOL` access or
+    /// Tokio runtime is built.
     pub fn init(self) {
         debug_assert!(
             BUDGET.get().is_none(),
             "CpuBudget::init runs once, before any pool reads a share"
         );
         let budget = *BUDGET.get_or_init(|| self);
-        // SAFETY: called single-threaded at the top of main, before any pool initializes.
-        unsafe {
-            std::env::set_var("RAYON_NUM_THREADS", budget.decode.to_string());
-            std::env::set_var(MOE_VAR, budget.moe.to_string());
-            std::env::set_var(SERVER_VAR, budget.server.to_string());
-        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(budget.decode)
+            .build_global()
+            .expect("cpu budget: global Rayon pool initialized before CpuBudget::init");
         eprintln!(
             "cpu budget: total={} decode={} moe={} server={}",
             budget.total, budget.decode, budget.moe, budget.server
         );
+    }
+
+    /// Whether [`CpuBudget::init`] ran. Pools use this to prefer the resolved
+    /// share over their environment fallbacks, which only matter for direct
+    /// module users (unit tests, examples) that never init.
+    pub fn initialized() -> bool {
+        BUDGET.get().is_some()
     }
 
     /// The budget [`CpuBudget::init`] resolved. Falls back to re-deriving from the
@@ -133,24 +140,27 @@ impl CpuBudget {
     }
 
     /// When running a GPU-accelerated MoE model (`qwen35moe`), the global decode pool is idle
-    /// during token decode and `MOE_POOL` is the primary CPU compute pool. Expand `MOE_POOL`
-    /// to ~5/8 of host threads (capped at 12) unless the caller pinned `BURN_CPU_MOE_THREADS`.
-    /// Must be called before `MOE_POOL` is first touched.
-    pub fn tune_for_gpu_moe(self, user_pinned_moe: bool) {
+    /// during token decode and `MOE_POOL` is the primary CPU compute pool. Return the budget
+    /// with `moe` expanded to ~5/8 of host threads (capped at 12) unless the caller pinned
+    /// `BURN_CPU_THREADS`. Call before [`CpuBudget::init`]: the architecture is known once
+    /// the GGUF is open, so the tuning needs no post-init mutation.
+    pub fn tuned_for_gpu_moe(self, user_pinned_moe: bool) -> Self {
         if user_pinned_moe || self.moe == 0 {
-            return;
+            return self;
         }
         let target = ((self.total * 5) / 8).clamp(4, 12).min(self.total);
         if target > self.moe {
-            // SAFETY: called single-threaded during startup before `MOE_POOL` initializes.
-            unsafe {
-                std::env::set_var(MOE_VAR, target.to_string());
-            }
             eprintln!("cpu budget (gpu-moe): moe={} (was {})", target, self.moe);
+            Self {
+                moe: target,
+                ..self
+            }
+        } else {
+            self
         }
     }
 
-    /// Whether the user explicitly pinned `BURN_CPU_MOE_THREADS` before `init()`.
+    /// Whether the user explicitly pinned `BURN_CPU_THREADS` before `init()`.
     pub fn moe_env_set() -> bool {
         env_usize(MOE_VAR).is_some()
     }
@@ -214,6 +224,32 @@ mod tests {
         assert_eq!(b.decode, 4);
         assert_eq!(b.moe, 2);
         assert_eq!(b.server, 1);
+    }
+
+    #[test]
+    fn gpu_moe_tuning_expands_moe_unless_pinned() {
+        let b = CpuBudget::resolve(Some(128), None, None, None);
+        assert_eq!(b.moe, 8);
+        // 5/8 of 128 is 80, capped at 12.
+        assert_eq!(b.tuned_for_gpu_moe(false).moe, 12);
+        // A user-pinned share is left alone.
+        assert_eq!(b.tuned_for_gpu_moe(true).moe, 8);
+        // A budget already at the cap is left alone.
+        let capped = CpuBudget {
+            total: 128,
+            decode: 64,
+            moe: 12,
+            server: 4,
+        };
+        assert_eq!(capped.tuned_for_gpu_moe(false).moe, 12);
+        // An all-decode budget (moe == 0) is left alone.
+        let all_decode = CpuBudget {
+            total: 32,
+            decode: 32,
+            moe: 0,
+            server: 0,
+        };
+        assert_eq!(all_decode.tuned_for_gpu_moe(false).moe, 0);
     }
 
     #[test]

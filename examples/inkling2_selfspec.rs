@@ -20,6 +20,7 @@
 
 #[path = "../src/cpu_moe.rs"]
 mod cpu_moe;
+
 #[path = "../src/fused.rs"]
 mod fused;
 #[path = "../src/inkling2.rs"]
@@ -30,6 +31,9 @@ mod inkling2_lora;
 mod quant;
 #[path = "../src/sampler.rs"]
 mod sampler;
+#[path = "../src/threads.rs"]
+#[allow(dead_code, clippy::all)]
+mod threads;
 #[path = "../src/tokenizer.rs"]
 mod tokenizer;
 #[path = "../src/vec.rs"]
