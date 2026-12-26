@@ -314,6 +314,31 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
         (t.ty == GgmlType::Bf16).then(|| x.iter().map(|&b| round_bf16(b)).collect::<Vec<_>>());
     let mut out = vec![0.0f32; rows];
     let chunk = rayon_chunk_size(rows);
+    // F32 has no SIMD kernel on any backend; four interleaved rows per pass
+    // overlap the serial accumulate chains of `scalar_f32`, bit-identically.
+    if t.ty == GgmlType::F32 {
+        out.par_chunks_mut(chunk).enumerate().for_each(|(ci, dst)| {
+            let r0 = ci * chunk;
+            let mut k = 0;
+            while k + 4 <= dst.len() {
+                let r = r0 + k;
+                dst[k..k + 4].copy_from_slice(&crate::cpu_moe::dot_f32_x4(
+                    &raw[r * rb..(r + 1) * rb],
+                    &raw[(r + 1) * rb..(r + 2) * rb],
+                    &raw[(r + 2) * rb..(r + 3) * rb],
+                    &raw[(r + 3) * rb..(r + 4) * rb],
+                    x,
+                ));
+                k += 4;
+            }
+            while k < dst.len() {
+                let r = r0 + k;
+                dst[k] = crate::cpu_moe::dot_scalar(t.ty, &raw[r * rb..(r + 1) * rb], x);
+                k += 1;
+            }
+        });
+        return out;
+    }
     out.par_chunks_mut(chunk).enumerate().for_each_init(
         || vec![0.0f32; cols],
         |scratch, (ci, dst)| {
@@ -322,8 +347,6 @@ fn matvec(t: &TensorInfo, raw: &[u8], x: &[f32]) -> Vec<f32> {
                 let row = &raw[r * rb..(r + 1) * rb];
                 *o = if let Some(qx) = &qx {
                     dot_q8(t.ty, row, qx, x)
-                } else if t.ty == GgmlType::F32 {
-                    crate::cpu_moe::dot_scalar(t.ty, row, x)
                 } else if let Some(xr) = &x_bf16 {
                     dot_bf16_row(row, xr)
                 } else {
@@ -3075,6 +3098,22 @@ mod tests {
         let got = matvec_many(&[(&t1, &f32_raw), (&t2, &q8_raw)], &[&x, &x]);
         assert_bits(&got[0], &matvec(&t1, &f32_raw, &x));
         assert_bits(&got[1], &matvec(&t2, &q8_raw, &x));
+    }
+
+    #[test]
+    fn matvec_f32_x4_is_bit_identical_to_scalar_rows() {
+        let x: Vec<f32> = (0..64).map(|i| (i as f32 - 20.0) * 0.0625).collect();
+        // 9 rows: two full groups of four plus a remainder row.
+        let raw: Vec<u8> = (0..9 * 64)
+            .flat_map(|i| ((i as f32) * 0.001 - 2.0).to_le_bytes())
+            .collect();
+        let t = info("f32x4", GgmlType::F32, vec![64, 9]);
+        let got = matvec(&t, &raw, &x);
+        let rb = 64 * 4;
+        for r in 0..9 {
+            let want = crate::cpu_moe::dot_scalar(GgmlType::F32, &raw[r * rb..(r + 1) * rb], &x);
+            assert_eq!(got[r].to_bits(), want.to_bits(), "row {r}");
+        }
     }
 
     #[test]

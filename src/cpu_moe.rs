@@ -490,6 +490,32 @@ fn scalar_f32(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     sum
 }
 
+/// Four F32 rows against one activation, interleaved so the four serial
+/// accumulate chains overlap. Each row keeps `scalar_f32`'s exact ascending
+/// multiply-then-add sequence, so every result is bit-identical to it.
+pub(crate) fn dot_f32_x4(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x: &[f32]) -> [f32; 4] {
+    debug_assert!(
+        w0.len() == x.len() * 4
+            && w1.len() == w0.len()
+            && w2.len() == w0.len()
+            && w3.len() == w0.len()
+    );
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for ((((&xv, a), b), c), d) in x
+        .iter()
+        .zip(w0.chunks_exact(4))
+        .zip(w1.chunks_exact(4))
+        .zip(w2.chunks_exact(4))
+        .zip(w3.chunks_exact(4))
+    {
+        s0 += f32::from_le_bytes(a.try_into().unwrap()) * xv;
+        s1 += f32::from_le_bytes(b.try_into().unwrap()) * xv;
+        s2 += f32::from_le_bytes(c.try_into().unwrap()) * xv;
+        s3 += f32::from_le_bytes(d.try_into().unwrap()) * xv;
+    }
+    [s0, s1, s2, s3]
+}
+
 fn scalar_f16(_ty: GgmlType, src: &[u8], x: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     for (&xv, c) in x.iter().zip(src.chunks_exact(2)) {
