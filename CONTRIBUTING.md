@@ -181,11 +181,11 @@ This is an inference engine; speed is a feature, but only measured speed counts.
 - A breaking change is marked `!` after the type/scope and explained in the body.
 - Body: what changed, why, what you measured, and what you ran (tests, selftest, which
   hardware/backend). Quote numbers rather than adjectives.
-- Keep the pull request itself short. Title in the commit format above; body in plain
-  prose, first person singular ("I", not "we"), no section headers or bold labels, no
-  marketing adjectives, no restating the diff. Prefer "could" over "could be possible".
-  Link logs and benchmark receipts instead of pasting them. If the body needs a table
-  of contents, split the change into smaller pull requests.
+- Keep the pull request itself short. Title in the commit format above; body in first
+  person singular ("I", not "we"), no marketing adjectives, no restating the diff, no
+  bold section headers. Inline code, code blocks and bullet lists are fine when they
+  carry information. Prefer "could" over "could be possible". Link logs and benchmark
+  receipts instead of pasting them.
 - `Cargo.lock` is committed. Renovate updates dependencies; do not hand-bump a crate
   unless the change needs it.
 - Add the `Assisted-by:` trailer when it applies (see above).
