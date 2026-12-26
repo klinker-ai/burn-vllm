@@ -285,7 +285,7 @@ struct SpecMeta {
 }
 
 /// Row-parallel matvec batches on the shared parked pool
-/// ([`crate::rowpool`]): one dispatch per batch, most expensive row chunk
+/// ([`crate::pool::parked`]): one dispatch per batch, most expensive row chunk
 /// first, with the caller participating.
 mod rowpool {
     use super::{
@@ -380,8 +380,8 @@ mod rowpool {
     }
 
     pub(super) fn run(job: &RowJob<'_>) {
-        crate::rowpool::install(crate::rowpool::width(), || {
-            crate::rowpool::for_each_init(
+        crate::pool::parked::install(crate::pool::parked::width(), || {
+            crate::pool::parked::for_each_init(
                 job.units.len(),
                 || vec![0.0; job.max_cols.max(job.max_n * 9)],
                 |w, u| {

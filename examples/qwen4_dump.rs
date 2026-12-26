@@ -16,6 +16,9 @@
 #[path = "../src/cpu_moe.rs"]
 #[allow(dead_code, clippy::all)]
 mod cpu_moe;
+#[path = "../src/pool/parked.rs"]
+#[allow(dead_code, clippy::all)]
+pub mod parked;
 #[path = "../src/q8k.rs"]
 mod q8k;
 #[path = "../src/quant.rs"]
@@ -23,9 +26,12 @@ mod q8k;
 mod quant;
 #[path = "../src/qwen4.rs"]
 mod qwen4;
-#[path = "../src/rowpool.rs"]
-#[allow(dead_code, clippy::all)]
-mod rowpool;
+
+mod pool {
+    //! qwen4.rs reaches the parked pool as `crate::pool::parked`; the example
+    //! path-includes the protocol file directly and re-exports it here.
+    pub use crate::parked;
+}
 #[path = "../src/tokenizer.rs"]
 #[allow(dead_code, clippy::all)]
 mod tokenizer;

@@ -869,7 +869,7 @@ fn dispatch_specs<'x>(specs: &[MatSpec<'_, 'x>]) -> Result<Vec<Vec<f32>>> {
         .map(|(si, s)| vec![0.0f32; s.rows * meta[si].n])
         .collect();
     let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
-    let job = rowpool::RowJob {
+    let job = batch::RowJob {
         specs,
         meta: &meta,
         units: &units,
@@ -877,18 +877,14 @@ fn dispatch_specs<'x>(specs: &[MatSpec<'_, 'x>]) -> Result<Vec<Vec<f32>>> {
         max_cols,
         max_n,
     };
-    rowpool::run(&job);
+    batch::run(&job);
     Ok(outs)
 }
 
-/// A persistent row-worker pool.
-///
-/// Every dispatch used to go through rayon's fork-join and crossbeam-epoch
-/// reclamation; with hundreds of dispatches per token that bookkeeping was a
-/// large slice of the profile. The workers here stay alive across dispatches:
-/// the caller publishes one job, bumps a generation counter, and everybody
-/// (caller included) pulls row batches from a shared atomic cursor.
-mod rowpool {
+/// Row-parallel matvec batches on Rayon's global pool: one dispatch per
+/// batch, most expensive row chunk first, each worker drawing units from
+/// Rayon's work stealing.
+mod batch {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
@@ -1069,7 +1065,7 @@ mod rowpool {
     static DISPATCHES: AtomicU64 = AtomicU64::new(0);
     static POOL_NANOS: AtomicU64 = AtomicU64::new(0);
 
-    /// `(dispatches, seconds)` spent inside row-pool jobs since process start.
+    /// `(dispatches, seconds)` spent inside batched-matvec jobs since process start.
     pub(super) fn stats() -> (u64, f64) {
         (
             DISPATCHES.load(Ordering::Relaxed),
@@ -1089,10 +1085,10 @@ mod rowpool {
     }
 }
 
-/// `(row-pool dispatches, seconds spent in them)` since process start, for
-/// measuring how much of a forward is parallel work versus serial prologue.
+/// `(batched-matvec dispatches, seconds spent in them)` since process start,
+/// for measuring how much of a forward is parallel work versus serial prologue.
 pub fn pool_stats() -> (u64, f64) {
-    rowpool::stats()
+    batch::stats()
 }
 
 /// Serial sections of the forward, broken down by `BURN_POOL_STATS`.
@@ -2149,7 +2145,7 @@ mod tests {
     /// The exact path dequantizes into the per-worker scratch, which is created
     /// with capacity only: slicing it before this was fixed panicked.
     #[test]
-    fn exact_dot_path_runs_through_the_row_pool() {
+    fn exact_dot_path_runs_through_the_batch_dispatch() {
         let cols = 64usize;
         let rows = 4usize;
         let w: Vec<f32> = (0..rows * cols)
@@ -2179,7 +2175,7 @@ mod tests {
         let units = [(0usize, 0usize, rows)];
         let mut outs = [vec![0.0f32; rows]];
         let ptrs: Vec<*mut f32> = outs.iter_mut().map(|v| v.as_mut_ptr()).collect();
-        let job = rowpool::RowJob {
+        let job = batch::RowJob {
             specs: &specs,
             meta: &meta,
             units: &units,
@@ -2187,7 +2183,7 @@ mod tests {
             max_cols: cols,
             max_n: 1,
         };
-        rowpool::run(&job);
+        batch::run(&job);
         for r in 0..rows {
             let want = dot_f64(&w[r * cols..(r + 1) * cols], &x);
             assert_eq!(outs[0][r].to_bits(), want.to_bits(), "row {r}");
