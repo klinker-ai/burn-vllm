@@ -28,6 +28,7 @@ mod model;
 mod nemochonk;
 mod olala;
 mod olmicro;
+mod pool;
 mod prefetch;
 mod q8k;
 mod quant;
@@ -35,7 +36,6 @@ mod qwen35;
 mod qwen4;
 #[cfg(feature = "cubecl")]
 mod radix;
-mod rowpool;
 mod sampler;
 #[cfg(feature = "cubecl")]
 mod selftest;

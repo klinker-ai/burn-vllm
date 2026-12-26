@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::work::Partition;
+use crate::core::work::Partition;
 
 /// How long a worker spins for the next generation before parking. Long enough
 /// to ride out the serial work between two stages of one walk, short enough
@@ -153,7 +153,7 @@ impl Drop for Arrive<'_> {
 
 impl Pool {
     fn new(threads: usize) -> Self {
-        let threads = threads.clamp(1, super::work::MAX_WIDTH);
+        let threads = threads.clamp(1, crate::core::work::MAX_WIDTH);
         // The caller participates, so only `threads - 1` extra threads.
         let inner = Arc::new(Inner {
             sleep: Mutex::new(Sleep { generation: 0 }),
@@ -202,7 +202,7 @@ impl Pool {
         }
         // Every participant has stopped touching `job`, so it may be dropped.
         hint::black_box(job);
-        super::pmu::charge_dispatch();
+        crate::core::pmu::charge_dispatch();
         let worker_panic = inner.panic.lock().unwrap().take();
         if let Some(p) = worker_panic {
             panic::resume_unwind(p);
@@ -214,7 +214,7 @@ impl Pool {
 }
 
 fn worker(inner: Arc<Inner>, p: usize) {
-    let pmu = super::pmu::register();
+    let pmu = crate::core::pmu::register();
     let mut seen = 0u64;
     loop {
         // Wait for the next generation, spinning for a bounded time first.
@@ -242,14 +242,14 @@ fn worker(inner: Arc<Inner>, p: usize) {
             slot.get_or_insert(payload);
         }
         if let Some(slot) = &pmu {
-            super::pmu::read_slot(slot);
+            crate::core::pmu::read_slot(slot);
         }
         drop(guard);
     }
 }
 
 fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool::new(super::width()))
+    POOL.get_or_init(|| Pool::new(crate::core::width()))
 }
 
 /// Participant count of the shared pool, caller included.
