@@ -1334,6 +1334,102 @@ fn rows4_dot_tokens<const T: usize>(w: &[f32], xs: &[&[f32]; T]) -> [[f32; 4]; T
     acc
 }
 
+/// Token-major transpose of `xs`: `xt[j * T + t] = xs[t][j]`, dispatched over
+/// column chunks so the grouped dot kernels read unit-stride vectors.
+pub(crate) fn transpose_tokens<const T: usize>(xs: &[&[f32]; T], cols: usize) -> Vec<f32> {
+    let mut xt = vec![0.0f32; cols * T];
+    crate::core::for_each_chunk_mut(&mut xt, T * 32, |g, chunk| {
+        let j0 = g * 32;
+        for (jj, c) in chunk.chunks_mut(T).enumerate() {
+            let j = j0 + jj;
+            for (t, v) in c.iter_mut().enumerate() {
+                *v = xs[t][j];
+            }
+        }
+    });
+    xt
+}
+
+/// `T` token chains over one f32 row against the token-major `xt`. Each chain
+/// keeps its own ascending-`j` accumulator; the NEON form uses separate
+/// multiply and add (not FMA) to stay bit-identical to the scalar loop.
+pub(crate) fn row_dot_tokens<const T: usize>(w: &[f32], xt: &[f32], out: &mut [f32; T]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if T <= 16 && T % 4 == 0 {
+            use std::arch::aarch64::*;
+            debug_assert_eq!(xt.len(), w.len() * T);
+            // SAFETY: NEON is baseline on aarch64; every load reads four
+            // in-bounds lanes of `xt` (`w.len() * T` long) and every store
+            // four in-bounds lanes of `out` (`T` long, a multiple of four).
+            unsafe {
+                let mut acc = [vdupq_n_f32(0.0); 4];
+                for j in 0..w.len() {
+                    let wv = vdupq_n_f32(w[j]);
+                    let x = xt[j * T..].as_ptr();
+                    for g in 0..T / 4 {
+                        acc[g] = vaddq_f32(acc[g], vmulq_f32(wv, vld1q_f32(x.add(4 * g))));
+                    }
+                }
+                for g in 0..T / 4 {
+                    vst1q_f32(out.as_mut_ptr().add(4 * g), acc[g]);
+                }
+            }
+            return;
+        }
+    }
+    for t in 0..T {
+        let mut a = 0.0f32;
+        for j in 0..w.len() {
+            a += w[j] * xt[j * T + t];
+        }
+        out[t] = a;
+    }
+}
+
+/// Four rows x `T` tokens of a row-major matrix against the token-major `xt`,
+/// one NEON accumulator per (row, token-group) with lane = token. Each chain
+/// keeps its own ascending-`j` mul-then-add rounding, bit-identical to the
+/// scalar loop; sharing every `xt` load across the four rows quarters the
+/// activation traffic.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn rows4_dot_tokens_xt<const T: usize>(
+    w: &[f32],
+    cols: usize,
+    r0: usize,
+    xt: &[f32],
+    out: &mut [[f32; T]; 4],
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(T <= 16 && T % 4 == 0);
+    debug_assert_eq!(xt.len(), cols * T);
+    debug_assert!((r0 + 4) * cols <= w.len());
+    // SAFETY: NEON is baseline on aarch64; every load reads four in-bounds
+    // lanes of `xt` (`cols * T` long) and every store four in-bounds lanes of
+    // one `out` row (`T` long, a multiple of four).
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        for j in 0..cols {
+            let x = xt[j * T..].as_ptr();
+            let mut xv = [vdupq_n_f32(0.0); 4];
+            for g in 0..T / 4 {
+                xv[g] = vld1q_f32(x.add(4 * g));
+            }
+            for r in 0..4 {
+                let wr = vdupq_n_f32(w[(r0 + r) * cols + j]);
+                for g in 0..T / 4 {
+                    acc[r][g] = vaddq_f32(acc[r][g], vmulq_f32(wr, xv[g]));
+                }
+            }
+        }
+        for r in 0..4 {
+            for g in 0..T / 4 {
+                vst1q_f32(out[r].as_mut_ptr().add(4 * g), acc[r][g]);
+            }
+        }
+    }
+}
+
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut s = 0.0f32;
