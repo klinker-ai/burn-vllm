@@ -83,10 +83,31 @@ pub fn dequant_mxfp4_hf(w: &[u8], s: &[u8], rows: usize, cols: usize) -> Vec<f32
     out
 }
 
-/// One MXFP4 row dot in the §7.1 reference order: one f32 accumulator, ascending
-/// `j`, each product `wq[r, j] * x[j]` with `wq` the dequantized weight.
+/// One MXFP4 row dot in the §7.1 blocked order: each 32-value block reduces to
+/// a partial `sum_j e2m1(code_j) * x[j]` summed in a fixed tree, then
+/// `acc += d * partial` in ascending block order. The scale is a power of two,
+/// so it commutes with the tree exactly and each block's products are the
+/// reference's `wq * x` values; only the summation order differs from the
+/// ascending-`j` reference, within the §7.1 quantized-dot tolerance. Lane `r`
+/// of [`mxfp4_hf_dot4`] is bit-identical to this dot on row `r`.
 pub fn mxfp4_hf_dot(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
     check_shape(w, s, 1, x.len());
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64 and the shapes were checked above.
+    unsafe {
+        mxfp4_hf_dot_neon(w, s, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        mxfp4_hf_dot_scalar(w, s, x)
+    }
+}
+
+/// The ascending-`j` §7.1 reference order: one f32 accumulator, each product
+/// `wq[r, j] * x[j]` with `wq` the dequantized weight. Kept as the non-NEON
+/// fallback and as the test reference for the blocked kernel.
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn mxfp4_hf_dot_scalar(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
     let mut acc = 0.0f32;
     for (block, &scale_byte) in s.iter().enumerate() {
         let scale = e8m0_to_f32(scale_byte);
@@ -97,6 +118,105 @@ pub fn mxfp4_hf_dot(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
             acc += E2M1[(byte & 0xF) as usize] * scale * xs[2 * i];
             acc += E2M1[(byte >> 4) as usize] * scale * xs[2 * i + 1];
         }
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{float32x4_t, int8x16_t, uint8x16_t};
+
+/// One 32-value activation block as even/odd streams: weight byte `i` holds
+/// elements `2i` (low nibble) and `2i + 1` (high nibble), so chunk `c` of the
+/// decoded low/high nibbles pairs with `xe[c]`/`xo[c]`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_block_x(x: *const f32) -> ([float32x4_t; 4], [float32x4_t; 4]) {
+    use std::arch::aarch64::*;
+    let x0 = vld1q_f32(x);
+    let x1 = vld1q_f32(x.add(4));
+    let x2 = vld1q_f32(x.add(8));
+    let x3 = vld1q_f32(x.add(12));
+    let x4 = vld1q_f32(x.add(16));
+    let x5 = vld1q_f32(x.add(20));
+    let x6 = vld1q_f32(x.add(24));
+    let x7 = vld1q_f32(x.add(28));
+    (
+        [
+            vuzp1q_f32(x0, x1),
+            vuzp1q_f32(x2, x3),
+            vuzp1q_f32(x4, x5),
+            vuzp1q_f32(x6, x7),
+        ],
+        [
+            vuzp2q_f32(x0, x1),
+            vuzp2q_f32(x2, x3),
+            vuzp2q_f32(x4, x5),
+            vuzp2q_f32(x6, x7),
+        ],
+    )
+}
+
+/// Sixteen E2M1 codes as four f32 vectors in code order (value = code / 2,
+/// exact). Code 8 decodes to `+0` rather than `-0`; a zero product cannot
+/// change an accumulator (the chain starts at `+0` and `+0 + ±0 = +0`), so the
+/// dot result is unaffected.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn decode16(codes: int8x16_t, half: float32x4_t) -> [float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    let lo = vmovl_s8(vget_low_s8(codes));
+    let hi = vmovl_s8(vget_high_s8(codes));
+    [
+        vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))), half),
+        vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))), half),
+        vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))), half),
+        vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))), half),
+    ]
+}
+
+/// One 32-value block partial for a single row, `sum_j e2m1(code_j) * x[j]`,
+/// summed in a fixed tree: chunk pairs first, then pairwise, then across
+/// lanes. The caller applies the block scale in ascending block order (the
+/// §7.1 blocked form). Shared by the single-row and four-row kernels so both
+/// observe the same order bit-exactly.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn block_partial(
+    bytes: uint8x16_t,
+    xe: &[float32x4_t; 4],
+    xo: &[float32x4_t; 4],
+    table: uint8x16_t,
+    mask: uint8x16_t,
+    half: float32x4_t,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, mask)));
+    let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
+    let e = decode16(lo, half);
+    let o = decode16(hi, half);
+    let a0 = vaddq_f32(vmulq_f32(e[0], xe[0]), vmulq_f32(o[0], xo[0]));
+    let a1 = vaddq_f32(vmulq_f32(e[1], xe[1]), vmulq_f32(o[1], xo[1]));
+    let a2 = vaddq_f32(vmulq_f32(e[2], xe[2]), vmulq_f32(o[2], xo[2]));
+    let a3 = vaddq_f32(vmulq_f32(e[3], xe[3]), vmulq_f32(o[3], xo[3]));
+    let t = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+    let paired = vpaddq_f32(t, t);
+    vgetq_lane_f32::<0>(vpaddq_f32(paired, paired))
+}
+
+/// Single-row blocked dot: per block one [`block_partial`], then
+/// `acc += d * partial` in ascending block order.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mxfp4_hf_dot_neon(w: &[u8], s: &[u8], x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let table = vld1q_u8(E2M1_INT.as_ptr() as *const u8);
+    let mask = vdupq_n_u8(0xF);
+    let half = vdupq_n_f32(0.5);
+    let mut acc = 0.0f32;
+    for b in 0..s.len() {
+        let (xe, xo) = load_block_x(x.as_ptr().add(b * 32));
+        let bytes = vld1q_u8(w.as_ptr().add(b * 16));
+        acc += e8m0_to_f32(s[b]) * block_partial(bytes, &xe, &xo, table, mask, half);
     }
     acc
 }
@@ -203,13 +323,30 @@ unsafe fn mxfp4_q8_dot4_vdot(w: &[u8], s: &[u8], qs: &[i8], ds: &[f32], cols: us
     out
 }
 
-/// Four independent MXFP4 row dots interleaved, one accumulator chain per row.
-/// Each row is exactly [`mxfp4_hf_dot`]; only the scheduling changes.
+/// Four independent MXFP4 row dots in the §7.1 blocked order; only the
+/// scheduling differs from four [`mxfp4_hf_dot`] calls, and lane `r` is
+/// bit-identical to the dot on row `r`.
 pub fn mxfp4_hf_dot4(w: [&[u8]; 4], s: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
     let cols = x.len();
     for r in 0..4 {
         check_shape(w[r], s[r], 1, cols);
     }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64 and the shapes were checked above.
+    unsafe {
+        mxfp4_hf_dot4_neon(w, s, x)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        mxfp4_hf_dot4_scalar(w, s, x)
+    }
+}
+
+/// The ascending-`j` §7.1 reference order, kept as the non-NEON fallback and
+/// as the test reference for the blocked kernel.
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn mxfp4_hf_dot4_scalar(w: [&[u8]; 4], s: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
+    let cols = x.len();
     let mut acc = [0.0f32; 4];
     for block in 0..cols / 32 {
         let sc = [
@@ -238,6 +375,39 @@ pub fn mxfp4_hf_dot4(w: [&[u8]; 4], s: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
         }
     }
     acc
+}
+
+/// Four-row blocked dot: lane `r` of `acc` is row `r`'s ascending-block chain,
+/// the same sequence of operations as [`mxfp4_hf_dot_neon`]'s scalar chain.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mxfp4_hf_dot4_neon(w: [&[u8]; 4], s: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let table = vld1q_u8(E2M1_INT.as_ptr() as *const u8);
+    let mask = vdupq_n_u8(0xF);
+    let half = vdupq_n_f32(0.5);
+    let mut acc = vdupq_n_f32(0.0);
+    for b in 0..s[0].len() {
+        let (xe, xo) = load_block_x(x.as_ptr().add(b * 32));
+        let d = vld1q_f32(
+            [
+                e8m0_to_f32(s[0][b]),
+                e8m0_to_f32(s[1][b]),
+                e8m0_to_f32(s[2][b]),
+                e8m0_to_f32(s[3][b]),
+            ]
+            .as_ptr(),
+        );
+        let mut partials = [0.0f32; 4];
+        for r in 0..4 {
+            let bytes = vld1q_u8(w[r].as_ptr().add(b * 16));
+            partials[r] = block_partial(bytes, &xe, &xo, table, mask, half);
+        }
+        acc = vaddq_f32(acc, vmulq_f32(d, vld1q_f32(partials.as_ptr())));
+    }
+    let mut out = [0.0f32; 4];
+    vst1q_f32(out.as_mut_ptr(), acc);
+    out
 }
 
 /// Number of E8M0 scale bytes equal to 0 (`2^-127`): legal per OCP MX, but the
@@ -392,7 +562,23 @@ impl Mxfp4Op for Mxfp4Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nemochonk::selftest::{Dump, Tolerance, compare};
     use crate::quant::{self, GgmlType, fmt};
+
+    fn assert_close(name: &str, ours: &[f32], reference: &[f32], tol: Tolerance) {
+        let ours = [Dump {
+            step: 0,
+            name: name.into(),
+            data: ours.to_vec(),
+        }];
+        let reference = [Dump {
+            step: 0,
+            name: name.into(),
+            data: reference.to_vec(),
+        }];
+        let report = compare(&ours, &reference, tol);
+        assert!(report.ok(), "{report}");
+    }
 
     /// Deterministic byte source (no rand dependency).
     fn lcg(state: &mut u64) -> u8 {
@@ -594,19 +780,125 @@ mod tests {
         assert_eq!(ggml_out, dequant_mxfp4_hf(&w, &s, rows, cols));
     }
 
+    /// The blocked kernel reassociates the summation (per-block partials in a
+    /// fixed tree), which §7.1 sanctions within the quantized-dot tolerance;
+    /// the ascending-`j` dequant-then-dot remains the reference. Checked at
+    /// the routed-expert widths (768 up-proj input, 4096 down-proj input).
     #[test]
-    fn dot_matches_dequant_then_dot_bit_exactly() {
-        let (rows, cols) = (3, 96);
-        let (w, s) = random_weights(rows, cols, 31);
-        let mut st = 99u64;
+    fn dot_matches_dequant_then_dot_within_quantized_dot_tolerance() {
+        for &(rows, cols, seed) in &[(3usize, 96usize, 31u64), (4, 768, 32), (4, 4096, 33)] {
+            let (w, s) = random_weights(rows, cols, seed);
+            let mut st = 99u64;
+            let x: Vec<f32> = (0..cols)
+                .map(|_| (lcg(&mut st) as f32 - 64.0) / 32.0)
+                .collect();
+            let d = dequant_mxfp4_hf(&w, &s, rows, cols);
+            let mut want = vec![0f32; rows];
+            let mut got = vec![0f32; rows];
+            for r in 0..rows {
+                want[r] = (0..cols).map(|j| d[r * cols + j] * x[j]).sum();
+                got[r] = mxfp4_hf_dot(row_w(&w, cols, r), row_s(&s, cols, r), &x);
+            }
+            assert_close("mxfp4.dot", &got, &want, Tolerance::QUANTIZED_DOT);
+            if rows == 4 {
+                let w4 = [
+                    row_w(&w, cols, 0),
+                    row_w(&w, cols, 1),
+                    row_w(&w, cols, 2),
+                    row_w(&w, cols, 3),
+                ];
+                let s4 = [
+                    row_s(&s, cols, 0),
+                    row_s(&s, cols, 1),
+                    row_s(&s, cols, 2),
+                    row_s(&s, cols, 3),
+                ];
+                assert_close(
+                    "mxfp4.dot4",
+                    &mxfp4_hf_dot4(w4, s4, &x),
+                    &want,
+                    Tolerance::QUANTIZED_DOT,
+                );
+            }
+        }
+    }
+
+    /// The blocked kernel against the previously shipping ascending-`j`
+    /// scalar, same tolerance class: the reassociation must not move results
+    /// out of §7.1's quantized-dot band.
+    #[test]
+    fn blocked_dot_matches_the_ordered_scalar_within_tolerance() {
+        for &(cols, seed) in &[(96usize, 51u64), (768, 52), (4096, 53)] {
+            let (w, s) = random_weights(4, cols, seed);
+            let mut st = seed;
+            let x: Vec<f32> = (0..cols)
+                .map(|_| (lcg(&mut st) as f32 - 64.0) / 32.0)
+                .collect();
+            let w4 = [
+                row_w(&w, cols, 0),
+                row_w(&w, cols, 1),
+                row_w(&w, cols, 2),
+                row_w(&w, cols, 3),
+            ];
+            let s4 = [
+                row_s(&s, cols, 0),
+                row_s(&s, cols, 1),
+                row_s(&s, cols, 2),
+                row_s(&s, cols, 3),
+            ];
+            assert_close(
+                "mxfp4.dot4-vs-scalar",
+                &mxfp4_hf_dot4(w4, s4, &x),
+                &mxfp4_hf_dot4_scalar(w4, s4, &x),
+                Tolerance::QUANTIZED_DOT,
+            );
+            for r in 0..4 {
+                let wr = row_w(&w, cols, r);
+                let sr = row_s(&s, cols, r);
+                assert_close(
+                    "mxfp4.dot-vs-scalar",
+                    &[mxfp4_hf_dot(wr, sr, &x)],
+                    &[mxfp4_hf_dot_scalar(wr, sr, &x)],
+                    Tolerance::QUANTIZED_DOT,
+                );
+            }
+        }
+    }
+
+    /// Lane `r` of the four-row kernel must be bit-identical to the single-row
+    /// dot on row `r`, including the special E8M0 encodings (subnormal zero
+    /// scale, NaN scale).
+    #[test]
+    fn dot4_lanes_match_single_row_dots_bit_exactly() {
+        let (rows, cols) = (4, 256);
+        let (w, mut s) = random_weights(rows, cols, 61);
+        s[0] = 0;
+        s[1] = 0xFF;
+        s[cols / 32] = 0;
+        let mut st = 77u64;
         let x: Vec<f32> = (0..cols)
             .map(|_| (lcg(&mut st) as f32 - 64.0) / 32.0)
             .collect();
-        let d = dequant_mxfp4_hf(&w, &s, rows, cols);
+        let w4 = [
+            row_w(&w, cols, 0),
+            row_w(&w, cols, 1),
+            row_w(&w, cols, 2),
+            row_w(&w, cols, 3),
+        ];
+        let s4 = [
+            row_s(&s, cols, 0),
+            row_s(&s, cols, 1),
+            row_s(&s, cols, 2),
+            row_s(&s, cols, 3),
+        ];
+        let got4 = mxfp4_hf_dot4(w4, s4, &x);
         for r in 0..rows {
             let got = mxfp4_hf_dot(row_w(&w, cols, r), row_s(&s, cols, r), &x);
-            let want: f32 = (0..cols).map(|j| d[r * cols + j] * x[j]).sum();
-            assert_eq!(got, want, "row {r}");
+            if got.is_nan() {
+                assert!(got4[r].is_nan(), "row {r}");
+            } else {
+                assert_eq!(got4[r].to_bits(), got.to_bits(), "row {r}");
+            }
         }
     }
 
