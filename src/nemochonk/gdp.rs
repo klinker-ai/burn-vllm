@@ -12,7 +12,6 @@
 //!   ascending `i` and rows never read each other.
 
 use anyhow::{Result, ensure};
-use rayon::prelude::*;
 
 use super::NemoConfig;
 
@@ -489,98 +488,91 @@ fn forward_state(
     const ROWS: usize = 8;
     let mut o: Vec<f32> = vec![0.0; st.ssm.len() / dk];
     crate::core::stage("gdp.recur", || {
-        st.ssm
-            .par_chunks_mut(ROWS * dk)
-            .enumerate()
-            .map(|(g, s8)| {
-                let mut out = [0.0f32; ROWS];
-                if s8.len() < ROWS * dk {
-                    // Sub-tile tail (small test configs): one row at a time.
-                    for (r, out_r) in out.iter_mut().enumerate() {
-                        let Some(s) = s8.get_mut(r * dk..(r + 1) * dk) else {
-                            break;
-                        };
-                        let row = g * ROWS + r;
-                        let h = row / dv;
-                        let e = row % dv;
-                        let kh = h % nk;
-                        for sv in s.iter_mut() {
-                            *sv *= decay[h];
-                        }
-                        for i in 0..hh {
-                            let f = kh * hh + i;
-                            delta_update_row(
-                                s,
-                                &khat[f * dk..(f + 1) * dk],
-                                beta[h * hh + i],
-                                v[(h * hh + i) * dv + e],
-                            );
-                        }
-                        *out_r = dot(s, &qhat[kh * dk..(kh + 1) * dk]);
-                    }
-                    return out;
-                }
-                let mut rest = s8;
-                let (s0, rest) = rest.split_at_mut(dk);
-                let (s1, rest) = rest.split_at_mut(dk);
-                let (s2, rest) = rest.split_at_mut(dk);
-                let (s3, rest) = rest.split_at_mut(dk);
-                let (s4, rest) = rest.split_at_mut(dk);
-                let (s5, rest) = rest.split_at_mut(dk);
-                let (s6, rest) = rest.split_at_mut(dk);
-                let (s7, _) = rest.split_at_mut(dk);
-                let mut rows: [&mut [f32]; ROWS] = [s0, s1, s2, s3, s4, s5, s6, s7];
-                let mut hs = [0usize; ROWS];
-                let mut khs = [0usize; ROWS];
-                let mut es = [0usize; ROWS];
-                for r in 0..ROWS {
+        let mut pairs: Vec<(&mut [f32], &mut [f32])> = st
+            .ssm
+            .chunks_mut(ROWS * dk)
+            .zip(o.chunks_mut(ROWS))
+            .collect();
+        crate::core::for_each_row_mut(&mut pairs, |g, (s8, o8)| {
+            let (s8, o8) = (&mut **s8, &mut **o8);
+            if s8.len() < ROWS * dk {
+                // Sub-tile tail (small test configs): one row at a time.
+                for (r, out_r) in o8.iter_mut().enumerate() {
+                    let s = &mut s8[r * dk..(r + 1) * dk];
                     let row = g * ROWS + r;
-                    hs[r] = row / dv;
-                    khs[r] = (row / dv) % nk;
-                    es[r] = row % dv;
-                }
-                for r in 0..ROWS {
-                    let dcy = decay[hs[r]];
-                    for sv in rows[r].iter_mut() {
-                        *sv *= dcy;
+                    let h = row / dv;
+                    let e = row % dv;
+                    let kh = h % nk;
+                    for sv in s.iter_mut() {
+                        *sv *= decay[h];
                     }
-                }
-                for i in 0..hh {
-                    let k: [&[f32]; ROWS] = std::array::from_fn(|r| {
-                        let f = khs[r] * hh + i;
-                        &khat[f * dk..(f + 1) * dk]
-                    });
-                    let mut a = [0.0f32; ROWS];
-                    for j in 0..dk {
-                        for (r, ar) in a.iter_mut().enumerate() {
-                            *ar = rows[r][j].mul_add(k[r][j], *ar);
-                        }
+                    for i in 0..hh {
+                        let f = kh * hh + i;
+                        delta_update_row(
+                            s,
+                            &khat[f * dk..(f + 1) * dk],
+                            beta[h * hh + i],
+                            v[(h * hh + i) * dv + e],
+                        );
                     }
-                    let coeff: [f32; ROWS] = std::array::from_fn(|r| {
-                        beta[hs[r] * hh + i] * (v[(hs[r] * hh + i) * dv + es[r]] - a[r])
-                    });
-                    for j in 0..dk {
-                        for (r, row) in rows.iter_mut().enumerate() {
-                            row[j] = k[r][j].mul_add(coeff[r], row[j]);
-                        }
-                    }
+                    *out_r = dot(s, &qhat[kh * dk..(kh + 1) * dk]);
                 }
-                let q: [&[f32]; ROWS] =
-                    std::array::from_fn(|r| &qhat[khs[r] * dk..(khs[r] + 1) * dk]);
+                return;
+            }
+            let mut rest = s8;
+            let (s0, rest) = rest.split_at_mut(dk);
+            let (s1, rest) = rest.split_at_mut(dk);
+            let (s2, rest) = rest.split_at_mut(dk);
+            let (s3, rest) = rest.split_at_mut(dk);
+            let (s4, rest) = rest.split_at_mut(dk);
+            let (s5, rest) = rest.split_at_mut(dk);
+            let (s6, rest) = rest.split_at_mut(dk);
+            let (s7, _) = rest.split_at_mut(dk);
+            let mut rows: [&mut [f32]; ROWS] = [s0, s1, s2, s3, s4, s5, s6, s7];
+            let mut hs = [0usize; ROWS];
+            let mut khs = [0usize; ROWS];
+            let mut es = [0usize; ROWS];
+            for r in 0..ROWS {
+                let row = g * ROWS + r;
+                hs[r] = row / dv;
+                khs[r] = (row / dv) % nk;
+                es[r] = row % dv;
+            }
+            for r in 0..ROWS {
+                let dcy = decay[hs[r]];
+                for sv in rows[r].iter_mut() {
+                    *sv *= dcy;
+                }
+            }
+            for i in 0..hh {
+                let k: [&[f32]; ROWS] = std::array::from_fn(|r| {
+                    let f = khs[r] * hh + i;
+                    &khat[f * dk..(f + 1) * dk]
+                });
                 let mut a = [0.0f32; ROWS];
                 for j in 0..dk {
                     for (r, ar) in a.iter_mut().enumerate() {
-                        *ar = rows[r][j].mul_add(q[r][j], *ar);
+                        *ar = rows[r][j].mul_add(k[r][j], *ar);
                     }
                 }
-                a
-            })
-            .collect::<Vec<[f32; ROWS]>>()
-            .into_iter()
-            .flatten()
-            .take(o.len())
-            .enumerate()
-            .for_each(|(i, x)| o[i] = x);
+                let coeff: [f32; ROWS] = std::array::from_fn(|r| {
+                    beta[hs[r] * hh + i] * (v[(hs[r] * hh + i) * dv + es[r]] - a[r])
+                });
+                for j in 0..dk {
+                    for (r, row) in rows.iter_mut().enumerate() {
+                        row[j] = k[r][j].mul_add(coeff[r], row[j]);
+                    }
+                }
+            }
+            let q: [&[f32]; ROWS] = std::array::from_fn(|r| &qhat[khs[r] * dk..(khs[r] + 1) * dk]);
+            let mut a = [0.0f32; ROWS];
+            for j in 0..dk {
+                for (r, ar) in a.iter_mut().enumerate() {
+                    *ar = rows[r][j].mul_add(q[r][j], *ar);
+                }
+            }
+            o8.copy_from_slice(&a);
+        });
     });
     Ok(o)
 }
