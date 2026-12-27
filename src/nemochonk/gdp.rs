@@ -1953,4 +1953,179 @@ mod tests {
         };
         assert!(forward(&c, &w, &vec![0.0; c.dim], &mut bad_state).is_err());
     }
+
+    /// Bit-identity contract of the packed-Exact path: a packed projection
+    /// must dot to the same bits as the f32 projection the default load path
+    /// builds. Synthetic weights use F32/BF16 encodings, which need no
+    /// quantizer, so this pins the machinery (dispatch, interleave layout,
+    /// accumulation order) without one; the real quant types are pinned by
+    /// `packed_exact_matches_f32_on_real_gguf_projections` below.
+    #[test]
+    fn packed_exact_matches_f32_projection_synthetic() {
+        let mut rng = Lcg::new(77);
+        let (rows, cols) = (8, 256);
+        let w = rng.vec(rows * cols, 1.0);
+        let x = rng.vec(cols, 1.0);
+        let x1 = rng.vec(cols, 1.0);
+        let x2 = rng.vec(cols, 1.0);
+        let x3 = rng.vec(cols, 1.0);
+        let xs: [&[f32]; 4] = [&x, &x1, &x2, &x3];
+
+        let f32_bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // BF16 rows round-trip exactly through the encode/decode pair, so
+        // both sides must be built from the same BF16-rounded values.
+        let wq: Vec<f32> = w
+            .iter()
+            .map(|v| f32::from_bits((v.to_bits() >> 16) << 16))
+            .collect();
+        let bf_bytes: Vec<u8> = wq
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+
+        for (ty, f32w, bytes, label) in [
+            (crate::quant::GgmlType::F32, w.clone(), f32_bytes, "f32"),
+            (crate::quant::GgmlType::Bf16, wq, bf_bytes, "bf16"),
+        ] {
+            let f32_proj = Proj::F32(Rows4::from_rows(rows, cols, f32w));
+            let packed = Proj::Packed(PackedW::new(ty, bytes, rows, cols, PackedMode::Exact));
+            for g in 0..rows / 4 {
+                let a = f32_proj.group_dot(g, &x, None, None);
+                let b = packed.group_dot(g, &x, None, None);
+                assert_eq!(
+                    a.map(f32::to_bits),
+                    b.map(f32::to_bits),
+                    "{label} group_dot g={g}"
+                );
+                let ta = f32_proj.group_dot_tokens::<4>(g, &xs, &[]);
+                let tb = packed.group_dot_tokens::<4>(g, &xs, &[]);
+                for t in 0..4 {
+                    assert_eq!(
+                        ta[t].map(f32::to_bits),
+                        tb[t].map(f32::to_bits),
+                        "{label} group_dot_tokens g={g} t={t}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The interleaved scratch layout `dequant_group` writes must equal the
+    /// row-major `dequant_row` output row by row; the f32 kernels read the
+    /// former, so a layout drift here silently corrupts every packed dot.
+    #[test]
+    fn dequant_group_layout_matches_row_major() {
+        let mut rng = Lcg::new(78);
+        let (rows, cols) = (8, 64);
+        let w = rng.vec(rows * cols, 1.0);
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p = PackedW::new(
+            crate::quant::GgmlType::F32,
+            bytes,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        let mut scratch = vec![0.0f32; 5 * cols];
+        let mut row = vec![0.0f32; cols];
+        for g in 0..rows / 4 {
+            p.dequant_group(g, &mut scratch);
+            for r in 0..4 {
+                p.dequant_row(g * 4 + r, &mut row);
+                for j in 0..cols {
+                    assert_eq!(
+                        scratch[j * 4 + r].to_bits(),
+                        row[j].to_bits(),
+                        "g={g} r={r} j={j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Real-data pin of the same contract on the actual quant types (Q4_K,
+    /// Q5_K, ...): packed-Exact projections must dot to the same bits as the
+    /// f32 projections built from the same tensor. Row permutation is skipped
+    /// on both sides (it is an orthogonal layout transform each representation
+    /// applies at load), so both sides stay in GGUF row order. Tensors over
+    /// 32 MiB are skipped to keep the test fast; the head gets its own pin in
+    /// the packed-head work.
+    ///
+    /// `NEMO_TEST_CKPT=<model.gguf> cargo test --release packed_exact_matches_f32_on_real_gguf -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a real NemoChonk GGUF in NEMO_TEST_CKPT"]
+    fn packed_exact_matches_f32_on_real_gguf_projections() {
+        let Ok(path) = std::env::var("NEMO_TEST_CKPT") else {
+            eprintln!("NEMO_TEST_CKPT is unset; skipping the real-GGUF packed test");
+            return;
+        };
+        let g = lm_loader::Gguf::open(std::path::Path::new(&path)).expect("open the real GGUF");
+        let mut rng = Lcg::new(99);
+        let mut names: Vec<&String> = g.tensors.keys().collect();
+        names.sort();
+        let mut per_type: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+        let mut checked = 0usize;
+        for name in names {
+            let info = &g.tensors[name];
+            let ty = info.ty;
+            let k_typed = matches!(
+                ty,
+                crate::quant::GgmlType::Q4K
+                    | crate::quant::GgmlType::Q5K
+                    | crate::quant::GgmlType::Q6K
+            );
+            let encodable = k_typed
+                || matches!(
+                    ty,
+                    crate::quant::GgmlType::Bf16 | crate::quant::GgmlType::F32
+                );
+            // The converter pads shapes with trailing unit dims (rank 4), so
+            // collapse those before reading the matrix shape. ggml order:
+            // dims[0] is the contiguous (row-length) dimension.
+            let shape: Vec<u64> = info.dims.iter().copied().filter(|&d| d > 1).collect();
+            if !encodable || shape.len() != 2 || info.nbytes > 32 << 20 {
+                continue;
+            }
+            let (cols, rows) = (shape[0] as usize, shape[1] as usize);
+            if rows % 4 != 0 || (k_typed && cols % 256 != 0) {
+                continue;
+            }
+            let seen = per_type.entry(ty as u8).or_insert(0);
+            if *seen >= 2 {
+                continue;
+            }
+            *seen += 1;
+
+            let raw = g.read_tensor_all(info).expect("read tensor").into_owned();
+            let f32w = g.dequant_tensor(info).expect("dequant tensor");
+            let f32_proj = Proj::F32(Rows4::from_rows(rows, cols, f32w));
+            let packed = Proj::Packed(PackedW::new(ty, raw, rows, cols, PackedMode::Exact));
+            let x = rng.vec(cols, 1.0);
+            let x1 = rng.vec(cols, 1.0);
+            let x2 = rng.vec(cols, 1.0);
+            let x3 = rng.vec(cols, 1.0);
+            let xs: [&[f32]; 4] = [&x, &x1, &x2, &x3];
+            for gi in 0..(rows / 4).min(64) {
+                let a = f32_proj.group_dot(gi, &x, None, None);
+                let b = packed.group_dot(gi, &x, None, None);
+                assert_eq!(
+                    a.map(f32::to_bits),
+                    b.map(f32::to_bits),
+                    "{name} group_dot g={gi}"
+                );
+                let ta = f32_proj.group_dot_tokens::<4>(gi, &xs, &[]);
+                let tb = packed.group_dot_tokens::<4>(gi, &xs, &[]);
+                for t in 0..4 {
+                    assert_eq!(
+                        ta[t].map(f32::to_bits),
+                        tb[t].map(f32::to_bits),
+                        "{name} group_dot_tokens g={gi} t={t}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no projection tensors matched the filter");
+        eprintln!("checked {checked} real projection tensors");
+    }
 }
