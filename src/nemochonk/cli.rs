@@ -99,9 +99,13 @@ pub fn run(args: &Cli) -> Result<()> {
 
 /// Runs a NemoChonk GGUF. The file carries the tokenizer, so `--tokenizer` is
 /// not needed (`NEMO_PROMPT_IDS` still overrides the prompt text).
-pub fn run_gguf(args: &Cli, gguf: &lm_loader::Gguf) -> Result<()> {
-    let model = NemoModel::load_gguf(gguf)?;
-    let tok = Some(tokenizer::Tokenizer::from_gguf(gguf)?);
+pub fn run_gguf(args: &Cli, gguf: lm_loader::Gguf) -> Result<()> {
+    let model = NemoModel::load_gguf(&gguf)?;
+    let tok = Some(tokenizer::Tokenizer::from_gguf(&gguf)?);
+    // The model and tokenizer own everything they read; release the file
+    // mapping so its pages leave RSS before generation instead of staying
+    // resident for the whole run.
+    drop(gguf);
     run_model(args, model, tok)
 }
 
