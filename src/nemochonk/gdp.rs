@@ -454,17 +454,21 @@ fn forward_state(
     });
 
     let decay: Vec<f32> = crate::core::stage("gdp.decay", || {
-        (0..nh)
-            .map(|h| {
-                let z = dot(&w.w_decay[h * dim..(h + 1) * dim], x) + w.dt_bias[h];
-                (-(w.a_log[h].exp()) * softplus(z)).exp()
-            })
-            .collect()
+        // Rows are independent and keep their exact dot order, so dispatching
+        // them is bit-identical to the sequential map.
+        let mut out = vec![0.0f32; nh];
+        crate::core::for_each_row_mut(&mut out, |h, o| {
+            let z = dot(&w.w_decay[h * dim..(h + 1) * dim], x) + w.dt_bias[h];
+            *o = (-(w.a_log[h].exp()) * softplus(z)).exp();
+        });
+        out
     });
     let beta: Vec<f32> = crate::core::stage("gdp.beta", || {
-        (0..hh * nh)
-            .map(|r| sigmoid(dot(&w.w_beta[r * dim..(r + 1) * dim], x)))
-            .collect()
+        let mut out = vec![0.0f32; hh * nh];
+        crate::core::for_each_row_mut(&mut out, |r, o| {
+            *o = sigmoid(dot(&w.w_beta[r * dim..(r + 1) * dim], x));
+        });
+        out
     });
     let (khat, qhat) = crate::core::stage("gdp.heads_norm", || {
         let khat: Vec<f32> = (0..hh * nk)
@@ -615,13 +619,17 @@ fn conv_stream(hist: &mut [f32], w: &[f32], x: &[f32], kernel: usize) -> Vec<f32
     let width = x.len();
     let taps = kernel - 1;
     let mut out = vec![0.0f32; width];
-    for (c, o) in out.iter_mut().enumerate() {
-        let mut acc = 0.0f32;
-        for t in 0..taps {
-            acc = hist[t * width + c].mul_add(w[c * kernel + t], acc);
+    // Tap-outer loop: each channel still accumulates its taps in ascending
+    // order (bit-identical), but the loads are unit-stride instead of
+    // striding `width` apart, so the hardware prefetcher can cover them.
+    for t in 0..taps {
+        for c in 0..width {
+            out[c] = hist[t * width + c].mul_add(w[c * kernel + t], out[c]);
         }
-        acc = x[c].mul_add(w[c * kernel + taps], acc);
-        *o = silu(acc);
+    }
+    for c in 0..width {
+        out[c] = x[c].mul_add(w[c * kernel + taps], out[c]);
+        out[c] = silu(out[c]);
     }
     if taps > 0 {
         hist.copy_within(width.., 0);
