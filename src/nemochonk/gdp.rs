@@ -744,12 +744,6 @@ pub fn packed_q8k() -> bool {
     *ON.get_or_init(|| std::env::var("NEMO_PACKED_Q8K").as_deref() == Ok("1"))
 }
 
-/// Dev gate for the chunked packed-Exact kernels; removed before landing.
-fn packed_chunked() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NEMO_PACKED_CHUNKED").as_deref() == Ok("1"))
-}
-
 /// Whether a GGML type has a Q8_K multi-token row kernel here.
 pub(crate) fn has_q8k_kernel(ty: crate::quant::GgmlType) -> bool {
     matches!(
@@ -851,25 +845,6 @@ impl PackedW {
             rows,
             cols,
             mode,
-        }
-    }
-
-    /// Dequantizes rows `4g..4g + 4` into `scratch`, interleaved four rows at a
-    /// time (`scratch[j * 4 + r]`), the layout the f32 kernels read. The tail
-    /// of `scratch` is the row-major dequant buffer.
-    fn dequant_group(&self, g: usize, scratch: &mut [f32]) {
-        let inter = 4 * self.cols;
-        let (dst, tmp) = scratch.split_at_mut(inter);
-        for r in 0..4 {
-            let row = g * 4 + r;
-            if row >= self.rows {
-                break;
-            }
-            let out = &mut tmp[..self.cols];
-            lm_loader::ggml::dequant(self.ty, self.row(row), out).expect("packed row dequantizes");
-            for (j, &v) in out.iter().enumerate() {
-                dst[j * 4 + r] = v;
-            }
         }
     }
 
@@ -1017,16 +992,7 @@ impl Proj {
                     }
                     o
                 }
-                PackedMode::Exact => {
-                    if packed_chunked() {
-                        group_dot_exact_chunked::<1>(p, g, &[x])[0]
-                    } else {
-                        with_scratch(5 * p.cols, |scratch| {
-                            p.dequant_group(g, scratch);
-                            rows4_dot(&scratch[..4 * p.cols], x)
-                        })
-                    }
-                }
+                PackedMode::Exact => group_dot_exact_chunked::<1>(p, g, &[x])[0],
             },
         }
     }
@@ -1050,16 +1016,7 @@ impl Proj {
                     }
                     o
                 }),
-                PackedMode::Exact => {
-                    if packed_chunked() {
-                        group_dot_exact_chunked::<T>(p, g, xs)
-                    } else {
-                        with_scratch(5 * p.cols, |scratch| {
-                            p.dequant_group(g, scratch);
-                            rows4_dot_tokens::<T>(&scratch[..4 * p.cols], xs)
-                        })
-                    }
-                }
+                PackedMode::Exact => group_dot_exact_chunked::<T>(p, g, xs),
             },
         }
     }
@@ -2105,46 +2062,12 @@ mod tests {
         }
     }
 
-    /// The interleaved scratch layout `dequant_group` writes must equal the
-    /// row-major `dequant_row` output row by row; the f32 kernels read the
-    /// former, so a layout drift here silently corrupts every packed dot.
-    #[test]
-    fn dequant_group_layout_matches_row_major() {
-        let mut rng = Lcg::new(78);
-        let (rows, cols) = (8, 64);
-        let w = rng.vec(rows * cols, 1.0);
-        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let p = PackedW::new(
-            crate::quant::GgmlType::F32,
-            bytes,
-            rows,
-            cols,
-            PackedMode::Exact,
-        );
-        let mut scratch = vec![0.0f32; 5 * cols];
-        let mut row = vec![0.0f32; cols];
-        for g in 0..rows / 4 {
-            p.dequant_group(g, &mut scratch);
-            for r in 0..4 {
-                p.dequant_row(g * 4 + r, &mut row);
-                for j in 0..cols {
-                    assert_eq!(
-                        scratch[j * 4 + r].to_bits(),
-                        row[j].to_bits(),
-                        "g={g} r={r} j={j}"
-                    );
-                }
-            }
-        }
-    }
-
     /// Real-data pin of the same contract on the actual quant types (Q4_K,
     /// Q5_K, ...): packed-Exact projections must dot to the same bits as the
     /// f32 projections built from the same tensor. Row permutation is skipped
     /// on both sides (it is an orthogonal layout transform each representation
     /// applies at load), so both sides stay in GGUF row order. Tensors over
-    /// 32 MiB are skipped to keep the test fast; the head gets its own pin in
-    /// the packed-head work.
+    /// 32 MiB are skipped to keep the test fast.
     ///
     /// `NEMO_TEST_CKPT=<model.gguf> cargo test --release packed_exact_matches_f32_on_real_gguf -- --ignored --nocapture`
     #[test]
@@ -2224,12 +2147,11 @@ mod tests {
         eprintln!("checked {checked} real projection tensors");
     }
 
-    /// The chunked packed-Exact dot must be bit-identical to the one-shot
-    /// packed path and to the f32 path, across multiple column chunks
-    /// (cols=768 exercises three 256-column chunks and the accumulator
-    /// carry between them).
+    /// The chunked packed-Exact dot must be bit-identical to the f32 path,
+    /// across multiple column chunks (cols=768 exercises three 256-column
+    /// chunks and the accumulator carry between them).
     #[test]
-    fn chunked_packed_matches_oneshot_and_f32() {
+    fn chunked_packed_matches_f32() {
         let mut rng = Lcg::new(79);
         let (rows, cols) = (8, 768);
         let w = rng.vec(rows * cols, 1.0);
@@ -2250,33 +2172,21 @@ mod tests {
         let f32_proj = Proj::F32(Rows4::from_rows(rows, cols, w));
 
         for g in 0..rows / 4 {
-            let one_shot = with_scratch(5 * cols, |scratch| {
-                p.dequant_group(g, scratch);
-                rows4_dot_tokens::<4>(&scratch[..4 * cols], &xs)
-            });
             let chunked = group_dot_exact_chunked::<4>(&p, g, &xs);
             let f32d = f32_proj.group_dot_tokens::<4>(g, &xs, &[]);
             for t in 0..4 {
-                assert_eq!(
-                    one_shot[t].map(f32::to_bits),
-                    chunked[t].map(f32::to_bits),
-                    "chunked vs one-shot g={g} t={t}"
-                );
                 assert_eq!(
                     f32d[t].map(f32::to_bits),
                     chunked[t].map(f32::to_bits),
                     "chunked vs f32 g={g} t={t}"
                 );
             }
-            let one_dot = with_scratch(5 * cols, |scratch| {
-                p.dequant_group(g, scratch);
-                rows4_dot(&scratch[..4 * cols], &x)
-            });
             let chunked_dot = group_dot_exact_chunked::<1>(&p, g, &[&x])[0];
+            let f32_dot = f32_proj.group_dot(g, &x, None, None);
             assert_eq!(
-                one_dot.map(f32::to_bits),
+                f32_dot.map(f32::to_bits),
                 chunked_dot.map(f32::to_bits),
-                "chunked vs one-shot group_dot g={g}"
+                "chunked vs f32 group_dot g={g}"
             );
         }
     }
