@@ -29,7 +29,7 @@
 use anyhow::{Result, ensure};
 
 use super::ffn::Fp8Proj;
-use super::{NemoConfig, fp8, mxfp4};
+use super::{NemoConfig, fp8, gdp, mxfp4};
 
 /// Routed experts per token, fixed by the frozen `[_; 10]` return type.
 pub const TOPK: usize = 10;
@@ -667,18 +667,37 @@ fn shared_expert(cfg: &NemoConfig, w: &MoeW, shared: &[f32]) -> Result<Vec<f32>>
 fn matvec_tokens<const T: usize>(w: &[f32], cols: usize, xs: &[&[f32]; T]) -> [Vec<f32>; T] {
     let rows = w.len() / cols;
     let mut out = vec![[0.0f32; T]; rows];
-    crate::core::stage("moe.matvec.tok", || {
-        crate::core::for_each_row_mut(&mut out, |r, o| {
-            let row = &w[r * cols..(r + 1) * cols];
-            let mut a = [0.0f32; T];
-            for (j, &wj) in row.iter().enumerate() {
-                for (t, x) in xs.iter().enumerate() {
-                    a[t] += wj * x[j];
+    if T <= 16 && T % 4 == 0 {
+        let xt = gdp::transpose_tokens(xs, cols);
+        crate::core::stage("moe.matvec.tok", || {
+            crate::core::for_each_chunk_mut(&mut out, 4, |g, chunk| {
+                let r0 = g * 4;
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if let Ok(arr) = <&mut [[f32; T]; 4]>::try_from(&mut *chunk) {
+                        gdp::rows4_dot_tokens_xt(w, cols, r0, &xt, arr);
+                        return;
+                    }
                 }
-            }
-            *o = a;
+                for (i, o) in chunk.iter_mut().enumerate() {
+                    gdp::row_dot_tokens(&w[(r0 + i) * cols..(r0 + i + 1) * cols], &xt, o);
+                }
+            });
         });
-    });
+    } else {
+        crate::core::stage("moe.matvec.tok", || {
+            crate::core::for_each_row_mut(&mut out, |r, o| {
+                let row = &w[r * cols..(r + 1) * cols];
+                let mut a = [0.0f32; T];
+                for (j, &wj) in row.iter().enumerate() {
+                    for (t, x) in xs.iter().enumerate() {
+                        a[t] += wj * x[j];
+                    }
+                }
+                *o = a;
+            });
+        });
+    }
     std::array::from_fn(|t| out.iter().map(|a| a[t]).collect())
 }
 
