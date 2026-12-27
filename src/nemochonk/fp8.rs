@@ -60,6 +60,9 @@ pub fn is_ue8m0_scale(s: f32) -> bool {
 }
 
 fn check_scales(qscale: &[f32]) -> Result<()> {
+    if scales_all_ue8m0(qscale) {
+        return Ok(());
+    }
     for (i, &s) in qscale.iter().enumerate() {
         ensure!(
             is_ue8m0_scale(s),
@@ -67,6 +70,97 @@ fn check_scales(qscale: &[f32]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whole-slice UE8M0 test, same predicate as [`is_ue8m0_scale`]. `false`
+/// sends the caller down the scalar loop that reports the first bad scale.
+/// The scan runs on every matvec call, so it is SIMD over the raw bits with a
+/// scalar tail; the predicate only inspects sign, exponent and mantissa.
+fn scales_all_ue8m0(qscale: &[f32]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    unsafe {
+        scales_all_ue8m0_neon(qscale)
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is baseline on x86_64.
+    unsafe {
+        scales_all_ue8m0_sse2(qscale)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        scalar_tail_ue8m0(qscale)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn scales_all_ue8m0_neon(qscale: &[f32]) -> bool {
+    use core::arch::aarch64::*;
+    let mut acc = vdupq_n_u32(u32::MAX);
+    let mut chunks = qscale.chunks_exact(4);
+    for c in &mut chunks {
+        // SAFETY: `c` is 4 f32s, readable for 16 bytes; f32/u32 share layout.
+        let b = unsafe { vld1q_u32(c.as_ptr().cast::<u32>()) };
+        let man = vandq_u32(b, vdupq_n_u32(0x7f_ffff));
+        let exp = vandq_u32(vshrq_n_u32::<23>(b), vdupq_n_u32(0xff));
+        let sign_zero = vceqzq_u32(vshrq_n_u32::<31>(b));
+        let exp_zero = vceqzq_u32(exp);
+        let normal = vandq_u32(
+            vandq_u32(vceqzq_u32(man), vmvnq_u32(exp_zero)),
+            vandq_u32(vmvnq_u32(vceqq_u32(exp, vdupq_n_u32(0xff))), sign_zero),
+        );
+        let subnormal = vandq_u32(
+            vandq_u32(exp_zero, vceqq_u32(man, vdupq_n_u32(0x40_0000))),
+            sign_zero,
+        );
+        acc = vandq_u32(acc, vorrq_u32(normal, subnormal));
+    }
+    let mut lanes = [0u32; 4];
+    // SAFETY: `lanes` is 4 u32s, writable for 16 bytes.
+    unsafe { vst1q_u32(lanes.as_mut_ptr(), acc) };
+    lanes.iter().all(|&v| v == u32::MAX) && scalar_tail_ue8m0(chunks.remainder())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+fn scales_all_ue8m0_sse2(qscale: &[f32]) -> bool {
+    use core::arch::x86_64::*;
+    let mut acc = _mm_set1_epi32(-1);
+    let mut chunks = qscale.chunks_exact(4);
+    for c in &mut chunks {
+        // SAFETY: `c` is 4 f32s, readable for 16 bytes; loadu allows any alignment.
+        let b = unsafe { _mm_loadu_si128(c.as_ptr().cast::<__m128i>()) };
+        let man = _mm_and_si128(b, _mm_set1_epi32(0x7f_ffff));
+        let exp = _mm_and_si128(_mm_srli_epi32::<23>(b), _mm_set1_epi32(0xff));
+        let sign_zero = _mm_cmpeq_epi32(_mm_srli_epi32::<31>(b), _mm_setzero_si128());
+        let exp_zero = _mm_cmpeq_epi32(exp, _mm_setzero_si128());
+        let not = |v: __m128i| _mm_xor_si128(v, _mm_set1_epi32(-1));
+        let normal = _mm_and_si128(
+            _mm_and_si128(_mm_cmpeq_epi32(man, _mm_setzero_si128()), not(exp_zero)),
+            _mm_and_si128(not(_mm_cmpeq_epi32(exp, _mm_set1_epi32(0xff))), sign_zero),
+        );
+        let subnormal = _mm_and_si128(
+            _mm_and_si128(exp_zero, _mm_cmpeq_epi32(man, _mm_set1_epi32(0x40_0000))),
+            sign_zero,
+        );
+        acc = _mm_and_si128(acc, _mm_or_si128(normal, subnormal));
+    }
+    let mut lanes = [0i32; 4];
+    // SAFETY: `lanes` is 4 i32s, writable for 16 bytes.
+    unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast::<__m128i>(), acc) };
+    lanes.iter().all(|&v| v == -1) && scalar_tail_ue8m0(chunks.remainder())
+}
+
+fn scalar_tail_ue8m0(qscale: &[f32]) -> bool {
+    qscale.iter().all(|&s| {
+        let b = s.to_bits();
+        let man = b & 0x7f_ffff;
+        let exp = (b >> 23) & 0xff;
+        let sign = b >> 31;
+        (man == 0 && exp != 0 && exp != 0xff && sign == 0)
+            || (exp == 0 && man == 0x40_0000 && sign == 0)
+    })
 }
 
 fn check_matrix(w_bf16: &[u16], qscale: &[f32], rows: usize, cols: usize) -> Result<()> {
@@ -528,6 +622,42 @@ mod tests {
         for s in [2f32.powi(-128), 2f32.powi(-140), 2f32.powi(-149)] {
             assert!(!is_ue8m0_scale(s), "{s}");
         }
+    }
+
+    #[test]
+    fn fast_scale_scan_agrees_with_the_scalar_predicate() {
+        // The fast predicate only inspects sign, exponent and two mantissa
+        // values, so sweep every sign/exponent against the mantissa classes
+        // that decide the outcome, then random bit patterns.
+        let mut cases: Vec<f32> = Vec::new();
+        for sign in [0u32, 1] {
+            for exp in 0..0x100u32 {
+                for man in [0u32, 1, 0x40_0000, 0x40_0001, 0x7f_ffff] {
+                    cases.push(f32::from_bits((sign << 31) | (exp << 23) | man));
+                }
+            }
+        }
+        let mut rng = Lcg::new(11);
+        for _ in 0..100_000 {
+            cases.push(f32::from_bits(rng.next_u32()));
+        }
+        for (i, &s) in cases.iter().enumerate() {
+            assert_eq!(
+                scales_all_ue8m0(std::slice::from_ref(&s)),
+                is_ue8m0_scale(s),
+                "case {i}: bits {:#010x}",
+                s.to_bits()
+            );
+        }
+        // A slice passes only when every element passes.
+        let good: Vec<f32> = (0..64).map(|i| 2f32.powi(i % 8 - 4)).collect();
+        assert!(scales_all_ue8m0(&good));
+        let mut bad = good.clone();
+        bad[37] = 0.75;
+        assert!(!scales_all_ue8m0(&bad));
+        assert!(check_scales(&good).is_ok());
+        assert!(check_scales(&bad).is_err());
+        assert!(scales_all_ue8m0(&[]));
     }
 
     #[test]
