@@ -694,7 +694,7 @@ fn main() -> Result<()> {
     cpu_budget.init();
     check_run_mode(&gguf.architecture()?, &args.run_mode())?;
     if nemochonk::is_gguf_checkpoint(&gguf)? {
-        return nemochonk::run_gguf(&args, &gguf);
+        return nemochonk::run_gguf(&args, gguf);
     }
     // Olala CPU forward: greedy decode with explicit prompt IDs. Like Hy4, this runs
     // before a GPU device is created (the whole architecture is CPU-only).
