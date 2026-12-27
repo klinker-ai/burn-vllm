@@ -711,14 +711,16 @@ pub enum PackedMode {
     Exact,
 }
 
-/// Whether dense GDP projections stay in their GGUF block encoding, and how
-/// they are dotted. Unset/`0` keeps the f32 path.
+/// Whether dense projections stay in their GGUF block encoding, and how they
+/// are dotted. Default is `Exact` (bit-identical to the f32 path, fewer
+/// streamed bytes); `NEMO_PACKED=0`/`off` keeps the f32 path, `1` selects the
+/// approximate Q8 kernels.
 pub fn packed_mode() -> Option<PackedMode> {
     static MODE: std::sync::OnceLock<Option<PackedMode>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("NEMO_PACKED").as_deref() {
         Ok("1") => Some(PackedMode::Q8),
-        Ok("exact") => Some(PackedMode::Exact),
-        _ => None,
+        Ok("0") | Ok("off") => None,
+        _ => Some(PackedMode::Exact),
     })
 }
 
@@ -726,9 +728,11 @@ pub fn packed_enabled() -> bool {
     packed_mode().is_some()
 }
 
-/// Which dense projection families stay packed when `NEMO_PACKED` is set,
-/// from `NEMO_PACKED_SCOPE`: `gdp` (default), `attn` (GDP + attention) or
-/// `ffn`/`all` (GDP + attention + dense FFN and shared expert).
+/// Which dense projection families stay packed, from `NEMO_PACKED_SCOPE`:
+/// `gdp`, `attn` (GDP + attention) or `ffn`/`all` (GDP + attention + dense
+/// FFN and shared expert). Default is `all`. The dense FFN and shared expert
+/// only pack in `Q8` mode (the loader gates them on it), so `Exact` packs
+/// GDP + attention either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PackedScope {
     pub gdp: bool,
@@ -787,20 +791,20 @@ pub fn packed_scope() -> PackedScope {
             return PackedScope::default();
         }
         match std::env::var("NEMO_PACKED_SCOPE").as_deref() {
+            Ok("gdp") => PackedScope {
+                gdp: true,
+                attn: false,
+                ffn: false,
+            },
             Ok("attn") => PackedScope {
                 gdp: true,
                 attn: true,
                 ffn: false,
             },
-            Ok("ffn") | Ok("all") => PackedScope {
+            _ => PackedScope {
                 gdp: true,
                 attn: true,
                 ffn: true,
-            },
-            _ => PackedScope {
-                gdp: true,
-                attn: false,
-                ffn: false,
             },
         }
     })
