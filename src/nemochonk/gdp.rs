@@ -744,6 +744,12 @@ pub fn packed_q8k() -> bool {
     *ON.get_or_init(|| std::env::var("NEMO_PACKED_Q8K").as_deref() == Ok("1"))
 }
 
+/// Dev gate for the chunked packed-Exact kernels; removed before landing.
+fn packed_chunked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_PACKED_CHUNKED").as_deref() == Ok("1"))
+}
+
 /// Whether a GGML type has a Q8_K multi-token row kernel here.
 pub(crate) fn has_q8k_kernel(ty: crate::quant::GgmlType) -> bool {
     matches!(
@@ -1011,10 +1017,16 @@ impl Proj {
                     }
                     o
                 }
-                PackedMode::Exact => with_scratch(5 * p.cols, |scratch| {
-                    p.dequant_group(g, scratch);
-                    rows4_dot(&scratch[..4 * p.cols], x)
-                }),
+                PackedMode::Exact => {
+                    if packed_chunked() {
+                        group_dot_exact_chunked::<1>(p, g, &[x])[0]
+                    } else {
+                        with_scratch(5 * p.cols, |scratch| {
+                            p.dequant_group(g, scratch);
+                            rows4_dot(&scratch[..4 * p.cols], x)
+                        })
+                    }
+                }
             },
         }
     }
@@ -1038,10 +1050,16 @@ impl Proj {
                     }
                     o
                 }),
-                PackedMode::Exact => with_scratch(5 * p.cols, |scratch| {
-                    p.dequant_group(g, scratch);
-                    rows4_dot_tokens::<T>(&scratch[..4 * p.cols], xs)
-                }),
+                PackedMode::Exact => {
+                    if packed_chunked() {
+                        group_dot_exact_chunked::<T>(p, g, xs)
+                    } else {
+                        with_scratch(5 * p.cols, |scratch| {
+                            p.dequant_group(g, scratch);
+                            rows4_dot_tokens::<T>(&scratch[..4 * p.cols], xs)
+                        })
+                    }
+                }
             },
         }
     }
@@ -1331,6 +1349,83 @@ fn rows4_dot_tokens<const T: usize>(w: &[f32], xs: &[&[f32]; T]) -> [[f32; 4]; T
             }
         }
     }
+    acc
+}
+
+/// Continuing-accumulator form of `rows4_dot_tokens`: identical per-element
+/// ascending-j order, so column chunking preserves bits.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn rows4_dot_tokens_into<const T: usize>(w: &[f32], xs: &[&[f32]; T], acc: &mut [[f32; 4]; T]) {
+    use std::arch::aarch64::*;
+    let cols = w.len() / 4;
+    // SAFETY: NEON is baseline on aarch64; each load reads four in-bounds
+    // lanes of `w` (cols * 4 long) and of each `acc` row.
+    unsafe {
+        let mut vacc: [float32x4_t; T] = std::array::from_fn(|t| vld1q_f32(acc[t].as_ptr()));
+        for j in 0..cols {
+            let wv = vld1q_f32(w[j * 4..].as_ptr());
+            for (t, a) in vacc.iter_mut().enumerate() {
+                *a = vfmaq_f32(*a, wv, vdupq_n_f32(xs[t][j]));
+            }
+        }
+        for (t, a) in vacc.iter().enumerate() {
+            vst1q_f32(acc[t].as_mut_ptr(), *a);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn rows4_dot_tokens_into<const T: usize>(w: &[f32], xs: &[&[f32]; T], acc: &mut [[f32; 4]; T]) {
+    let cols = w.len() / 4;
+    for j in 0..cols {
+        for r in 0..4 {
+            let wj = w[j * 4 + r];
+            for (t, a) in acc.iter_mut().enumerate() {
+                a[r] = wj.mul_add(xs[t][j], a[r]);
+            }
+        }
+    }
+}
+
+/// Chunked packed-Exact dot: dequant one column block of the group's rows
+/// into an L1-resident scratch and accumulate, instead of dequantizing whole
+/// rows through a 5*cols scratch per group. Same dequant function, same dot
+/// kernel, same accumulation order as the one-shot path, so the bits are
+/// unchanged; only the working-set size changes.
+fn group_dot_exact_chunked<const T: usize>(
+    p: &PackedW,
+    g: usize,
+    xs: &[&[f32]; T],
+) -> [[f32; 4]; T] {
+    const CHUNK: usize = 256;
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    let mut acc = [[0.0f32; 4]; T];
+    with_scratch(5 * CHUNK, |scratch| {
+        let (dst, tmp) = scratch.split_at_mut(4 * CHUNK);
+        for c in 0..cols.div_ceil(CHUNK) {
+            let j0 = c * CHUNK;
+            let n = (cols - j0).min(CHUNK);
+            let cb = p.ty.row_bytes(n).expect("chunk aligns to the format block");
+            let j0b = p.ty.row_bytes(j0).expect("chunk start aligns");
+            for r in 0..4 {
+                let row = g * 4 + r;
+                if row >= p.rows {
+                    break;
+                }
+                let base = row * row_bytes + j0b;
+                lm_loader::ggml::dequant(p.ty, &p.data[base..base + cb], &mut tmp[..n])
+                    .expect("chunk dequantizes");
+                for j in 0..n {
+                    dst[j * 4 + r] = tmp[j];
+                }
+            }
+            let xsc: [&[f32]; T] = std::array::from_fn(|t| &xs[t][j0..j0 + n]);
+            rows4_dot_tokens_into::<T>(&dst[..4 * n], &xsc, &mut acc);
+        }
+    });
     acc
 }
 
@@ -2127,5 +2222,62 @@ mod tests {
         }
         assert!(checked > 0, "no projection tensors matched the filter");
         eprintln!("checked {checked} real projection tensors");
+    }
+
+    /// The chunked packed-Exact dot must be bit-identical to the one-shot
+    /// packed path and to the f32 path, across multiple column chunks
+    /// (cols=768 exercises three 256-column chunks and the accumulator
+    /// carry between them).
+    #[test]
+    fn chunked_packed_matches_oneshot_and_f32() {
+        let mut rng = Lcg::new(79);
+        let (rows, cols) = (8, 768);
+        let w = rng.vec(rows * cols, 1.0);
+        let x = rng.vec(cols, 1.0);
+        let x1 = rng.vec(cols, 1.0);
+        let x2 = rng.vec(cols, 1.0);
+        let x3 = rng.vec(cols, 1.0);
+        let xs: [&[f32]; 4] = [&x, &x1, &x2, &x3];
+
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p = PackedW::new(
+            crate::quant::GgmlType::F32,
+            bytes,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        let f32_proj = Proj::F32(Rows4::from_rows(rows, cols, w));
+
+        for g in 0..rows / 4 {
+            let one_shot = with_scratch(5 * cols, |scratch| {
+                p.dequant_group(g, scratch);
+                rows4_dot_tokens::<4>(&scratch[..4 * cols], &xs)
+            });
+            let chunked = group_dot_exact_chunked::<4>(&p, g, &xs);
+            let f32d = f32_proj.group_dot_tokens::<4>(g, &xs, &[]);
+            for t in 0..4 {
+                assert_eq!(
+                    one_shot[t].map(f32::to_bits),
+                    chunked[t].map(f32::to_bits),
+                    "chunked vs one-shot g={g} t={t}"
+                );
+                assert_eq!(
+                    f32d[t].map(f32::to_bits),
+                    chunked[t].map(f32::to_bits),
+                    "chunked vs f32 g={g} t={t}"
+                );
+            }
+            let one_dot = with_scratch(5 * cols, |scratch| {
+                p.dequant_group(g, scratch);
+                rows4_dot(&scratch[..4 * cols], &x)
+            });
+            let chunked_dot = group_dot_exact_chunked::<1>(&p, g, &[&x])[0];
+            assert_eq!(
+                one_dot.map(f32::to_bits),
+                chunked_dot.map(f32::to_bits),
+                "chunked vs one-shot group_dot g={g}"
+            );
+        }
     }
 }
