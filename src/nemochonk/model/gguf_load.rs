@@ -63,7 +63,37 @@ impl NemoModel {
             "hc_head_read.weight",
             cfg.wide_streams,
         )?)?;
-        let head = if g.contains_tensor("output.weight") {
+        // Fused packed head: when the Q6_K kernel applies, keep the raw blocks
+        // and skip the f32 dequant entirely (the f32 table is only needed by
+        // the MTP head, which this path does not load).
+        let head_packed = if gdp::packed_head() {
+            match s.gguf().tensor("output.weight") {
+                Ok(info) if info.ty == crate::quant::GgmlType::Q6K && cfg.dim % 256 == 0 => {
+                    ensure!(
+                        info.numel() == (cfg.vocab * cfg.dim) as u64,
+                        "nemochonk: output head has {} values, expected {}x{}",
+                        info.numel(),
+                        cfg.vocab,
+                        cfg.dim
+                    );
+                    let data = s.gguf().read_tensor_all(info)?.into_owned();
+                    Some(PackedW::new(
+                        info.ty,
+                        data,
+                        cfg.vocab,
+                        cfg.dim,
+                        PackedMode::Exact,
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let head = if head_packed.is_some() {
+            s.take("output.weight")?; // mark consumed; the fused kernel reads the blocks
+            std::sync::Arc::new(Vec::new())
+        } else if g.contains_tensor("output.weight") {
             std::sync::Arc::new(f32_tensor(&mut s, "output.weight", cfg.vocab * cfg.dim)?)
         } else {
             std::sync::Arc::clone(&embed)
@@ -90,6 +120,7 @@ impl NemoModel {
             embed,
             final_norm,
             head,
+            head_packed,
             wide_readout,
             blocks,
             // The MTP head ships as a separate draft GGUF, which this path

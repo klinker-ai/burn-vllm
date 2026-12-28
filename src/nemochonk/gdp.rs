@@ -1390,6 +1390,124 @@ fn group_dot_exact_chunked<const T: usize>(
     acc
 }
 
+/// Whether the output head stays in its Q6_K blocks and is dotted by the
+/// fused dequant+FMA kernel. Default on; `NEMO_PACKED_HEAD=0`/`off` keeps
+/// the f32 head. Only applies when the head is Q6_K and dim aligns to 256
+/// (checked at load); other heads stay f32 either way.
+pub(crate) fn packed_head() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NEMO_PACKED_HEAD").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// Fused Q6_K dequant + dot for one 4-row group of the packed output head.
+/// Each 256-value block is dequantized in registers and accumulated with FMA
+/// over column lanes (lane l covers columns j % 4 == l), horizontal-added at
+/// the end; the activation vectors are loaded once per column group and
+/// shared across the four rows. The reduction order differs from the f32
+/// head's ascending scalar chain, so logits change at rounding level
+/// (measured max rel diff 7e-8; generated tokens unchanged).
+/// Requires `p.ty == Q6K` and `p.cols % 256 == 0` (checked at load).
+pub(crate) fn head_dot_fused_q6k(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; every load touches in-bounds
+        // lanes of the block bytes or of `x` (cols is a multiple of 256).
+        unsafe { head_dot_fused_q6k_neon(p, g, x, out) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let nrows = (p.rows - g * 4).min(4);
+        with_scratch(p.cols, |scratch| {
+            for r in 0..nrows {
+                p.dequant_row(g * 4 + r, scratch);
+                let mut s = 0.0f32;
+                for j in 0..p.cols {
+                    s = scratch[j].mul_add(x[j], s);
+                }
+                out[r] = s;
+            }
+        });
+        for r in nrows..4 {
+            out[r] = 0.0;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn head_dot_fused_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4]) {
+    use std::arch::aarch64::*;
+    // Group g of 16 outputs within a 128-value half shares scale sc[g]; its
+    // quants come from one 16-byte ql run (low or high nibbles) and one
+    // 16-byte qh run (one 2-bit field) - the same mapping as the lm-loader
+    // NEON dequant, kept in registers here instead of stored.
+    const GROUP: [(usize, bool, usize, i8); 8] = [
+        (0, false, 0, 0),
+        (16, false, 16, 0),
+        (32, false, 0, 2),
+        (48, false, 16, 2),
+        (0, true, 0, 4),
+        (16, true, 16, 4),
+        (32, true, 0, 6),
+        (48, true, 16, 6),
+    ];
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    let nrows = (p.rows - g * 4).min(4);
+    let mut acc = [vdupq_n_f32(0.0); 4];
+    for c in 0..cols / 256 {
+        let blk = c * 210;
+        for half in 0..2 {
+            for grp in 0..8 {
+                let (ql_off, hi_nib, qh_off, sh) = GROUP[grp];
+                let col = c * 256 + half * 128 + grp * 16;
+                let xv0 = vld1q_f32(x.as_ptr().add(col));
+                let xv1 = vld1q_f32(x.as_ptr().add(col + 4));
+                let xv2 = vld1q_f32(x.as_ptr().add(col + 8));
+                let xv3 = vld1q_f32(x.as_ptr().add(col + 12));
+                for r in 0..nrows {
+                    let b = &p.data[(g * 4 + r) * row_bytes + blk..];
+                    let d = half::f16::from_le_bytes([b[208], b[209]]).to_f32();
+                    let ql = &b[64 * half..];
+                    let qh = &b[128 + 32 * half..];
+                    let m = d * (b[192 + 8 * half + grp] as i8) as f32;
+                    let qlv = vld1q_u8(ql[ql_off..].as_ptr());
+                    let nib = if hi_nib {
+                        vshrq_n_u8::<4>(qlv)
+                    } else {
+                        vandq_u8(qlv, vdupq_n_u8(0xF))
+                    };
+                    let qhv = vld1q_u8(qh[qh_off..].as_ptr());
+                    let hi2 = vandq_u8(vshlq_u8(qhv, vdupq_n_s8(-sh)), vdupq_n_u8(3));
+                    let q6 = vorrq_u8(nib, vshlq_n_u8::<4>(hi2));
+                    let q = vreinterpretq_s8_u8(vsubq_u8(q6, vdupq_n_u8(32)));
+                    let lo16 = vmovl_s8(vget_low_s8(q));
+                    let hi16 = vmovl_s8(vget_high_s8(q));
+                    let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+                    let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+                    let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+                    let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+                    let mv = vdupq_n_f32(m);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f0, mv), xv0);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f1, mv), xv1);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f2, mv), xv2);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f3, mv), xv3);
+                }
+            }
+        }
+    }
+    for r in 0..nrows {
+        out[r] = vaddvq_f32(acc[r]);
+    }
+    for r in nrows..4 {
+        out[r] = 0.0;
+    }
+}
+
 /// Token-major transpose of `xs`: `xt[j * T + t] = xs[t][j]`, dispatched over
 /// column chunks so the grouped dot kernels read unit-stride vectors.
 pub(crate) fn transpose_tokens<const T: usize>(xs: &[&[f32]; T], cols: usize) -> Vec<f32> {
@@ -2193,5 +2311,114 @@ mod tests {
                 "chunked vs f32 group_dot g={g}"
             );
         }
+    }
+
+    /// The fused Q6_K head dot must agree with dequant-then-dot within
+    /// rounding-level tolerance (FMA + column-lane reduction order differs
+    /// from the ascending scalar chain by design). The tolerance scales with
+    /// the sum of |w*x| so cancellation-heavy rows do not flake.
+    #[test]
+    fn fused_head_dot_close_to_dequant_then_dot() {
+        let mut rng = Lcg::new(91);
+        let (rows, cols) = (8, 512);
+        let blocks = rows * (cols / 256);
+        let mut data = vec![0u8; blocks * 210];
+        for b in data.chunks_exact_mut(210) {
+            for x in &mut b[..208] {
+                *x = ((rng.f32() + 1.0) * 127.5) as u8;
+            }
+            b[208..210].copy_from_slice(&[0x00, 0x3C]); // d = f16 1.0
+        }
+        let p = PackedW::new(
+            crate::quant::GgmlType::Q6K,
+            data,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        let x = rng.vec(cols, 1.0);
+        let row_bytes = p.row_bytes();
+        let mut row_buf = vec![0.0f32; cols];
+        for g in 0..rows / 4 {
+            let mut got = [0.0f32; 4];
+            head_dot_fused_q6k(&p, g, &x, &mut got);
+            for r in 0..4 {
+                let row = g * 4 + r;
+                lm_loader::ggml::dequant(
+                    p.ty,
+                    &p.data[row * row_bytes..(row + 1) * row_bytes],
+                    &mut row_buf,
+                )
+                .expect("row dequantizes");
+                let (mut want, mut abs_sum) = (0.0f32, 0.0f32);
+                for j in 0..cols {
+                    want += row_buf[j] * x[j];
+                    abs_sum += (row_buf[j] * x[j]).abs();
+                }
+                let tol = 1e-4 * abs_sum + 1e-6;
+                assert!(
+                    (got[r] - want).abs() <= tol,
+                    "g={g} r={r}: fused {} vs ref {} (tol {tol})",
+                    got[r],
+                    want
+                );
+            }
+        }
+    }
+
+    /// Real-GGUF check of the fused head kernel on the actual Q6_K
+    /// `output.weight`: sample row groups against the f32 dequantized rows.
+    #[test]
+    #[ignore]
+    fn fused_head_dot_close_on_real_gguf_head() {
+        let Ok(path) = std::env::var("NEMO_TEST_CKPT") else {
+            eprintln!("NEMO_TEST_CKPT is unset; skipping the real-GGUF fused head test");
+            return;
+        };
+        let g = lm_loader::Gguf::open(std::path::Path::new(&path)).expect("open the real GGUF");
+        let info = g.tensor("output.weight").expect("output.weight present");
+        let shape: Vec<u64> = info.dims.iter().copied().filter(|&d| d > 1).collect();
+        assert_eq!(shape.len(), 2, "output.weight is a matrix");
+        let (cols, rows) = (shape[0] as usize, shape[1] as usize);
+        assert_eq!(info.ty, crate::quant::GgmlType::Q6K, "head is Q6_K");
+        assert_eq!(cols % 256, 0, "dim aligns to Q6_K blocks");
+        let raw = g.read_tensor_all(info).expect("read tensor").into_owned();
+        let f32w = g.dequant_tensor(info).expect("dequant tensor");
+        let p = PackedW::new(info.ty, raw, rows, cols, PackedMode::Exact);
+        let mut rng = Lcg::new(93);
+        let x = rng.vec(cols, 1.0);
+        let mut groups: Vec<usize> = (0..64).collect();
+        groups.extend((64..rows / 4).step_by(7919));
+        groups.push(rows / 4);
+        let mut max_rel = 0.0f32;
+        for gi in groups {
+            if gi * 4 >= rows {
+                continue;
+            }
+            let mut got = [0.0f32; 4];
+            head_dot_fused_q6k(&p, gi, &x, &mut got);
+            for r in 0..4 {
+                let row = gi * 4 + r;
+                if row >= rows {
+                    break;
+                }
+                let (mut want, mut abs_sum) = (0.0f32, 0.0f32);
+                for j in 0..cols {
+                    let w = f32w[row * cols + j];
+                    want += w * x[j];
+                    abs_sum += (w * x[j]).abs();
+                }
+                let tol = 1e-4 * abs_sum + 1e-6;
+                let diff = (got[r] - want).abs();
+                max_rel = max_rel.max(diff / abs_sum.max(1e-6));
+                assert!(
+                    diff <= tol,
+                    "g={gi} r={r}: fused {} vs ref {} (tol {tol})",
+                    got[r],
+                    want
+                );
+            }
+        }
+        eprintln!("fused head max rel diff vs dequant-then-dot: {max_rel:e}");
     }
 }
