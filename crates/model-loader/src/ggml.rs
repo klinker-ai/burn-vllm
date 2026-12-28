@@ -314,7 +314,8 @@ fn dequant_q5k_neon(src: &[u8], out: &mut [f32]) {
     }
 }
 
-fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+/// Q5_K 6-bit scale/min pair for sub-block `j` from the 12 packed scale bytes.
+pub fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
