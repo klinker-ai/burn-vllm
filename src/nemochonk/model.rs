@@ -67,8 +67,13 @@ pub struct NemoModel {
     embed: Arc<Vec<f32>>,
     /// Final RMSNorm before the head `[dim]`.
     final_norm: Vec<f32>,
-    /// Untied output head `[vocab, dim]`, shared with the MTP head.
+    /// Untied output head `[vocab, dim]`, shared with the MTP head. Empty
+    /// when the fused packed head is loaded (GGUF path, Q6_K heads).
     head: Arc<Vec<f32>>,
+    /// Packed (raw Q6_K blocks) copy of the output head, dotted by the fused
+    /// dequant+FMA kernel when present; the f32 table stays for the MTP head
+    /// and the tied case.
+    head_packed: Option<gdp::PackedW>,
     /// Model-level wide-residual readout logits `[streams]`.
     wide_readout: Vec<f32>,
     /// One entry per Megatron slot, in plan order.
@@ -172,6 +177,7 @@ impl NemoModel {
             embed,
             final_norm,
             head,
+            head_packed: None,
             wide_readout,
             blocks,
             mtp,
@@ -182,6 +188,14 @@ impl NemoModel {
     pub fn forward(&mut self, st: &mut NemoState, tokens: &[u32]) -> Result<Vec<f32>> {
         let hidden = self.forward_hidden(st, tokens)?;
         self.logits(&hidden)
+    }
+
+    /// Element count of the output head, whichever representation is loaded.
+    fn head_len(&self) -> usize {
+        match &self.head_packed {
+            Some(p) => p.rows() * p.cols(),
+            None => self.head.len(),
+        }
     }
 
     /// Logits of one hidden state, `[vocab]`: the final norm and the untied head.
@@ -200,15 +214,23 @@ impl NemoModel {
             cfg.dim
         );
         ensure!(
-            self.head.len() == cfg.vocab * cfg.dim,
+            self.head_len() == cfg.vocab * cfg.dim,
             "nemochonk: output head has {} values, expected {}x{}",
-            self.head.len(),
+            self.head_len(),
             cfg.vocab,
             cfg.dim
         );
         let h = rms_norm(hidden, &self.final_norm, cfg.norm_eps)?;
         let mut logits = vec![0.0f32; cfg.vocab];
         crate::core::stage("head", || {
+            if let Some(p) = &self.head_packed {
+                crate::core::for_each_chunk_mut(&mut logits, 4, |g, o| {
+                    let mut acc = [0.0f32; 4];
+                    gdp::head_dot_fused_q6k(p, g, &h, &mut acc);
+                    o.copy_from_slice(&acc[..o.len()]);
+                });
+                return;
+            }
             crate::core::for_each_chunk_mut(&mut logits, 4, |g, o| {
                 let w = &self.head[g * 4 * cfg.dim..];
                 if o.len() == 4 {
@@ -268,9 +290,9 @@ impl NemoModel {
             cfg.dim
         );
         ensure!(
-            self.head.len() == cfg.vocab * cfg.dim,
+            self.head_len() == cfg.vocab * cfg.dim,
             "nemochonk: output head has {} values, expected {}x{}",
-            self.head.len(),
+            self.head_len(),
             cfg.vocab,
             cfg.dim
         );
