@@ -567,13 +567,19 @@ fn dot4(w: &[f32], cols: usize, x: &[f32]) -> [f32; 4] {
 }
 
 /// Ascending-order f32 dot product.
-/// NEMO_ATTN_EXACT_ROWS4=1 selects the transposed unfused exact dot for the
-/// packed-exact attention projections.
+/// The transposed unfused exact dot for the packed-exact attention
+/// projections is the default; NEMO_ATTN_EXACT_ROWS4=0/off keeps the scalar
+/// per-token arm.
 fn exact_rows4() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("NEMO_ATTN_EXACT_ROWS4").as_deref() == Ok("1"))
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("NEMO_ATTN_EXACT_ROWS4").as_deref(),
+                Ok("0") | Ok("off")
+            )
+        })
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
