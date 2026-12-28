@@ -1574,12 +1574,18 @@ unsafe fn head_dot_fused_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f
     }
 }
 
-/// NEMO_GDP_FUSED=1 selects the fused dequant+dot kernel for the T=1 exact
-/// path (Q5_K/Q6_K rows, cols a multiple of 256).
+/// The fused dequant+dot kernel is the default for the T=1 exact path
+/// (Q5_K/Q6_K rows, cols a multiple of 256); NEMO_GDP_FUSED=0/off keeps the
+/// chunked scratch path.
 #[cfg(target_arch = "aarch64")]
 fn gdp_fused_decode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NEMO_GDP_FUSED").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NEMO_GDP_FUSED").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
 }
 
 /// Fused dequant + dot for one 4-row group of the T=1 exact path. Each
