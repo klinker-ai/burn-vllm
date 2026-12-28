@@ -1654,6 +1654,71 @@ pub(crate) fn rows4_dot_tokens_xt<const T: usize>(
     }
 }
 
+/// One 4-row group of the packed-exact multi-token dot over transposed
+/// activations (`xt[j * T + t]`): chunked dequant into an interleaved
+/// `[j*4+r]` scratch, then an unfused lanes=tokens NEON dot — `vmulq` +
+/// `vaddq`, ascending j, accumulators live across chunks. Each output element
+/// keeps the scalar chain's round(mul) then round(add) order, so this is
+/// bit-identical to per-token scalar dots over the dequantized rows.
+/// Requires `r0 + 4 <= p.rows` and `p.cols` aligned to the format block.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn rows4_exact_dot_tokens_xt<const T: usize>(
+    p: &PackedW,
+    r0: usize,
+    xt: &[f32],
+    out: &mut [[f32; T]; 4],
+) {
+    use std::arch::aarch64::*;
+    const CHUNK: usize = 256;
+    debug_assert!(T <= 16 && T % 4 == 0);
+    debug_assert!(r0 + 4 <= p.rows);
+    debug_assert_eq!(xt.len(), p.cols * T);
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    // SAFETY: NEON is baseline on aarch64; every load reads in-bounds lanes
+    // (`xt` is `cols * T` long, `dst` holds `4 * CHUNK` values) and every
+    // store writes four in-bounds lanes of one `out` row (`T` a multiple of
+    // four).
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        with_scratch(5 * CHUNK, |scratch| {
+            let (dst, tmp) = scratch.split_at_mut(4 * CHUNK);
+            for c in 0..cols.div_ceil(CHUNK) {
+                let j0 = c * CHUNK;
+                let n = (cols - j0).min(CHUNK);
+                let cb = p.ty.row_bytes(n).expect("chunk aligns to the format block");
+                let j0b = p.ty.row_bytes(j0).expect("chunk start aligns");
+                for r in 0..4 {
+                    let base = (r0 + r) * row_bytes + j0b;
+                    lm_loader::ggml::dequant(p.ty, &p.data[base..base + cb], &mut tmp[..n])
+                        .expect("chunk dequantizes");
+                    for j in 0..n {
+                        dst[j * 4 + r] = tmp[j];
+                    }
+                }
+                for j in 0..n {
+                    let x = xt[(j0 + j) * T..].as_ptr();
+                    let mut xv = [vdupq_n_f32(0.0); 4];
+                    for g in 0..T / 4 {
+                        xv[g] = vld1q_f32(x.add(4 * g));
+                    }
+                    for r in 0..4 {
+                        let wr = vdupq_n_f32(dst[j * 4 + r]);
+                        for g in 0..T / 4 {
+                            acc[r][g] = vaddq_f32(acc[r][g], vmulq_f32(wr, xv[g]));
+                        }
+                    }
+                }
+            }
+        });
+        for r in 0..4 {
+            for g in 0..T / 4 {
+                vst1q_f32(out[r].as_mut_ptr().add(4 * g), acc[r][g]);
+            }
+        }
+    }
+}
+
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut s = 0.0f32;
