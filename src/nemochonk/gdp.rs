@@ -1272,10 +1272,16 @@ fn rows4_dot(w: &[f32], x: &[f32]) -> [f32; 4] {
     a
 }
 
-/// NEMO_TILED_DOT=1 selects the laneq-tiled inner loop.
+/// The laneq-tiled inner loop is the default; NEMO_TILED_DOT=0/off keeps the
+/// broadcast loop.
 fn tiled_dot() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NEMO_TILED_DOT").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("NEMO_TILED_DOT").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
 }
 
 /// Laneq-tiled inner loop: per four columns, one weight load per column and
