@@ -996,7 +996,17 @@ impl Proj {
                     }
                     o
                 }
-                PackedMode::Exact => group_dot_exact_chunked::<1>(p, g, &[x])[0],
+                PackedMode::Exact => {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        if gdp_fused_decode() {
+                            if let Some(o) = fused_dot_qk(p, g, x) {
+                                return o;
+                            }
+                        }
+                    }
+                    group_dot_exact_chunked::<1>(p, g, &[x])[0]
+                }
             },
         }
     }
@@ -1564,6 +1574,229 @@ unsafe fn head_dot_fused_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f
     }
 }
 
+/// NEMO_GDP_FUSED=1 selects the fused dequant+dot kernel for the T=1 exact
+/// path (Q5_K/Q6_K rows, cols a multiple of 256).
+#[cfg(target_arch = "aarch64")]
+fn gdp_fused_decode() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_GDP_FUSED").as_deref() == Ok("1"))
+}
+
+/// Fused dequant + dot for one 4-row group of the T=1 exact path. Each
+/// 16-column half is dequantized in registers with the exact rounding of
+/// lm_loader's dequant, then accumulated per row lane in ascending column
+/// order with the same FMA operands as dequant-to-scratch +
+/// `rows4_dot_tokens_into::<1>`, so the result is bit-identical. Returns None
+/// when the type or shape does not apply (caller keeps the scratch path).
+#[cfg(target_arch = "aarch64")]
+fn fused_dot_qk(p: &PackedW, g: usize, x: &[f32]) -> Option<[f32; 4]> {
+    if p.cols % 256 != 0 {
+        return None;
+    }
+    let mut out = [0.0f32; 4];
+    // SAFETY: NEON is baseline on aarch64; shapes are checked by the caller
+    // (x has p.cols values, the group exists) and every load below stays
+    // inside its row's block bytes or `x`.
+    unsafe {
+        match p.ty {
+            crate::quant::GgmlType::Q5K => fused_dot_q5k_neon(p, g, x, &mut out),
+            crate::quant::GgmlType::Q6K => fused_dot_q6k_neon(p, g, x, &mut out),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// 4x4 column transpose: rows `a..d` each hold 4 consecutive columns; the
+/// results hold one column across the four rows.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose4x4(
+    a: std::arch::aarch64::float32x4_t,
+    b: std::arch::aarch64::float32x4_t,
+    c: std::arch::aarch64::float32x4_t,
+    d: std::arch::aarch64::float32x4_t,
+) -> [std::arch::aarch64::float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    let t0 = vtrn1q_f32(a, b);
+    let t1 = vtrn2q_f32(a, b);
+    let t2 = vtrn1q_f32(c, d);
+    let t3 = vtrn2q_f32(c, d);
+    [
+        vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)),
+        vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)),
+        vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)),
+        vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)),
+    ]
+}
+
+/// Dot 16 dequantized columns (4 per row vector in `vs`) into the row-lane
+/// accumulator, ascending column order, via `vfmaq_laneq` over one x vector
+/// per 4 columns — the same per-element FMA operands as the broadcast loop.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fused_dot16(
+    vs: &[[std::arch::aarch64::float32x4_t; 4]; 4],
+    x: &[f32],
+    col: usize,
+    acc: &mut std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    for k in 0..4 {
+        let w = transpose4x4(vs[0][k], vs[1][k], vs[2][k], vs[3][k]);
+        let xv = vld1q_f32(x.as_ptr().add(col + 4 * k));
+        *acc = vfmaq_laneq_f32::<0>(*acc, w[0], xv);
+        *acc = vfmaq_laneq_f32::<1>(*acc, w[1], xv);
+        *acc = vfmaq_laneq_f32::<2>(*acc, w[2], xv);
+        *acc = vfmaq_laneq_f32::<3>(*acc, w[3], xv);
+    }
+}
+
+/// Fused Q5_K dequant + dot: `v = d1 * q - m1` per element (separate multiply
+/// and subtract, `d1 = d * sc`, `m1 = dmin * m`), bit-identical to
+/// `lm_loader::ggml::dequant` followed by the scratch dot.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fused_dot_q5k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4]) {
+    use std::arch::aarch64::*;
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    let nrows = (p.rows - g * 4).min(4);
+    let mut acc = vdupq_n_f32(0.0);
+    for c in 0..cols / 256 {
+        let blk = c * 176;
+        let mut d = [0.0f32; 4];
+        let mut dmin = [0.0f32; 4];
+        let mut scales = [0usize; 4];
+        let mut qh = [0usize; 4];
+        let mut qs = [0usize; 4];
+        for r in 0..nrows {
+            let b = (g * 4 + r) * row_bytes + blk;
+            d[r] = half::f16::from_le_bytes([p.data[b], p.data[b + 1]]).to_f32();
+            dmin[r] = half::f16::from_le_bytes([p.data[b + 2], p.data[b + 3]]).to_f32();
+            scales[r] = b + 4;
+            qh[r] = b + 16;
+            qs[r] = b + 48;
+        }
+        for s in 0..8usize {
+            let mut d1 = [0.0f32; 4];
+            let mut m1 = [0.0f32; 4];
+            for r in 0..nrows {
+                let (sc, m) = lm_loader::ggml::scale_min_k4(s, &p.data[scales[r]..scales[r] + 12]);
+                d1[r] = d[r] * sc as f32;
+                m1[r] = dmin[r] * m as f32;
+            }
+            for h in 0..2usize {
+                let mut vs = [[vdupq_n_f32(0.0); 4]; 4];
+                for r in 0..nrows {
+                    let ql = qs[r] + 32 * (s / 2) + 16 * h;
+                    let qlv = vld1q_u8(p.data[ql..].as_ptr());
+                    let qhi = vld1q_u8(p.data[qh[r] + 16 * h..].as_ptr());
+                    let nib = if s & 1 == 0 {
+                        qlv
+                    } else {
+                        vshrq_n_u8::<4>(qlv)
+                    };
+                    let lo = vandq_u8(nib, vdupq_n_u8(0xF));
+                    let hi = vshlq_n_u8(
+                        vandq_u8(vshlq_u8(qhi, vdupq_n_s8(-(s as i8))), vdupq_n_u8(1)),
+                        4,
+                    );
+                    let q = vorrq_u8(lo, hi);
+                    let lo16 = vmovl_u8(vget_low_u8(q));
+                    let hi16 = vmovl_u8(vget_high_u8(q));
+                    let f = [
+                        vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))),
+                        vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))),
+                        vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))),
+                        vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))),
+                    ];
+                    let d1v = vdupq_n_f32(d1[r]);
+                    let m1v = vdupq_n_f32(m1[r]);
+                    for k in 0..4 {
+                        vs[r][k] = vsubq_f32(vmulq_f32(d1v, f[k]), m1v);
+                    }
+                }
+                fused_dot16(&vs, x, c * 256 + s * 32 + h * 16, &mut acc);
+            }
+        }
+    }
+    vst1q_f32(out.as_mut_ptr(), acc);
+}
+
+/// Q6_K group mapping (ql offset, high nibble, qh offset, shift) per 16-column
+/// group within a 128-column half — the same mapping as lm_loader's dequant.
+#[cfg(target_arch = "aarch64")]
+const Q6K_GROUPS: [(usize, bool, usize, i8); 8] = [
+    (0, false, 0, 0),
+    (16, false, 16, 0),
+    (32, false, 0, 2),
+    (48, false, 16, 2),
+    (0, true, 0, 4),
+    (16, true, 16, 4),
+    (32, true, 0, 6),
+    (48, true, 16, 6),
+];
+
+/// Fused Q6_K dequant + dot: `v = m * q` per element with `m = d * sc`
+/// (separate multiplies), bit-identical to `lm_loader::ggml::dequant` followed
+/// by the scratch dot.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fused_dot_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4]) {
+    use std::arch::aarch64::*;
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    let nrows = (p.rows - g * 4).min(4);
+    let mut acc = vdupq_n_f32(0.0);
+    for c in 0..cols / 256 {
+        let blk = c * 210;
+        let mut d = [0.0f32; 4];
+        let mut ql = [0usize; 4];
+        let mut qh = [0usize; 4];
+        let mut sc = [0usize; 4];
+        for r in 0..nrows {
+            let b = (g * 4 + r) * row_bytes + blk;
+            ql[r] = b;
+            qh[r] = b + 128;
+            sc[r] = b + 192;
+            d[r] = half::f16::from_le_bytes([p.data[b + 208], p.data[b + 209]]).to_f32();
+        }
+        for half in 0..2usize {
+            for (grp, &(ql_off, hi_nib, qh_off, sh)) in Q6K_GROUPS.iter().enumerate() {
+                let mut vs = [[vdupq_n_f32(0.0); 4]; 4];
+                for r in 0..nrows {
+                    let m = d[r] * (p.data[sc[r] + 8 * half + grp] as i8) as f32;
+                    let qlv = vld1q_u8(p.data[ql[r] + 64 * half + ql_off..].as_ptr());
+                    let nib = if hi_nib {
+                        vshrq_n_u8::<4>(qlv)
+                    } else {
+                        vandq_u8(qlv, vdupq_n_u8(0xF))
+                    };
+                    let qhv = vld1q_u8(p.data[qh[r] + 32 * half + qh_off..].as_ptr());
+                    let hi2 = vandq_u8(vshlq_u8(qhv, vdupq_n_s8(-sh)), vdupq_n_u8(3));
+                    let q6 = vorrq_u8(nib, vshlq_n_u8::<4>(hi2));
+                    let q = vreinterpretq_s8_u8(vsubq_u8(q6, vdupq_n_u8(32)));
+                    let lo16 = vmovl_s8(vget_low_s8(q));
+                    let hi16 = vmovl_s8(vget_high_s8(q));
+                    let f = [
+                        vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))),
+                        vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))),
+                        vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))),
+                        vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))),
+                    ];
+                    let mv = vdupq_n_f32(m);
+                    for k in 0..4 {
+                        vs[r][k] = vmulq_f32(f[k], mv);
+                    }
+                }
+                fused_dot16(&vs, x, c * 256 + half * 128 + grp * 16, &mut acc);
+            }
+        }
+    }
+    vst1q_f32(out.as_mut_ptr(), acc);
+}
+
 /// Token-major transpose of `xs`: `xt[j * T + t] = xs[t][j]`, dispatched over
 /// column chunks so the grouped dot kernels read unit-stride vectors.
 pub(crate) fn transpose_tokens<const T: usize>(xs: &[&[f32]; T], cols: usize) -> Vec<f32> {
@@ -1788,6 +2021,10 @@ mod tests {
 
         fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
             (0..n).map(|_| self.f32() * scale).collect()
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.f32().to_bits() >> 24) as u8
         }
     }
 
@@ -2588,6 +2825,84 @@ mod tests {
                     rb.map(f32::to_bits),
                     rt.map(f32::to_bits),
                     "cols={cols} t={t}"
+                );
+            }
+        }
+    }
+
+    /// The fused T=1 dequant+dot must be bit-identical to the chunked scratch
+    /// path on synthetic Q5_K and Q6_K rows (two 256-value blocks, two groups).
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn fused_dot_qk_bit_identical_to_chunked() {
+        let (rows, cols) = (8usize, 512usize);
+        let mut rng = Lcg::new(31);
+        let x = rng.vec(cols, 1.0);
+        let xs: [&[f32]; 1] = [&x];
+
+        // Q5_K: 176 bytes per row per 256-value block.
+        let mut data = vec![0u8; rows * 2 * 176];
+        for r in 0..rows {
+            for c in 0..2 {
+                let b = r * 2 * 176 + c * 176;
+                let (d, dmin) = if c == 0 {
+                    (1.5f32, 0.25f32)
+                } else {
+                    (-0.75, 0.5)
+                };
+                data[b..b + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                data[b + 2..b + 4].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+                for i in 4..176 {
+                    data[b + i] = rng.byte();
+                }
+            }
+        }
+        let p = PackedW::new(
+            crate::quant::GgmlType::Q5K,
+            data,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        for g in 0..2 {
+            let reference = group_dot_exact_chunked::<1>(&p, g, &xs)[0];
+            let fused = fused_dot_qk(&p, g, &x).expect("Q5_K fused path applies");
+            for r in 0..4 {
+                assert_eq!(
+                    fused[r].to_bits(),
+                    reference[r].to_bits(),
+                    "Q5_K g={g} row={r}"
+                );
+            }
+        }
+
+        // Q6_K: 210 bytes per row per 256-value block.
+        let mut data = vec![0u8; rows * 2 * 210];
+        for r in 0..rows {
+            for c in 0..2 {
+                let b = r * 2 * 210 + c * 210;
+                for i in 0..208 {
+                    data[b + i] = rng.byte();
+                }
+                let d = if c == 0 { 0.75f32 } else { 1.25 };
+                data[b + 208..b + 210].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            }
+        }
+        let p = PackedW::new(
+            crate::quant::GgmlType::Q6K,
+            data,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        for g in 0..2 {
+            let reference = group_dot_exact_chunked::<1>(&p, g, &xs)[0];
+            let fused = fused_dot_qk(&p, g, &x).expect("Q6_K fused path applies");
+            for r in 0..4 {
+                assert_eq!(
+                    fused[r].to_bits(),
+                    reference[r].to_bits(),
+                    "Q6_K g={g} row={r}"
                 );
             }
         }
