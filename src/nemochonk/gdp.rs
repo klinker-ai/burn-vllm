@@ -1272,6 +1272,48 @@ fn rows4_dot(w: &[f32], x: &[f32]) -> [f32; 4] {
     a
 }
 
+/// NEMO_TILED_DOT=1 selects the laneq-tiled inner loop.
+fn tiled_dot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_TILED_DOT").as_deref() == Ok("1"))
+}
+
+/// Laneq-tiled inner loop: per four columns, one weight load per column and
+/// one activation load per token, then four lane-FMAs — replacing one broadcast
+/// plus one FMA per (token, column). Same FMA operands per element in
+/// ascending j, so bit-identical to the broadcast loop.
+#[cfg(target_arch = "aarch64")]
+unsafe fn rows4_dot_tokens_laneq<const T: usize>(
+    w: &[f32],
+    xs: &[&[f32]; T],
+    acc: &mut [std::arch::aarch64::float32x4_t; T],
+) {
+    use std::arch::aarch64::*;
+    let cols = w.len() / 4;
+    let n = cols / 4 * 4;
+    let mut j = 0;
+    while j < n {
+        let w0 = vld1q_f32(w[j * 4..].as_ptr());
+        let w1 = vld1q_f32(w[(j + 1) * 4..].as_ptr());
+        let w2 = vld1q_f32(w[(j + 2) * 4..].as_ptr());
+        let w3 = vld1q_f32(w[(j + 3) * 4..].as_ptr());
+        for t in 0..T {
+            let xv = vld1q_f32(xs[t][j..].as_ptr());
+            acc[t] = vfmaq_laneq_f32::<0>(acc[t], w0, xv);
+            acc[t] = vfmaq_laneq_f32::<1>(acc[t], w1, xv);
+            acc[t] = vfmaq_laneq_f32::<2>(acc[t], w2, xv);
+            acc[t] = vfmaq_laneq_f32::<3>(acc[t], w3, xv);
+        }
+        j += 4;
+    }
+    for j in n..cols {
+        let wv = vld1q_f32(w[j * 4..].as_ptr());
+        for t in 0..T {
+            acc[t] = vfmaq_f32(acc[t], wv, vdupq_n_f32(xs[t][j]));
+        }
+    }
+}
+
 /// `T` token dots for one group of four rows: `T` NEON accumulators over the
 /// same weight vector, one lane per row.
 #[cfg(target_arch = "aarch64")]
@@ -1283,10 +1325,14 @@ fn rows4_dot_tokens<const T: usize>(w: &[f32], xs: &[&[f32]; T]) -> [[f32; 4]; T
     // lanes of `w` (cols * 4 long).
     unsafe {
         let mut acc: [float32x4_t; T] = std::array::from_fn(|_| vdupq_n_f32(0.0));
-        for j in 0..cols {
-            let wv = vld1q_f32(w[j * 4..].as_ptr());
-            for (t, a) in acc.iter_mut().enumerate() {
-                *a = vfmaq_f32(*a, wv, vdupq_n_f32(xs[t][j]));
+        if tiled_dot() {
+            rows4_dot_tokens_laneq(w, xs, &mut acc);
+        } else {
+            for j in 0..cols {
+                let wv = vld1q_f32(w[j * 4..].as_ptr());
+                for (t, a) in acc.iter_mut().enumerate() {
+                    *a = vfmaq_f32(*a, wv, vdupq_n_f32(xs[t][j]));
+                }
             }
         }
         std::array::from_fn(|t| {
@@ -1324,10 +1370,14 @@ fn rows4_dot_tokens_into<const T: usize>(w: &[f32], xs: &[&[f32]; T], acc: &mut 
     // lanes of `w` (cols * 4 long) and of each `acc` row.
     unsafe {
         let mut vacc: [float32x4_t; T] = std::array::from_fn(|t| vld1q_f32(acc[t].as_ptr()));
-        for j in 0..cols {
-            let wv = vld1q_f32(w[j * 4..].as_ptr());
-            for (t, a) in vacc.iter_mut().enumerate() {
-                *a = vfmaq_f32(*a, wv, vdupq_n_f32(xs[t][j]));
+        if tiled_dot() {
+            rows4_dot_tokens_laneq(w, xs, &mut vacc);
+        } else {
+            for j in 0..cols {
+                let wv = vld1q_f32(w[j * 4..].as_ptr());
+                for (t, a) in vacc.iter_mut().enumerate() {
+                    *a = vfmaq_f32(*a, wv, vdupq_n_f32(xs[t][j]));
+                }
             }
         }
         for (t, a) in vacc.iter().enumerate() {
@@ -2420,5 +2470,55 @@ mod tests {
             }
         }
         eprintln!("fused head max rel diff vs dequant-then-dot: {max_rel:e}");
+    }
+
+    /// The laneq-tiled inner loop must be bit-identical to the broadcast loop
+    /// it replaces: same FMA operands per element, ascending j.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn laneq_tiled_dot_bit_identical_to_broadcast() {
+        use std::arch::aarch64::*;
+        let mut rng = Lcg::new(89);
+        let t_count = 4;
+        for cols in [68usize, 67] {
+            // 68: exact tiles of 4; 67: tail of 3
+            let w: Vec<f32> = (0..cols * 4).map(|_| rng.f32()).collect();
+            let xs_vec: Vec<Vec<f32>> = (0..t_count).map(|_| rng.vec(cols, 1.0)).collect();
+            let xs: Vec<&[f32]> = xs_vec.iter().map(|x| x.as_slice()).collect();
+            let xs_arr: &[&[f32]; 4] = &[xs[0], xs[1], xs[2], xs[3]];
+            let init: Vec<[f32; 4]> = (0..t_count)
+                .map(|_| rng.vec(4, 1.0).try_into().unwrap())
+                .collect();
+
+            // Broadcast loop (the current kernel's inner loop).
+            let mut acc_b: [float32x4_t; 4] =
+                std::array::from_fn(|t| unsafe { vld1q_f32(init[t].as_ptr()) });
+            unsafe {
+                for j in 0..cols {
+                    let wv = vld1q_f32(w[j * 4..].as_ptr());
+                    for (t, a) in acc_b.iter_mut().enumerate() {
+                        *a = vfmaq_f32(*a, wv, vdupq_n_f32(xs_arr[t][j]));
+                    }
+                }
+            }
+            // Laneq-tiled loop.
+            let mut acc_t: [float32x4_t; 4] =
+                std::array::from_fn(|t| unsafe { vld1q_f32(init[t].as_ptr()) });
+            unsafe { rows4_dot_tokens_laneq::<4>(&w, xs_arr, &mut acc_t) };
+
+            for t in 0..t_count {
+                let mut rb = [0.0f32; 4];
+                let mut rt = [0.0f32; 4];
+                unsafe {
+                    vst1q_f32(rb.as_mut_ptr(), acc_b[t]);
+                    vst1q_f32(rt.as_mut_ptr(), acc_t[t]);
+                }
+                assert_eq!(
+                    rb.map(f32::to_bits),
+                    rt.map(f32::to_bits),
+                    "cols={cols} t={t}"
+                );
+            }
+        }
     }
 }
