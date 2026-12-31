@@ -635,12 +635,17 @@ and grouped-MoE contracts in sections 1 and 5.
 
 ### 13.1 Hyper-connections and PLE
 
+- `q4_hc_init` broadcasts each token embedding into `hc` identical residual
+  streams: `res[r, s, d] = emb[r, d]` for every stream `s`, over
+  `total = rows*hc*hidden` elements guarded by `i < total`.
 - `q4_grouped_norm` independently normalizes each `[row, group]` slice of width `D`.
   For group `g`, the weight slice is `w[g*D..(g+1)*D]`, not the corresponding slice of
   the input row. One cube performs a lane-strided `f32` sum of squares followed by
   `cube_sum`; the output is `x * rsqrt(sum/D + eps) * w`.
 - `q4_hc_down_split` computes `v = scale*x`, then `lo = silu(v)` for the low-rank columns
-  and `inject = v` for the remaining columns. `q4_hc_gate_mix` sums
+  and `inject = v` for the remaining columns. `q4_silu` is the standalone elementwise
+  form, `out[i] = silu(scale * x[i])` for `i < n`, used at the output head's low-rank
+  projection where the fused split does not apply. `q4_hc_gate_mix` sums
   `xn[r,s,d] * sigmoid(gate[r,s,d])` over streams in ascending `s` order and multiplies
   by `scale`. `q4_hc_combine` adds
   `block_out[r,d] * (2*sigmoid(inject[r,s]))` to each residual stream.
@@ -684,7 +689,12 @@ bit identity is not part of the contract.
   `[max_ctx, NKV*HD]`. The current attention kernel requires `HD = 256`. Loading rejects
   odd RoPE dimensions and dimensions exceeding the full-attention or QSA indexer head;
   dimension zero disables rotation.
-- QSA stores raw, pre-norm/pre-RoPE indexer keys per layer. `q4_qsa_pool` averages each
+- QSA stores raw, pre-norm/pre-RoPE indexer keys per layer with `q4_store_rows`, which
+  copies `t` rows of `width` f32 into the cache at row offset `pos0` without
+  normalization or the f16 rounding `q4_store_kv` applies. It guards only
+  `i < t*width`: the caller must ensure `pos0 + t` fits the cache's `max_ctx` rows,
+  which `src/qwen4_gpu.rs` enforces with its context-length `ensure!` before every
+  forward. `q4_qsa_pool` averages each
   complete `ratio`-token block, RMS-normalizes it, and applies RoPE at the block's first
   position. Incomplete blocks remain zero. `q4_qsa_query` normalizes and rotates each
   indexer query head at its token position.
@@ -727,16 +737,18 @@ buffer access, so padding cubes cannot read or write past the allocation.
 
 `q4_sigmoid_vec` computes the shared-expert gate as `sigmoid(dot(w, x[row]))`, reusing
 one hidden-width `w` for every row. `q4_combine_topk` accumulates routed experts in
-ascending top-k slot order. The shared output is scaled by its gate and added afterward.
+ascending top-k slot order. The shared output is scaled by its gate with `q4_scale_rows`
+(`out[r, c] *= scale[r]` over a `[rows, cols]` matrix, guarded by `i < rows*cols`) and
+added afterward.
 Expert IDs may be compacted on the host for streamed weights, but pair order and router
 weights must remain unchanged; per-block scale packing must satisfy
 `fmt::scale_block_align` for every expert.
 
 Current negative controls cover exact Q8_0 ties and signed zero, f16 edges, direct
-projection/subsystem chunk parity, and 65,537-cube sentinel tails. Future changes must
-also cover distinct norm weights, nonzero recurrent state, dense versus QSA behavior,
-incomplete QSA blocks and score ties, repeated experts, independent sequences, and
-context/chunk sizes at launch limits.
+projection/subsystem chunk parity, 65,537-cube sentinel tails, and host-side
+repeated-expert compaction (the `compact_expert_ids` unit test). Still open: distinct
+norm weights, nonzero recurrent state, dense versus QSA behavior, incomplete QSA blocks
+and score ties, independent sequences, and context/chunk sizes at launch limits.
 
 On the supplied Q4_K_M checkpoint with tokens `1,2,3,4,5` followed by `6`, context 128,
 both CUDA on an RTX 3060 and wgpu/SPIR-V on a Radeon AI PRO R9700 pass activation, f16,
