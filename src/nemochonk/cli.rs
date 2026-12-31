@@ -97,11 +97,16 @@ pub fn run(args: &Cli) -> Result<()> {
     run_model(args, model, tok)
 }
 
-/// Runs a NemoChonk GGUF. The file carries the tokenizer, so `--tokenizer` is
-/// not needed (`NEMO_PROMPT_IDS` still overrides the prompt text).
+/// Runs a NemoChonk GGUF. `--tokenizer` wins (Hugging Face or Tekken JSON,
+/// auto-detected) for GGUFs whose embedded pre-tokenizer is not recognized;
+/// otherwise the file's own tokenizer is used (`NEMO_PROMPT_IDS` still
+/// overrides the prompt text).
 pub fn run_gguf(args: &Cli, gguf: lm_loader::Gguf) -> Result<()> {
     let model = NemoModel::load_gguf(&gguf)?;
-    let tok = Some(tokenizer::Tokenizer::from_gguf(&gguf)?);
+    let tok = Some(match args.tokenizer.as_deref() {
+        Some(path) => tokenizer::Tokenizer::from_hf_json(path)?,
+        None => tokenizer::Tokenizer::from_gguf(&gguf)?,
+    });
     // The model and tokenizer own everything they read; release the file
     // mapping so its pages leave RSS before generation instead of staying
     // resident for the whole run.
