@@ -745,10 +745,11 @@ weights must remain unchanged; per-block scale packing must satisfy
 `fmt::scale_block_align` for every expert.
 
 Current negative controls cover exact Q8_0 ties and signed zero, f16 edges, direct
-projection/subsystem chunk parity, 65,537-cube sentinel tails, and host-side
-repeated-expert compaction (the `compact_expert_ids` unit test). Still open: distinct
-norm weights, nonzero recurrent state, dense versus QSA behavior, incomplete QSA blocks
-and score ties, independent sequences, and context/chunk sizes at launch limits.
+projection/subsystem chunk parity from zero and from nonzero (warmed) state, dense and
+QSA attention chunk parity, distinct per-group norm weights, incomplete QSA pooled
+blocks and score ties, independent sequences, context-limit accept/reject, 65,537-cube
+sentinel tails, and host-side repeated-expert compaction (the `compact_expert_ids` unit
+test).
 
 On the supplied Q4_K_M checkpoint with tokens `1,2,3,4,5` followed by `6`, context 128,
 both CUDA on an RTX 3060 and wgpu/SPIR-V on a Radeon AI PRO R9700 pass activation, f16,

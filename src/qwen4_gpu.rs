@@ -1987,6 +1987,197 @@ fn f16_selftest(gpu: &Gpu) -> Result<()> {
     Ok(())
 }
 
+/// Grouped norm with distinct per-group weights: using the input row's slice
+/// instead of the group's own weight slice changes the output by O(1).
+fn grouped_norm_selftest(gpu: &Gpu) -> Result<()> {
+    const GROUPS: usize = 3;
+    const D: usize = 64;
+    const ROWS: usize = 2;
+    let total = ROWS * GROUPS;
+    let mut x = vec![0.0f32; ROWS * GROUPS * D];
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = ((i * 37 % 251) as f32 - 125.0) / 64.0;
+    }
+    let mut w = vec![0.0f32; GROUPS * D];
+    for (i, v) in w.iter_mut().enumerate() {
+        *v = 1.0 + (i / D) as f32 * 0.5 + (i % D) as f32 * 0.01;
+    }
+    let xb = gpu.upload_f32(&x);
+    let wb = gpu.upload_f32(&w);
+    let out = gpu.alloc(x.len());
+    // SAFETY: `xb`/`out` hold ROWS*GROUPS*D f32 and `wb` holds GROUPS*D; the
+    // kernel guards idx < total = ROWS*GROUPS and reads
+    // x[(row*GROUPS + group)*D + i] < ROWS*GROUPS*D and w[group*D + i] < GROUPS*D;
+    // cubes(total) covers all (row, group) pairs.
+    unsafe {
+        kernels::q4_grouped_norm::launch_unchecked(
+            &gpu.client,
+            cubes(total),
+            CubeDim::new_1d(WG),
+            xb.arg(),
+            wb.arg(),
+            out.arg(),
+            GROUPS as u32,
+            D as u32,
+            total as u32,
+            1e-5,
+        );
+    }
+    let got = gpu.read_f32(&out);
+    let eps = 1e-5f32;
+    let mut max_abs = 0.0f32;
+    for r in 0..ROWS {
+        for g in 0..GROUPS {
+            let base = (r * GROUPS + g) * D;
+            let ss: f32 = (0..D).map(|i| x[base + i] * x[base + i]).sum();
+            let inv = 1.0 / (ss / D as f32 + eps).sqrt();
+            for i in 0..D {
+                let want = x[base + i] * inv * w[g * D + i];
+                max_abs = max_abs.max((got[base + i] - want).abs());
+            }
+        }
+    }
+    eprintln!("qwen4gpu selftest grouped_norm_distinct_weights: max_abs={max_abs:.6e}");
+    ensure!(
+        max_abs < 1e-3,
+        "grouped norm distinct weights: max_abs {max_abs} exceeds 1e-3"
+    );
+    Ok(())
+}
+
+/// QSA negative controls on synthetic buffers: incomplete pooled blocks stay
+/// zero, invisible blocks score -1e30, and score ties keep the lowest indices.
+fn qsa_selftest(gpu: &Gpu) -> Result<()> {
+    const DIM: usize = 32;
+    const RATIO: u32 = 4;
+    const N_KV: u32 = 10; // two complete blocks plus one incomplete tail block
+    let n_pool = (N_KV as usize).div_ceil(RATIO as usize);
+
+    let mut idx_keys = vec![0.0f32; N_KV as usize * DIM];
+    for (i, v) in idx_keys.iter_mut().enumerate() {
+        *v = ((i * 53 % 199) as f32 - 99.0) / 32.0;
+    }
+    let mut k_norm = vec![0.0f32; DIM];
+    for (i, v) in k_norm.iter_mut().enumerate() {
+        *v = 1.0 + i as f32 * 0.02;
+    }
+    let keys = gpu.upload_f32(&idx_keys);
+    let norm = gpu.upload_f32(&k_norm);
+    let pooled = gpu.alloc(n_pool * DIM);
+    // SAFETY: `keys` holds N_KV*DIM, `norm` holds DIM and `pooled` is
+    // alloc(n_pool*DIM) with n_pool = ceil(N_KV/RATIO) as the kernel computes;
+    // the kernel guards p < n_pool and reads keys[c*DIM + d] with c < N_KV;
+    // cubes(n_pool) uses DIM threads (DIM <= 256).
+    unsafe {
+        kernels::q4_qsa_pool::launch_unchecked(
+            &gpu.client,
+            cubes(n_pool),
+            CubeDim::new_1d(DIM as u32),
+            keys.arg(),
+            norm.arg(),
+            pooled.arg(),
+            RATIO,
+            N_KV,
+            8,
+            10_000.0,
+            1e-5,
+            DIM,
+        );
+    }
+    let got = gpu.read_f32(&pooled);
+    ensure!(
+        got[2 * DIM..]
+            .iter()
+            .all(|&v| v.to_bits() == 0.0f32.to_bits()),
+        "QSA incomplete pooled block is not exactly zero"
+    );
+    ensure!(
+        got[..2 * DIM].iter().all(|v| v.is_finite()) && got[..2 * DIM].iter().any(|&v| v != 0.0),
+        "QSA complete pooled blocks look wrong"
+    );
+
+    // Score ties: equal scores must keep the lowest block indices first.
+    const N_POOL: u32 = 4;
+    const MAX_CTX: u32 = 16;
+    let scores = gpu.upload_f32(&vec![0.5f32; N_POOL as usize]);
+    let mask = gpu.upload_f32(&vec![-7.0f32; MAX_CTX as usize]);
+    // One token at pos0 = 3 (n_kv = 4): nv = (3+1)/2 = 2 complete blocks visible.
+    // SAFETY: `scores` holds N_POOL and `mask` holds MAX_CTX; the kernel guards
+    // ti < total = 1 and thread 0 writes mask[ti*MAX_CTX + p] only for p <= pos0
+    // and p < n_kv <= MAX_CTX, and touches scores[ti*N_POOL + p] with p < N_POOL;
+    // cubes(1) covers the single token.
+    unsafe {
+        kernels::q4_qsa_sel::launch_unchecked(
+            &gpu.client,
+            cubes(1),
+            CubeDim::new_1d(WG),
+            scores.arg(),
+            mask.arg(),
+            4,
+            N_POOL,
+            2,
+            2,
+            3,
+            MAX_CTX,
+            1,
+        );
+    }
+    let got_mask = gpu.read_f32(&mask);
+    let got_scores = gpu.read_f32(&scores);
+    ensure!(
+        got_mask[..4].iter().all(|&v| v == 0.0),
+        "QSA score ties did not keep the lowest blocks: {:?}",
+        &got_mask[..8]
+    );
+    ensure!(
+        got_mask[4..]
+            .iter()
+            .all(|&v| v.to_bits() == (-7.0f32).to_bits()),
+        "QSA sel wrote past the visible keys: {:?}",
+        &got_mask[4..]
+    );
+    ensure!(
+        got_scores[0].to_bits() == (-1.0e30f32).to_bits()
+            && got_scores[1].to_bits() == (-1.0e30f32).to_bits(),
+        "QSA sel did not consume the selected scores: {got_scores:?}"
+    );
+
+    // Invisible (incomplete or future) blocks must score -1e30.
+    let q = gpu.upload_f32(&vec![0.25f32; DIM]);
+    let pooled_b = gpu.upload_f32(&vec![0.5f32; n_pool * DIM]);
+    let scores2 = gpu.alloc(n_pool);
+    // One token at pos0 = 3 with ratio 4: nv = (3+0+1)/4 = 1 block visible.
+    // SAFETY: `q` holds DIM (one query head), `pooled_b` holds n_pool*DIM and
+    // `scores2` is alloc(n_pool); the kernel guards idx < total = n_pool and its
+    // dot loops stay within DIM and p < nv <= n_pool; cubes(n_pool) uses DIM
+    // threads.
+    unsafe {
+        kernels::q4_qsa_scores::launch_unchecked(
+            &gpu.client,
+            cubes(n_pool),
+            CubeDim::new_1d(DIM as u32),
+            q.arg(),
+            pooled_b.arg(),
+            scores2.arg(),
+            1,
+            n_pool as u32,
+            3,
+            RATIO,
+            1.0 / (DIM as f32).sqrt(),
+            DIM as u32,
+            n_pool as u32,
+        );
+    }
+    let got2 = gpu.read_f32(&scores2);
+    ensure!(got2[0].is_finite(), "QSA scores: visible block not scored");
+    ensure!(
+        got2[1].to_bits() == (-1.0e30f32).to_bits() && got2[2].to_bits() == (-1.0e30f32).to_bits(),
+        "QSA scores: invisible blocks must be -1e30, got {got2:?}"
+    );
+    eprintln!("qwen4gpu selftest qsa_controls: PASS");
+    Ok(())
+}
+
 fn compare_trace(label: &str, got: &GpuTrace, want: &[(String, Vec<f32>)]) -> Result<()> {
     let mut expert_mismatches = 0usize;
     for (name, got) in got {
@@ -2144,8 +2335,12 @@ fn chunk_ops_selftest(model: &Model) -> Result<()> {
         len: hidden,
     };
 
+    // Warm both states with the same token first so the recurrence starts from
+    // nonzero state; chunk parity must still hold.
     let mut whole_state = model.new_state();
     let mut part_state = model.new_state();
+    model.attn_linear(0, &mut whole_state, &row(0), 1)?;
+    model.attn_linear(0, &mut part_state, &row(0), 1)?;
     let whole = model.attn_linear(0, &mut whole_state, &x, 5)?;
     let mut parts = Vec::new();
     for token in 0..5 {
@@ -2166,6 +2361,8 @@ fn chunk_ops_selftest(model: &Model) -> Result<()> {
     };
     let mut whole_state = model.new_state();
     let mut part_state = model.new_state();
+    model.ple_layer(1, &mut whole_state, &residual_row(0), &row(0), 1)?;
+    model.ple_layer(1, &mut part_state, &residual_row(0), &row(0), 1)?;
     let whole = model.ple_layer(1, &mut whole_state, &residual, &x, 5)?;
     let mut parts = Vec::new();
     for token in 0..5 {
@@ -2175,12 +2372,31 @@ fn chunk_ops_selftest(model: &Model) -> Result<()> {
 
     let mut whole_state = model.new_state();
     let mut part_state = model.new_state();
-    let whole = model.attn_full(3, &mut whole_state, &x, 5, 0)?;
+    model.attn_full(3, &mut whole_state, &row(0), 1, 0)?;
+    model.attn_full(3, &mut part_state, &row(0), 1, 0)?;
+    let whole = model.attn_full(3, &mut whole_state, &x, 5, 1)?;
     let mut parts = Vec::new();
     for token in 0..5 {
-        parts.push(model.attn_full(3, &mut part_state, &row(token), 1, token)?);
+        parts.push(model.attn_full(3, &mut part_state, &row(token), 1, 1 + token)?);
     }
     print_chunk_diff(model, "attention", &whole, &parts, hidden)?;
+
+    // QSA layers (when the checkpoint has one): chunk parity here also exercises
+    // mask construction over growing, possibly incomplete pooled blocks.
+    if let Some(l) = (0..model.cfg.n_layers)
+        .find(|&l| !model.cfg.is_recurrent(l) && model.cfg.compress_ratio(l) > 0)
+    {
+        let mut whole_state = model.new_state();
+        let mut part_state = model.new_state();
+        let whole = model.attn_full(l, &mut whole_state, &x, 5, 0)?;
+        let mut parts = Vec::new();
+        for token in 0..5 {
+            parts.push(model.attn_full(l, &mut part_state, &row(token), 1, token)?);
+        }
+        print_chunk_diff(model, "qsa_attention", &whole, &parts, hidden)?;
+    } else {
+        eprintln!("qwen4gpu selftest qsa_attention: skipped (no QSA layer in this checkpoint)");
+    }
 
     let whole = model.ffn(0, &x, 5, None, &mut Prof::new(false))?;
     let mut parts = Vec::new();
@@ -2215,7 +2431,9 @@ pub fn selftest(gpu: Gpu, gguf: Gguf, opts: &LoadOptions) -> Result<()> {
         "selftest context is too small"
     );
     activation_selftest(&gpu)?;
+    grouped_norm_selftest(&gpu)?;
     launch_boundary_selftest(&gpu)?;
+    qsa_selftest(&gpu)?;
     f16_selftest(&gpu)?;
     let (want_prefill, want_decode, want_prefill_trace, want_decode_trace) = {
         let model = crate::qwen4::Model::new(&gguf)?;
@@ -2256,6 +2474,31 @@ pub fn selftest(gpu: Gpu, gguf: Gguf, opts: &LoadOptions) -> Result<()> {
     let got_decode = model.forward_inner(&mut state, &[decode], Some(&mut got_decode_trace))?;
     compare_trace("decode", &got_decode_trace, &want_decode_trace)?;
     compare_logits("decode", &got_decode, &want_decode)?;
+
+    // Independent sequences: the same tokens on two fresh states must give
+    // bit-identical logits (no cross-sequence state sharing).
+    let mut seq_a = model.new_state();
+    let mut seq_b = model.new_state();
+    let out_a = model.forward(&mut seq_a, &tokens)?;
+    let out_b = model.forward(&mut seq_b, &tokens)?;
+    compare_exact("independent_sequences", &out_a, &out_b)?;
+
+    // Context limit: with the position forged to max_ctx - 1 (the caches stay
+    // zero, so this checks bounds and the ensure, not numerics), one more token
+    // is accepted and reaches exactly max_ctx; a further token must be rejected
+    // by the context-length ensure, not by a kernel fault.
+    let mut full = model.new_state();
+    full.tokens = vec![tokens[0]; model.max_ctx() - 1];
+    full.pos = model.max_ctx() - 1;
+    model.forward(&mut full, &[tokens[0]])?;
+    match model.forward(&mut full, &[tokens[0]]) {
+        Err(err) => ensure!(
+            err.to_string().contains("context length"),
+            "context limit rejection returned an unexpected error: {err}"
+        ),
+        Ok(_) => anyhow::bail!("context limit: forward past max_ctx was accepted"),
+    }
+    eprintln!("qwen4gpu selftest context_limit: PASS");
     eprintln!("qwen4gpu selftest: PASS");
     Ok(())
 }
