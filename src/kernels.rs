@@ -2833,3 +2833,986 @@ pub fn merge_2x2(x: &[f32], out: &mut [f32], gw: u32, dim: u32) {
         d += CUBE_DIM as usize;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Qwen4 (`qwen4exp`): hyper-connections, PLE, delta-net, QSA, MoE
+// ---------------------------------------------------------------------------
+
+/// Grouped RMSNorm over `groups` consecutive `d`-wide streams.
+/// `x`: `[rows, groups*d]`, `w`: `[groups*d]`, `out`: `[rows, groups*d]`.
+/// One cube per `(row, group)`.
+#[cube(launch_unchecked)]
+pub fn q4_grouped_norm(
+    x: &[f32],
+    w: &[f32],
+    out: &mut [f32],
+    groups: u32,
+    d: u32,
+    total: u32,
+    eps: f32,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let idx = folded_cube();
+    if idx >= total as usize {
+        return;
+    }
+    let groups = groups as usize;
+    let d = d as usize;
+    let row = idx / groups;
+    let group = idx % groups;
+    let base = (row * groups + group) * d;
+    let wb = group * d;
+    let mut ss = 0.0f32;
+    let mut i = UNIT_POS as usize;
+    while i < d {
+        let v = x[base + i];
+        ss += v * v;
+        i += CUBE_DIM as usize;
+    }
+    let inv = 1.0 / f32::sqrt(cube_sum(ss, &mut smem) / f32::cast_from(d) + eps);
+    let mut i = UNIT_POS as usize;
+    while i < d {
+        out[base + i] = x[base + i] * inv * w[wb + i];
+        i += CUBE_DIM as usize;
+    }
+}
+
+/// Split `[rows, lr + hc]` into `lo = silu(scale * v)` and `inject = scale * v`.
+#[cube(launch_unchecked)]
+pub fn q4_hc_down_split(
+    x: &[f32],
+    lo: &mut [f32],
+    inject: &mut [f32],
+    lr: u32,
+    hc: u32,
+    scale: f32,
+    total: u32,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < total as usize {
+        let stride = (lr + hc) as usize;
+        let r = i / stride;
+        let c = i % stride;
+        let v = x[i] * scale;
+        if c < lr as usize {
+            lo[r * lr as usize + c] = silu(v);
+        } else {
+            inject[r * hc as usize + c - lr as usize] = v;
+        }
+    }
+}
+
+/// `out[r, i] = scale * sum_s xn[r, s, i] * sigmoid(gate[r, s, i])`.
+#[cube(launch_unchecked)]
+pub fn q4_hc_gate_mix(
+    xn: &[f32],
+    gate: &[f32],
+    out: &mut [f32],
+    hc: u32,
+    hidden: u32,
+    scale: f32,
+    total: u32,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < total as usize {
+        let h = hidden as usize;
+        let r = i / h;
+        let d = i % h;
+        let base = (r * hc as usize) * h + d;
+        let mut acc = 0.0f32;
+        for s in 0..hc as usize {
+            acc += xn[base + s * h] * sigmoid(gate[base + s * h]);
+        }
+        out[i] = acc * scale;
+    }
+}
+
+/// `x[r, s, i] += block_out[r, i] * 2 * sigmoid(inject[r, s])`.
+#[cube(launch_unchecked)]
+pub fn q4_hc_combine(
+    x: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    hc: u32,
+    hidden: u32,
+    total: u32,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < total as usize {
+        let h = hidden as usize;
+        let hc = hc as usize;
+        let r = i / (hc * h);
+        let s = (i / h) % hc;
+        let d = i % h;
+        x[i] += block_out[r * h + d] * (2.0 * sigmoid(inject[r * hc + s]));
+    }
+}
+
+/// Broadcast token embeddings into `hc` identical residual streams.
+#[cube(launch_unchecked)]
+pub fn q4_hc_init(emb: &[f32], res: &mut [f32], hc: u32, hidden: u32, total: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < total as usize {
+        let h = hidden as usize;
+        let r = i / (hc as usize * h);
+        res[i] = emb[r * h + i % h];
+    }
+}
+
+/// PLE gate over grouped-normalized key/query streams.
+/// One cube per `(row, group)`.
+#[cube(launch_unchecked)]
+pub fn q4_ple_gate(
+    key_n: &[f32],
+    query_n: &[f32],
+    value: &[f32],
+    gated: &mut [f32],
+    hc: u32,
+    hidden: u32,
+    total: u32,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let idx = folded_cube();
+    if idx >= total as usize {
+        return;
+    }
+    let hc = hc as usize;
+    let h = hidden as usize;
+    let r = idx / hc;
+    let base = idx * h;
+    let vb = r * h;
+    let mut dot = 0.0f32;
+    let mut i = UNIT_POS as usize;
+    while i < h {
+        dot += key_n[base + i] * query_n[base + i];
+        i += CUBE_DIM as usize;
+    }
+    let dot = cube_sum(dot, &mut smem) / f32::sqrt(f32::cast_from(h));
+    let sgn = select(dot < 0.0f32, -1.0f32, 1.0f32);
+    let g = sigmoid(sgn * f32::sqrt(max(f32::abs(dot), 1.0e-6f32)));
+    let mut i = UNIT_POS as usize;
+    while i < h {
+        gated[base + i] = value[vb + i] * g;
+        i += CUBE_DIM as usize;
+    }
+}
+
+/// Dilated depthwise causal conv1d + SiLU for PLE, added back into `x`.
+/// `w` and `state` use `[channel, kernel]` and `[history, channel]` layouts.
+#[cube(launch_unchecked)]
+pub fn q4_ple_conv(
+    x: &mut [f32],
+    gated: &[f32],
+    normalized: &[f32],
+    w: &[f32],
+    state: &mut [f32],
+    t: u32,
+    c: u32,
+    kern: u32,
+    dil: u32,
+    hist_rows: u32,
+) {
+    let ch = ABSOLUTE_POS as usize;
+    let c = c as usize;
+    if ch < c {
+        let hr = hist_rows as usize;
+        let kn = kern as usize;
+        for ti in 0..t as usize {
+            let mut acc = 0.0f32;
+            for kw in 0..kn {
+                let idx = kw * dil as usize;
+                let v = if idx < hr {
+                    state[idx * c + ch]
+                } else {
+                    normalized[ti * c + ch]
+                };
+                acc += w[ch * kn + kw] * v;
+            }
+            x[ti * c + ch] += gated[ti * c + ch] + silu(acc);
+            if hr > 0 {
+                for idx in 0..hr - 1 {
+                    state[idx * c + ch] = state[(idx + 1) * c + ch];
+                }
+                state[(hr - 1) * c + ch] = normalized[ti * c + ch];
+            }
+        }
+    }
+}
+
+/// Qwen4 gated delta-net depthwise conv + SiLU, splitting `z` out of the tail.
+/// `qkvz`: `[T, qkvz_width]`; `w`: `[conv_dim, kern]`; `state`: `[kern - 1, conv_dim]`.
+#[cube(launch_unchecked)]
+pub fn q4_gdn_conv_split(
+    qkvz: &[f32],
+    w: &[f32],
+    state: &mut [f32],
+    conv: &mut [f32],
+    z: &mut [f32],
+    t: u32,
+    qkvz_width: u32,
+    qkv_width: u32,
+    vd: u32,
+    kern: u32,
+    conv_dim: u32,
+) {
+    let ch = ABSOLUTE_POS as usize;
+    let qw = qkv_width as usize;
+    let zw = qkvz_width as usize;
+    let vds = vd as usize;
+    let cd = conv_dim as usize;
+    let kn = kern as usize;
+    if ch < qw {
+        for ti in 0..t as usize {
+            let mut acc = 0.0f32;
+            for lag in 0..kn {
+                let v = if lag + 1 < kn {
+                    state[lag * cd + ch]
+                } else {
+                    qkvz[ti * zw + ch]
+                };
+                acc += w[ch * kn + lag] * v;
+            }
+            conv[ti * qw + ch] = silu(acc);
+            for lag in 0..kn - 2 {
+                state[lag * cd + ch] = state[(lag + 1) * cd + ch];
+            }
+            state[(kn - 2) * cd + ch] = qkvz[ti * zw + ch];
+        }
+    } else if ch < qw + vds {
+        let d = ch - qw;
+        for ti in 0..t as usize {
+            z[ti * vds + d] = qkvz[ti * zw + qw + d];
+        }
+    }
+}
+
+/// Qwen4 gated delta-rule recurrence + gated RMSNorm. One cube per value head.
+/// State is row-major `[nv, dk, dk]`, matching the CPU reference: thread `j`
+/// owns row `j`, and `norm_w` is shared by all value heads.
+#[cube(launch_unchecked)]
+pub fn q4_gdn_recurrent(
+    conv: &[f32],
+    ba: &[f32],
+    z: &[f32],
+    ssm_a: &[f32],
+    dt_bias: &[f32],
+    norm_w: &[f32],
+    state: &mut [f32],
+    out: &mut [f32],
+    t: u32,
+    nk: u32,
+    nv: u32,
+    kd: u32,
+    vd: u32,
+    eps: f32,
+    #[comptime] dk: usize,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut qs = Shared::<[f32]>::new_slice(dk);
+    let mut ks = Shared::<[f32]>::new_slice(dk);
+    let h = CUBE_POS_X as usize;
+    let j = UNIT_POS as usize;
+    let nk = nk as usize;
+    let nv = nv as usize;
+    let kd = kd as usize;
+    let vd = vd as usize;
+    let kh = h % nk;
+    let q_off = kh * dk + j;
+    let k_off = kd + kh * dk + j;
+    let v_off = 2 * kd + h * dk + j;
+    let sbase = h * dk * dk + j * dk;
+
+    let mut s = Array::<f32>::new(dk);
+    #[unroll]
+    for i in 0..dk {
+        s[i] = state[sbase + i];
+    }
+    let a_h = ssm_a[h];
+    let dt_h = dt_bias[h];
+    let qscale = 1.0 / f32::sqrt(f32::cast_from(dk));
+
+    for ti in 0..t as usize {
+        let row = ti * (2 * kd + vd);
+        let qv = conv[row + q_off];
+        let kv = conv[row + k_off];
+        let qn = cube_sum(qv * qv, &mut smem);
+        let kn = cube_sum(kv * kv, &mut smem);
+        let qn = 1.0
+            / f32::sqrt(qn / f32::cast_from(dk) + eps / f32::cast_from(dk))
+            / f32::sqrt(f32::cast_from(dk));
+        let kn = 1.0
+            / f32::sqrt(kn / f32::cast_from(dk) + eps / f32::cast_from(dk))
+            / f32::sqrt(f32::cast_from(dk));
+        qs[j] = qv * qn;
+        ks[j] = kv * kn;
+        sync_cube();
+
+        let av = ba[ti * 2 * nv + nv + h] + dt_h;
+        let sp = select(av > 20.0f32, av, f32::ln(1.0 + f32::exp(av)));
+        let decay = f32::exp(sp * a_h);
+        let bt = sigmoid(ba[ti * 2 * nv + h]);
+        let vj = conv[row + v_off];
+
+        let mut kvm = 0.0f32;
+        #[unroll]
+        for i in 0..dk {
+            s[i] *= decay;
+            kvm += s[i] * ks[i];
+        }
+        let delta = (vj - kvm) * bt;
+        let mut o = 0.0f32;
+        #[unroll]
+        for i in 0..dk {
+            s[i] += ks[i] * delta;
+            o += s[i] * qs[i];
+        }
+        o *= qscale;
+        let on = cube_sum(o * o, &mut smem);
+        let inv = 1.0 / f32::sqrt(on / f32::cast_from(dk) + eps);
+        out[ti * vd + h * dk + j] = o * inv * norm_w[j] * sigmoid(z[ti * vd + h * dk + j]);
+    }
+    #[unroll]
+    for i in 0..dk {
+        state[sbase + i] = s[i];
+    }
+}
+
+/// Text IMRoPE uses the same position on every M-RoPE axis.
+#[cube]
+fn q4_rope_angle(j: usize, rd: usize, theta: f32, pos: usize) -> f32 {
+    f32::exp(-f32::ln(theta) * 2.0 * f32::cast_from(j) / f32::cast_from(rd)) * f32::cast_from(pos)
+}
+
+/// Qwen4 full-attention norm + gate + text IMRoPE.
+/// `qg`: `[T, NH, 2*HD]`; `kp`: `[T, NKV, HD]`; grid: `(NH + NKV, T)`, cube: HD.
+#[cube(launch_unchecked)]
+pub fn q4_full_norm(
+    qg: &[f32],
+    kp: &[f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    q: &mut [f32],
+    gate: &mut [f32],
+    k: &mut [f32],
+    nh: u32,
+    nkv: u32,
+    pos0: u32,
+    rope_dim: u32,
+    theta: f32,
+    eps: f32,
+    #[comptime] hd: usize,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut buf = Shared::<[f32]>::new_slice(hd);
+    let head = CUBE_POS_X as usize;
+    let t = CUBE_POS_Y as usize;
+    let d = UNIT_POS as usize;
+    let nh = nh as usize;
+    let nkv = nkv as usize;
+    let is_q = head < nh;
+    let base = if is_q {
+        (t * nh + head) * 2 * hd
+    } else {
+        (t * nkv + head - nh) * hd
+    };
+    let x = if is_q { qg[base + d] } else { kp[base + d] };
+    let wn = if is_q { q_norm[d] } else { k_norm[d] };
+    let ss = cube_sum(x * x, &mut smem);
+    let xn = x / f32::sqrt(ss / f32::cast_from(hd) + eps) * wn;
+    buf[d] = xn;
+    sync_cube();
+    let rd = rope_dim as usize;
+    let half = rd / 2;
+    let mut y = xn;
+    if d < rd {
+        let ang = q4_rope_angle(d % half, rd, theta, pos0 as usize + t);
+        let c = f32::cos(ang);
+        let s = f32::sin(ang);
+        if d < half {
+            y = xn * c - buf[d + half] * s;
+        } else {
+            y = xn * c + buf[d - half] * s;
+        }
+    }
+    if is_q {
+        q[(t * nh + head) * hd + d] = y;
+        gate[(t * nh + head) * hd + d] = qg[base + hd + d];
+    } else {
+        k[(t * nkv + head - nh) * hd + d] = y;
+    }
+}
+
+/// Round an f32 to f16 with round-to-nearest-even, including subnormals and NaN/Inf.
+#[cube]
+fn q4_f32_to_f16(x: f32) -> u32 {
+    let bits = u32::reinterpret(x);
+    let sign = (bits >> 16) & 0x8000u32;
+    let exp = (bits >> 23) & 0xFFu32;
+    let mant = bits & 0x007F_FFFFu32;
+    if exp == 0xFFu32 {
+        return sign | select(mant == 0, 0x7C00u32, 0x7E00u32);
+    }
+    if exp > 142u32 {
+        return sign | 0x7C00u32;
+    }
+    if exp >= 113u32 {
+        let base = mant >> 13;
+        let rem = mant & 0x1FFFu32;
+        let inc = select(
+            rem > 0x1000u32 || (rem == 0x1000u32 && (base & 1u32) != 0),
+            1u32,
+            0u32,
+        );
+        return sign | (((exp - 112u32) << 10) + base + inc);
+    }
+    if exp == 0u32 {
+        return sign;
+    }
+    let shift = 126u32 - exp;
+    if shift > 24u32 {
+        return sign;
+    }
+    let sig = 0x0080_0000u32 | mant;
+    let base = sig >> shift;
+    let mask = (1u32 << shift) - 1u32;
+    let rem = sig & mask;
+    let half = 1u32 << (shift - 1u32);
+    let inc = select(
+        rem > half || (rem == half && (base & 1u32) != 0),
+        1u32,
+        0u32,
+    );
+    sign | (base + inc)
+}
+
+/// Convert an f16 bit pattern to f32, preserving subnormals, infinity and NaN.
+#[cube]
+fn q4_f16_to_f32(h: u32) -> f32 {
+    let sign = (h & 0x8000u32) << 16;
+    let exp = (h >> 10) & 0x1Fu32;
+    let mant = h & 0x03FFu32;
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return f32::reinterpret(sign);
+        }
+        let mut highest = 0u32;
+        for i in 0..10u32 {
+            if (mant & (1u32 << i)) != 0 {
+                highest = i;
+            }
+        }
+        let exp32 = 103u32 + highest;
+        let mant32 = (mant ^ (1u32 << highest)) << (23u32 - highest);
+        return f32::reinterpret(sign | (exp32 << 23) | mant32);
+    }
+    if exp == 0x1Fu32 {
+        return f32::reinterpret(sign | 0x7F80_0000u32 | (mant << 13));
+    }
+    f32::reinterpret(sign | ((exp + 112u32) << 23) | (mant << 13))
+}
+
+/// Quantize/dequantize one 256-element activation block per cube for K-quant dots.
+#[cube(launch_unchecked)]
+pub fn q4_q8k_round(x: &[f32], out: &mut [f32], blocks: u32) {
+    let mut scale = Shared::<[f32]>::new_slice(2usize);
+    let block = folded_cube();
+    if block >= blocks as usize {
+        return;
+    }
+    let base = block * 256;
+    if UNIT_POS == 0 {
+        let mut amax = 0.0f32;
+        let mut max = 0.0f32;
+        for i in 0..256usize {
+            let v = x[base + i];
+            if f32::abs(v) > amax {
+                amax = f32::abs(v);
+                max = v;
+            }
+        }
+        let iscale = select(amax == 0.0f32, 0.0f32, -127.0f32 / max);
+        scale[0] = iscale;
+        scale[1] = select(amax == 0.0f32, 0.0f32, 1.0f32 / iscale);
+    }
+    sync_cube();
+    let i = UNIT_POS as usize;
+    let rounded = fma(scale[0], x[base + i], 12_582_912.0f32);
+    let q = ((u32::reinterpret(rounded) & 0x007F_FFFFu32) as i32 - 0x0040_0000).min(127);
+    out[base + i] = scale[1] * f32::cast_from(q);
+}
+
+/// Quantize/dequantize one 32-element activation block per cube for Q8_0 dots.
+#[cube(launch_unchecked)]
+pub fn q4_q80_round(x: &[f32], out: &mut [f32], blocks: u32) {
+    let mut scale = Shared::<[f32]>::new_slice(2usize);
+    let block = folded_cube();
+    if block >= blocks as usize {
+        return;
+    }
+    let base = block * 32;
+    if UNIT_POS == 0 {
+        let mut amax = 0.0f32;
+        for i in 0..32usize {
+            amax = max(amax, f32::abs(x[base + i]));
+        }
+        let d = amax / 127.0f32;
+        scale[0] = q4_f16_to_f32(q4_f32_to_f16(d));
+        scale[1] = select(d > 0.0f32, 1.0f32 / d, 0.0f32);
+    }
+    sync_cube();
+    let i = UNIT_POS as usize;
+    let v = x[base + i] * scale[1];
+    let negative = (u32::reinterpret(v) >> 31) != 0u32;
+    let truncated = select(negative, f32::ceil(v), f32::floor(v));
+    let fraction = v - truncated;
+    let direction = select(negative, -1.0f32, 1.0f32);
+    let rounded = truncated + select(f32::abs(fraction) >= 0.5f32, direction, 0.0f32);
+    let q = select(
+        rounded == 0.0f32,
+        select(negative, -0.0f32, 0.0f32),
+        rounded,
+    );
+    out[base + i] = scale[0] * q;
+}
+
+/// Store f16-rounded K/V into `[max_ctx, width]` caches.
+#[cube(launch_unchecked)]
+pub fn q4_store_kv(
+    k: &[f32],
+    v: &[f32],
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+    pos0: u32,
+    t: u32,
+    width: u32,
+    max_ctx: u32,
+) {
+    let i = ABSOLUTE_POS as usize;
+    let w = width as usize;
+    if i < t as usize * w {
+        let ti = i / w;
+        let d = i % w;
+        let pos = pos0 as usize + ti;
+        if pos < max_ctx as usize {
+            let idx = pos * w + d;
+            k_cache[idx] = q4_f16_to_f32(q4_f32_to_f16(k[i]));
+            v_cache[idx] = q4_f16_to_f32(q4_f32_to_f16(v[i]));
+        }
+    }
+}
+
+/// Copy raw rows into a per-layer cache without normalization or rounding.
+#[cube(launch_unchecked)]
+pub fn q4_store_rows(src: &[f32], dst: &mut [f32], pos0: u32, t: u32, width: u32) {
+    let i = ABSOLUTE_POS as usize;
+    let w = width as usize;
+    if i < t as usize * w {
+        let ti = i / w;
+        let d = i % w;
+        dst[(pos0 as usize + ti) * w + d] = src[i];
+    }
+}
+
+/// QSA pooled keys: mean of each complete `ratio`-key block, RMSNorm, then text IMRoPE.
+/// One cube per pooled block, with `idx_dim` threads.
+#[cube(launch_unchecked)]
+pub fn q4_qsa_pool(
+    idx_keys: &[f32],
+    k_norm: &[f32],
+    pooled: &mut [f32],
+    ratio: u32,
+    n_kv: u32,
+    rope_dim: u32,
+    theta: f32,
+    eps: f32,
+    #[comptime] idx_dim: usize,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut buf = Shared::<[f32]>::new_slice(idx_dim);
+    let p = folded_cube();
+    let ratio = ratio as usize;
+    let n_kv = n_kv as usize;
+    let n_pool = (n_kv + ratio - 1) / ratio;
+    if p >= n_pool {
+        return;
+    }
+    let d = UNIT_POS as usize;
+    let dim = idx_dim;
+    let start = p * ratio;
+    let complete = start + ratio <= n_kv;
+    let mut mean = 0.0f32;
+    if complete {
+        for c in start..start + ratio {
+            mean += idx_keys[c * dim + d];
+        }
+        mean /= f32::cast_from(ratio);
+    }
+    buf[d] = mean;
+    sync_cube();
+    let ss = cube_sum(mean * mean, &mut smem);
+    let xn = mean / f32::sqrt(ss / f32::cast_from(dim) + eps) * k_norm[d];
+    buf[d] = xn;
+    sync_cube();
+    let rd = rope_dim as usize;
+    let half = rd / 2;
+    let mut y = xn;
+    if complete && d < rd {
+        let ang = q4_rope_angle(d % half, rd, theta, start);
+        let c = f32::cos(ang);
+        let s = f32::sin(ang);
+        if d < half {
+            y = xn * c - buf[d + half] * s;
+        } else {
+            y = xn * c + buf[d - half] * s;
+        }
+    }
+    pooled[p * dim + d] = select(complete, y, 0.0f32);
+}
+
+/// QSA indexer query norm + text IMRoPE. One cube per `(token, indexer head)`.
+#[cube(launch_unchecked)]
+pub fn q4_qsa_query(
+    iq: &[f32],
+    q_norm: &[f32],
+    q: &mut [f32],
+    pos0: u32,
+    n_idx: u32,
+    total: u32,
+    rope_dim: u32,
+    theta: f32,
+    eps: f32,
+    #[comptime] idx_dim: usize,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let mut buf = Shared::<[f32]>::new_slice(idx_dim);
+    let h = folded_cube();
+    if h >= total as usize {
+        return;
+    }
+    let d = UNIT_POS as usize;
+    let dim = idx_dim;
+    let base = h * dim;
+    let ti = h / n_idx as usize;
+    let x = iq[base + d];
+    let ss = cube_sum(x * x, &mut smem);
+    let xn = x / f32::sqrt(ss / f32::cast_from(dim) + eps) * q_norm[d];
+    buf[d] = xn;
+    sync_cube();
+    let rd = rope_dim as usize;
+    let half = rd / 2;
+    let mut y = xn;
+    if d < rd {
+        let ang = q4_rope_angle(d % half, rd, theta, pos0 as usize + ti);
+        let c = f32::cos(ang);
+        let s = f32::sin(ang);
+        if d < half {
+            y = xn * c - buf[d + half] * s;
+        } else {
+            y = xn * c + buf[d - half] * s;
+        }
+    }
+    q[base + d] = y;
+}
+
+/// Lightning-indexer scores over complete pooled blocks visible to each token.
+/// One cube per `(token, pooled block)`, with `idx_dim` threads.
+#[cube(launch_unchecked)]
+pub fn q4_qsa_scores(
+    q: &[f32],
+    pooled: &[f32],
+    scores: &mut [f32],
+    n_idx: u32,
+    n_pool: u32,
+    pos0: u32,
+    ratio: u32,
+    w: f32,
+    idx_dim: u32,
+    total: u32,
+) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let idx = folded_cube();
+    if idx >= total as usize {
+        return;
+    }
+    let np = n_pool as usize;
+    let ti = idx / np;
+    let p = idx % np;
+    let dim = idx_dim as usize;
+    let d = UNIT_POS as usize;
+    let nv = ((pos0 as usize + ti + 1) / ratio as usize).min(np);
+    let mut acc = 0.0f32;
+    if p < nv {
+        for h in 0..n_idx as usize {
+            let qb = (ti * n_idx as usize + h) * dim;
+            let mut dot = 0.0f32;
+            let mut j = d;
+            while j < dim {
+                dot += q[qb + j] * pooled[p * dim + j];
+                j += CUBE_DIM as usize;
+            }
+            let dot = cube_sum(dot, &mut smem);
+            acc += max(dot, 0.0f32) * w;
+        }
+    }
+    if d == 0 {
+        scores[idx] = select(p < nv, acc, f32::new(-1.0e30));
+    }
+}
+
+/// Turn QSA scores into a `[T, max_ctx]` keep mask (`0` = keep, `-1e30` = drop).
+/// One cube per token; thread zero performs the deterministic top-k selection.
+#[cube(launch_unchecked)]
+pub fn q4_qsa_sel(
+    scores: &mut [f32],
+    mask: &mut [f32],
+    n_kv: u32,
+    n_pool: u32,
+    ratio: u32,
+    top_pool: u32,
+    pos0: u32,
+    max_ctx: u32,
+    total: u32,
+) {
+    let ti = folded_cube();
+    if ti >= total as usize {
+        return;
+    }
+    if UNIT_POS == 0 {
+        let np = n_pool as usize;
+        let rank = pos0 as usize + ti;
+        let stride = max_ctx as usize;
+        for p in 0..=rank {
+            mask[ti * stride + p] = f32::new(-1.0e30);
+        }
+        let nv = ((rank + 1) / ratio as usize).min(np);
+        for _ in 0..top_pool as usize {
+            let mut best = np;
+            let mut best_s = f32::new(-1.0);
+            for p in 0..nv {
+                let s = scores[ti * np + p];
+                if s > best_s {
+                    best_s = s;
+                    best = p;
+                }
+            }
+            if best == np {
+                break;
+            }
+            let start = best * ratio as usize;
+            let end = min(start + ratio as usize, n_kv as usize);
+            for p in start..end {
+                mask[ti * stride + p] = 0.0f32;
+            }
+            scores[ti * np + best] = f32::new(-1.0e30);
+        }
+        let n_tail = (rank + 1) % ratio as usize;
+        for k in 0..n_tail {
+            mask[ti * stride + rank - k] = 0.0f32;
+        }
+    }
+}
+
+/// Compute causal QK scores and their maxima in ascending key order.
+#[cube(launch_unchecked)]
+pub fn q4_attention_scores(
+    q: &[f32],
+    k_cache: &[f32],
+    mask: &[f32],
+    scores: &mut [f32],
+    maxima: &mut [f32],
+    nh: u32,
+    nkv: u32,
+    pos0: u32,
+    stride: u32,
+    max_ctx: u32,
+    scale: f32,
+    total: u32,
+    #[comptime] hd: usize,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < total as usize {
+        let nh = nh as usize;
+        let nkv = nkv as usize;
+        let t = i / nh;
+        let h = i % nh;
+        let kvh = h / (nh / nkv);
+        let qbase = i * hd;
+        let nkeys = pos0 as usize + t + 1;
+        let stride = stride as usize;
+        let mut maximum = f32::new(-1.0e30);
+        for p in 0..nkeys {
+            let keep = mask[t * max_ctx as usize + p] == 0.0f32;
+            if keep {
+                let kb = (p * nkv + kvh) * hd;
+                let mut dot = 0.0f32;
+                for j in 0..hd {
+                    dot += q[qbase + j] * k_cache[kb + j];
+                }
+                let score = dot * scale;
+                scores[i * stride + p] = score;
+                maximum = max(maximum, score);
+            } else {
+                scores[i * stride + p] = f32::new(-1.0e30);
+            }
+        }
+        maxima[i] = maximum;
+    }
+}
+
+/// Two-pass masked softmax and value accumulation, following the CPU reference order.
+#[cube(launch_unchecked)]
+pub fn q4_attention_value(
+    gate: &[f32],
+    v_cache: &[f32],
+    mask: &[f32],
+    scores: &[f32],
+    maxima: &[f32],
+    out: &mut [f32],
+    nh: u32,
+    nkv: u32,
+    pos0: u32,
+    stride: u32,
+    max_ctx: u32,
+    total: u32,
+    #[comptime] hd: usize,
+) {
+    let i = folded_cube();
+    if i >= total as usize {
+        return;
+    }
+    let nh = nh as usize;
+    let nkv = nkv as usize;
+    let t = i / nh;
+    let h = i % nh;
+    let kvh = h / (nh / nkv);
+    let d = UNIT_POS as usize;
+    let nkeys = pos0 as usize + t + 1;
+    let stride = stride as usize;
+    let maximum = maxima[i];
+    let mut denominator = Shared::<[f32]>::new_slice(2usize);
+    if UNIT_POS == 0 {
+        let mut sum = Array::<f32>::new(2usize);
+        sum[0] = 0.0f32;
+        sum[1] = 0.0f32;
+        for p in 0..nkeys {
+            let keep = mask[t * max_ctx as usize + p] == 0.0f32;
+            if keep {
+                let e = f32::exp(scores[i * stride + p] - maximum);
+                q4_compensated_add(&mut sum, e);
+            }
+        }
+        denominator[0] = sum[0];
+        denominator[1] = sum[1];
+    }
+    sync_cube();
+    let inv = 1.0f32 / (denominator[0] + denominator[1]);
+    let mut acc = 0.0f32;
+    for p in 0..nkeys {
+        let keep = mask[t * max_ctx as usize + p] == 0.0f32;
+        if keep {
+            let e = f32::exp(scores[i * stride + p] - maximum);
+            let w = e * inv;
+            acc += w * v_cache[(p * nkv + kvh) * hd + d];
+        }
+    }
+    out[i * hd + d] = acc * sigmoid(gate[i * hd + d]);
+}
+
+/// `out[r] = sigmoid(w[:] . x[r, :])` for the shared-expert gate.
+/// One cube per row.
+#[cube(launch_unchecked)]
+pub fn q4_sigmoid_vec(w: &[f32], x: &[f32], out: &mut [f32], hidden: u32, rows: u32) {
+    let mut smem = Shared::<[f32]>::new_slice(MAX_PLANES);
+    let r = folded_cube();
+    if r >= rows as usize {
+        return;
+    }
+    let mut dot = 0.0f32;
+    let mut j = UNIT_POS as usize;
+    while j < hidden as usize {
+        dot += w[j] * x[r * hidden as usize + j];
+        j += CUBE_DIM as usize;
+    }
+    let s = cube_sum(dot, &mut smem);
+    if UNIT_POS == 0 {
+        out[r] = sigmoid(s);
+    }
+}
+
+/// `out[r, c] *= scale[r]`.
+#[cube(launch_unchecked)]
+pub fn q4_scale_rows(out: &mut [f32], scale: &[f32], rows: u32, cols: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < rows as usize * cols as usize {
+        out[i] *= scale[i / cols as usize];
+    }
+}
+
+/// `out[t, c] = sum_k wts[t*topk + k] * y[(t*topk + k)*hidden + c]`.
+#[cube(launch_unchecked)]
+pub fn q4_combine_topk(y: &[f32], wts: &[f32], out: &mut [f32], t: u32, hidden: u32, topk: u32) {
+    let i = ABSOLUTE_POS as usize;
+    let h = hidden as usize;
+    if i < t as usize * h {
+        let r = i / h;
+        let c = i % h;
+        let mut acc = 0.0f32;
+        for k in 0..topk as usize {
+            acc += wts[r * topk as usize + k] * y[(r * topk as usize + k) * h + c];
+        }
+        out[i] = acc;
+    }
+}
+
+/// `out[i] = silu(scale * x[i])`.
+#[cube(launch_unchecked)]
+pub fn q4_silu(x: &[f32], out: &mut [f32], n: u32, scale: f32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < n as usize {
+        out[i] = silu(x[i] * scale);
+    }
+}
+
+/// Round activations to BF16 with round-to-nearest-even before a BF16 dot.
+#[cube(launch_unchecked)]
+pub fn q4_bf16_round(x: &[f32], out: &mut [f32], n: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < n as usize {
+        let bits = u32::reinterpret(x[i]);
+        let rounded = (bits + 0x7FFFu32 + ((bits >> 16) & 1u32)) & 0xFFFF_0000u32;
+        out[i] = f32::reinterpret(rounded);
+    }
+}
+
+#[cube]
+fn q4_compensated_add(acc: &mut Array<f32>, v: f32) {
+    let hi = acc[0];
+    let t = hi + v;
+    let corr = select(f32::abs(hi) >= f32::abs(v), (hi - t) + v, (v - t) + hi);
+    acc[0] = t;
+    acc[1] += corr;
+}
+
+/// F32 router dot with sequential Neumaier accumulation and exact FMA product errors.
+#[cube(launch_unchecked, no_contraction)]
+pub fn q4_router_f32(w: &[u32], x: &[f32], out: &mut [f32], experts: u32, cols: u32, total: u32) {
+    let i = ABSOLUTE_POS as usize;
+    if i < total as usize {
+        let experts = experts as usize;
+        let cols = cols as usize;
+        let token = i / experts;
+        let expert = i % experts;
+        let mut acc = Array::<f32>::new(2usize);
+        acc[0] = 0.0f32;
+        acc[1] = 0.0f32;
+        for k in 0..cols {
+            let wv = f32::reinterpret(w[expert * cols + k]);
+            let xv = x[token * cols + k];
+            let product = wv * xv;
+            let error = fma(wv, xv, -product);
+            q4_compensated_add(&mut acc, product);
+            q4_compensated_add(&mut acc, error);
+        }
+        out[i] = acc[0] + acc[1];
+    }
+}

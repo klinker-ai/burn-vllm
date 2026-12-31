@@ -35,6 +35,8 @@ mod quant;
 mod qwen35;
 mod qwen4;
 #[cfg(feature = "cubecl")]
+mod qwen4_gpu;
+#[cfg(feature = "cubecl")]
 mod radix;
 mod sampler;
 #[cfg(feature = "cubecl")]
@@ -45,6 +47,8 @@ mod tier;
 mod tokenizer;
 mod vec;
 
+#[cfg(feature = "cubecl")]
+use anyhow::ensure;
 use anyhow::{Result, bail};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::OnceLock;
@@ -375,12 +379,13 @@ fn check_run_mode(arch: &str, mode: &RunMode) -> Result<()> {
         "olala"
             | "hy_v4_flash"
             | "inkling2_loop"
-            | "qwen4exp"
             | "bienenelfe1"
             | "kolibri1"
             | "qwen35"
             | "nemochonk"
     );
+    #[cfg(not(feature = "cubecl"))]
+    let cpu_path = cpu_path || arch == "qwen4exp";
     let flag = match mode {
         RunMode::Selftest => "--selftest",
         RunMode::Bench => "--bench",
@@ -656,8 +661,9 @@ fn main() -> Result<()> {
     let gguf = match lm_loader::Gguf::open_streaming(&model_path) {
         Ok(g) => {
             let arch = g.architecture().unwrap_or("");
-            let supports_streaming =
-                matches!(arch, "qwen35moe") && !matches!(mode, RunMode::Selftest | RunMode::Bench);
+            let supports_streaming = (matches!(arch, "qwen35moe")
+                || (cfg!(feature = "cubecl") && matches!(arch, "qwen4exp")))
+                && !matches!(mode, RunMode::Selftest | RunMode::Bench);
             let want_streaming = supports_streaming
                 && tier::resolve_disk_streaming(
                     disk_io,
@@ -769,8 +775,12 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let gguf = lm_loader::Gguf::open(&model_path)
-        .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
+    let gguf = if cfg!(feature = "cubecl") && gguf.architecture()? == "qwen4exp" {
+        gguf
+    } else {
+        lm_loader::Gguf::open(&model_path)
+            .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?
+    };
     // Hy4-flash CPU forward (P2): greedy decode with explicit prompt IDs.
     if gguf.architecture()? == "hy_v4_flash" {
         let cfg = hy4::Config::from_gguf(&gguf)?;
@@ -934,8 +944,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    #[cfg(not(feature = "cubecl"))]
     if gguf.architecture()? == "qwen4exp" {
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+            .iter()
+            .filter_map(|s| tok.token_id(s))
+            .chain([tok.eos])
+            .collect();
         let text = if args.raw {
             args.prompts[0].clone()
         } else {
@@ -950,6 +966,8 @@ fn main() -> Result<()> {
         };
         let model = qwen4::Model::new(&gguf)?;
         if let Some(addr) = args.serve {
+            let mut opts = cpu_options(&args, addr, "burn-vllm-qwen4exp");
+            opts.base.stop = stop.clone();
             return server::serve_cpu(
                 CpuAdapter {
                     model,
@@ -958,7 +976,7 @@ fn main() -> Result<()> {
                     decode: |m, st, token| m.forward(st, &[token]),
                 },
                 tok,
-                cpu_options(&args, addr, "burn-vllm-qwen4exp"),
+                opts,
             );
         }
         let mut st = qwen4::State::new(model.config());
@@ -974,10 +992,16 @@ fn main() -> Result<()> {
         let mut generated = 0usize;
         for _ in 0..args.n {
             let next = sampler.sample(&logits);
+            if stop.contains(&next) {
+                eprintln!("qwen4exp: stop token {next} after {generated} tokens");
+                break;
+            }
             print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
             std::io::stdout().flush().ok();
             generated += 1;
-            logits = model.forward(&mut st, &[next])?;
+            if generated < args.n {
+                logits = model.forward(&mut st, &[next])?;
+            }
         }
         println!();
         let secs = started.elapsed().as_secs_f64();
@@ -1127,10 +1151,26 @@ fn main() -> Result<()> {
     {
         let gpu = gpu::Gpu::new(device(args.backend.as_deref())?);
         eprintln!("device: {} (plane {})", gpu.client.name(), gpu.plane);
+        if gguf.architecture()? == "qwen4exp" {
+            ensure!(args.mtp == 0, "--mtp is not supported for qwen4exp yet");
+        }
         if mode == RunMode::Selftest {
+            if gguf.architecture()? == "qwen4exp" {
+                let opts = model::LoadOptions {
+                    expert_slots: args.expert_slots,
+                    vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+                    max_ctx: args.ctx,
+                    ..Default::default()
+                };
+                return qwen4_gpu::selftest(gpu, gguf, &opts);
+            }
             return selftest::run(&gpu, &gguf);
         }
         if mode == RunMode::Bench {
+            ensure!(
+                gguf.architecture()? != "qwen4exp",
+                "--bench is not supported for qwen4exp yet"
+            );
             return selftest::bench(&gpu, &gguf);
         }
         if gguf.architecture()? == "mistral_contrastive" {
@@ -1147,7 +1187,117 @@ fn main() -> Result<()> {
             };
             return embed::run(gpu, gguf, &opts);
         }
-        let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let tok = if gguf.architecture()? == "qwen4exp" {
+            match args.tokenizer.as_deref() {
+                Some(path) => tokenizer::Tokenizer::from_hf_json(path)?,
+                None => tokenizer::Tokenizer::from_gguf(&gguf)?,
+            }
+        } else {
+            tokenizer::Tokenizer::from_gguf(&gguf)?
+        };
+        if gguf.architecture()? == "qwen4exp" {
+            let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+                .iter()
+                .filter_map(|s| tok.token_id(s))
+                .chain([tok.eos])
+                .collect();
+            let opts = model::LoadOptions {
+                expert_slots: args.expert_slots,
+                vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+                max_ctx: args.ctx,
+                ..Default::default()
+            };
+            let model = qwen4_gpu::Model::load(gpu, gguf, &opts)?;
+            let text = if args.raw {
+                args.prompts[0].clone()
+            } else {
+                generate::chat_prompt([("user", args.prompts[0].as_str())], !args.no_think)
+            };
+            let prompt = match std::env::var("QWEN4_PROMPT_IDS") {
+                Ok(v) => v
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u32>().ok())
+                    .collect(),
+                Err(_) => tok.encode(&text)?,
+            };
+            ensure!(!prompt.is_empty(), "qwen4exp prompt is empty");
+            if let RunMode::Serve(addr) = mode {
+                let mut opts = cpu_options(&args, addr, "burn-vllm-qwen4exp");
+                opts.ctx = model.max_ctx();
+                opts.base.stop = stop;
+                return server::serve_cpu(
+                    CpuAdapter {
+                        model: std::sync::Mutex::new(model),
+                        new_state: |m: &std::sync::Mutex<qwen4_gpu::Model>| {
+                            m.lock().unwrap().new_state()
+                        },
+                        prefill: |m, st, chunk| m.lock().unwrap().forward(st, chunk),
+                        decode: |m, st, token| m.lock().unwrap().forward(st, &[token]),
+                    },
+                    tok,
+                    opts,
+                );
+            }
+            let mut st = model.new_state();
+            let prefill_started = Instant::now();
+            let mut sampler = sampler::Sampler::new(args.sampling());
+            let greedy = sampler.mode() == sampler::SamplingMode::Greedy
+                && std::env::var_os("QWEN4_NO_GPU_ARGMAX").is_none();
+            let mut generated = 0usize;
+            let prefill_secs;
+            let decode_started;
+            if greedy {
+                // GPU-side argmax: only the 4-byte token ID is read back per forward,
+                // not the full-vocabulary logits.
+                let mut next = 0u32;
+                for chunk in prompt.chunks(args.chunk.max(1)) {
+                    next = model.forward_greedy(&mut st, chunk)?;
+                }
+                prefill_secs = prefill_started.elapsed().as_secs_f64();
+                decode_started = Instant::now();
+                for _ in 0..args.n {
+                    if stop.contains(&next) {
+                        eprintln!("qwen4exp: stop token {next} after {generated} tokens");
+                        break;
+                    }
+                    print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+                    std::io::stdout().flush().ok();
+                    generated += 1;
+                    if generated < args.n {
+                        next = model.forward_greedy(&mut st, &[next])?;
+                    }
+                }
+            } else {
+                let mut logits = Vec::new();
+                for chunk in prompt.chunks(args.chunk.max(1)) {
+                    logits = model.forward(&mut st, chunk)?;
+                }
+                prefill_secs = prefill_started.elapsed().as_secs_f64();
+                decode_started = Instant::now();
+                for _ in 0..args.n {
+                    let next = sampler.sample(&logits);
+                    if stop.contains(&next) {
+                        eprintln!("qwen4exp: stop token {next} after {generated} tokens");
+                        break;
+                    }
+                    print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+                    std::io::stdout().flush().ok();
+                    generated += 1;
+                    if generated < args.n {
+                        logits = model.forward(&mut st, &[next])?;
+                    }
+                }
+            }
+            println!();
+            let decode_secs = decode_started.elapsed().as_secs_f64();
+            eprintln!(
+                "qwen4exp prefill: {} tok in {prefill_secs:.2}s ({:.2} tok/s) | decode: {generated} tok in {decode_secs:.2}s ({:.2} tok/s)",
+                prompt.len(),
+                prompt.len() as f64 / prefill_secs.max(1e-6),
+                generated as f64 / decode_secs.max(1e-6)
+            );
+            return Ok(());
+        }
         let kv_quant = args.parse_kv_quant()?;
         // The loader reserves MTP capacity from the requested value; only the loaded model can
         // tell us whether the head exists, so decoding uses the clamped `spec_k` below.
@@ -1347,7 +1497,6 @@ mod tests {
             "olala",
             "hy_v4_flash",
             "inkling2_loop",
-            "qwen4exp",
             "bienenelfe1",
             "kolibri1",
             "qwen35",

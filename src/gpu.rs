@@ -24,7 +24,7 @@ pub struct Buf {
 }
 
 impl Buf {
-    fn arg(&self) -> BufferArg {
+    pub(crate) fn arg(&self) -> BufferArg {
         unsafe { BufferArg::from_raw_parts(self.h.clone(), self.len) }
     }
 
@@ -70,11 +70,12 @@ impl PendingU32<'_> {
 }
 
 /// Split a 1-D cube count over (x, y) to respect per-dimension grid limits.
-fn fold(n: u32) -> (u32, u32) {
+pub(crate) fn fold(n: u32) -> (u32, u32) {
     if n <= MAX_GRID {
         (n.max(1), 1)
     } else {
-        (MAX_GRID, n.div_ceil(MAX_GRID))
+        let y = n.div_ceil(MAX_GRID);
+        (n.div_ceil(y), y)
     }
 }
 
@@ -297,6 +298,44 @@ impl Gpu {
                 accumulate,
             );
         }
+    }
+
+    /// Token-independent projection: every row uses the single-token kernel template.
+    /// This keeps one-shot and chunked prefill numerically identical.
+    pub fn linear_independent(&self, w: &QWeight, x: &Buf, m: usize) -> Buf {
+        assert!(m > 0 && w.n > 0 && w.k > 0 && x.len >= m * w.k);
+        let out = self.alloc(m * w.n);
+        let (threads, rows) = self.rows_cube();
+        let rpp = if matches!(w.fmt, 1 | 2 | 11 | 12) && w.n >= 512 {
+            4usize
+        } else if matches!(w.fmt, 3 | 6) && w.n >= 512 {
+            4usize
+        } else if matches!(w.fmt, 4 | 7 | 8 | 9 | 10) && w.n >= 512 {
+            2usize
+        } else {
+            1usize
+        };
+        let (gx, gy) = fold((w.n as u32).div_ceil(rows * rpp as u32));
+        unsafe {
+            kernels::qmatmul::launch_unchecked(
+                &self.client,
+                CubeCount::Static(gx, gy, m as u32),
+                CubeDim::new_1d(threads),
+                w.w0.arg(),
+                w.w0.argv(),
+                w.w1.arg(),
+                x.argv(),
+                out.arg(),
+                w.n as u32,
+                w.k as u32,
+                m as u32,
+                w.fmt,
+                1usize,
+                rpp,
+                false,
+            );
+        }
+        out
     }
 
     /// Fused `silu(x @ gate^T) * (x @ up^T)` for small M; falls back to GEMM for large M.
@@ -1550,6 +1589,13 @@ impl Gpu {
             );
         }
     }
+    /// Last `len` f32 elements of `src` (cropping to the final token).
+    pub fn copy_tail(&self, src: &Buf, offset: usize, len: usize) -> Buf {
+        let out = self.alloc(len);
+        self.copy_f32(&out, src, offset, len);
+        out
+    }
+
     pub fn sync(&self) {
         futures_lite::future::block_on(self.client.sync()).expect("device sync");
     }
@@ -1558,6 +1604,20 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_grids_stay_within_launch_limits() {
+        for n in [0, 1, 65_535, 65_536, 65_537, 131_070, 131_071] {
+            let (x, y) = fold(n);
+            assert!((1..=MAX_GRID).contains(&x), "n={n}: x={x}");
+            assert!((1..=MAX_GRID).contains(&y), "n={n}: y={y}");
+            let launched = x as u64 * y as u64;
+            assert!(launched >= n.max(1) as u64, "n={n}: launched={launched}");
+            assert!(launched < n.max(1) as u64 + x as u64);
+        }
+        assert_eq!(fold(65_536), (32_768, 2));
+        assert_eq!(fold(65_537), (32_769, 2));
+    }
 
     #[test]
     fn contiguous_attention_split_plan() {

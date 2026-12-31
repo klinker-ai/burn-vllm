@@ -22,7 +22,10 @@ pub use exl3::{
     Codebook, Exl3Tensor, decode_codeword, dequantize_linear, reconstruct_inner, tile_codeword,
     tile_row_major_index,
 };
-pub use formats::{FORMATS, FormatCaps, FormatKind, FormatSpec, GpuPath, IqCodebook, spec};
+pub use formats::{
+    ActivationDot, FORMATS, FormatCaps, FormatKind, FormatSpec, GpuPath, IqCodebook,
+    activation_dot, spec,
+};
 pub use ggml::{BlockLayout, GgmlType, dequant, dequant_to_vec, ksign, q3k_scale};
 pub use gguf::{Gguf, SplitNotice, TensorInfo, TensorSession, Value};
 pub use models::{
