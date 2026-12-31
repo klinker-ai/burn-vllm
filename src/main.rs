@@ -1229,10 +1229,21 @@ fn main() -> Result<()> {
                     CpuAdapter {
                         model: std::sync::Mutex::new(model),
                         new_state: |m: &std::sync::Mutex<qwen4_gpu::Model>| {
-                            m.lock().unwrap().new_state()
+                            // The guard only lends &Model (every forward takes &self), so a
+                            // poisoned lock does not imply a corrupted model; panicking here
+                            // would fail every later request, not just the one that panicked.
+                            m.lock().unwrap_or_else(|e| e.into_inner()).new_state()
                         },
-                        prefill: |m, st, chunk| m.lock().unwrap().forward(st, chunk),
-                        decode: |m, st, token| m.lock().unwrap().forward(st, &[token]),
+                        prefill: |m, st, chunk| {
+                            m.lock()
+                                .map_err(|_| anyhow::anyhow!("qwen4exp model lock poisoned"))?
+                                .forward(st, chunk)
+                        },
+                        decode: |m, st, token| {
+                            m.lock()
+                                .map_err(|_| anyhow::anyhow!("qwen4exp model lock poisoned"))?
+                                .forward(st, &[token])
+                        },
                     },
                     tok,
                     opts,

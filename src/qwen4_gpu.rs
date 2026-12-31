@@ -252,7 +252,11 @@ fn f32_buf(gpu: &Gpu, g: &Gguf, name: &str, n: usize) -> Result<Buf> {
 }
 
 fn dequant_row(g: &Gguf, info: &TensorInfo, row: usize, width: usize) -> Result<Vec<f32>> {
-    ensure!(info.dims.len() == 2 && info.dims[0] as usize == width);
+    ensure!(
+        info.dims.len() == 2 && info.dims[0] as usize == width,
+        "{}: expected {width}-wide rows",
+        info.name
+    );
     ensure!(
         row < info.dims[1] as usize,
         "{} row {row} out of range",
@@ -307,7 +311,12 @@ impl Model {
             cfg.n_mtp == 0,
             "qwen4exp MTP blocks are not supported by this runner"
         );
-        ensure!(cfg.n_expert_used <= kernels::MOE_MAXM);
+        ensure!(
+            cfg.n_expert_used <= kernels::MOE_MAXM,
+            "qwen4exp top-k {} exceeds the kernel limit {}",
+            cfg.n_expert_used,
+            kernels::MOE_MAXM
+        );
         ensure!(
             cfg.head_dim_k == 256 && cfg.head_dim_v == 256,
             "qwen4exp GPU attention requires 256-wide K/V heads"
@@ -742,7 +751,8 @@ impl Model {
         let mut n_eff = t;
         for l in 0..cfg.n_layers {
             if cfg.is_ple(l) {
-                res = self.ple_layer(l, st, &res, ple_emb.as_ref().unwrap(), n_eff)?;
+                let emb = ple_emb.as_ref().expect("PLE layer implies PLE embeddings");
+                res = self.ple_layer(l, st, &res, emb, n_eff)?;
             }
             let (mixed, inj) = self.hc_mix(l, true, &res, n_eff, trace.as_deref_mut(), "");
             record(&mut trace, &self.gpu, format!("hc_mixed-{l}"), &mixed);
@@ -1567,6 +1577,11 @@ impl Model {
         ensure!(
             w0.len() == w0_len,
             "{}: packed expert size mismatch",
+            info.name
+        );
+        ensure!(
+            w1.len() == w1_len,
+            "{}: packed expert scale size mismatch",
             info.name
         );
         if let Some(prof) = prof.as_mut() {
