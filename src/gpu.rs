@@ -25,6 +25,8 @@ pub struct Buf {
 
 impl Buf {
     pub(crate) fn arg(&self) -> BufferArg {
+        // SAFETY: the handle is a live device allocation and `len` is its 4-byte
+        // element count, so the raw parts stay valid for the buffer's lifetime.
         unsafe { BufferArg::from_raw_parts(self.h.clone(), self.len) }
     }
 
@@ -316,6 +318,11 @@ impl Gpu {
             1usize
         };
         let (gx, gy) = fold((w.n as u32).div_ceil(rows * rpp as u32));
+        // SAFETY: the assert above guarantees m, w.n, w.k > 0 and x.len >= m*w.k;
+        // `out` is alloc(m*w.n), grid z = m gives each token its own slice and the
+        // folded (gx, gy) covers all output rows within the grid limits; qmatmul
+        // guards row0 < w.n and clamps x rows past m, and w0/w1 lengths come from
+        // repack() for w.fmt at load.
         unsafe {
             kernels::qmatmul::launch_unchecked(
                 &self.client,

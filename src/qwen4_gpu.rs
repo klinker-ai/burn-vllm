@@ -722,6 +722,9 @@ impl Model {
         };
         let total = t * hc_dim;
         let mut res = self.gpu.alloc(total);
+        // SAFETY: `emb` holds t*hidden f32 and `res` is alloc(total) with total = t*hc_dim;
+        // the kernel guards i < total and reads emb[r*hidden + i%hidden] with r < t, so all
+        // accesses stay in bounds; grid(total) covers every element within the grid limits.
         unsafe {
             kernels::q4_hc_init::launch_unchecked(
                 &self.gpu.client,
@@ -765,6 +768,9 @@ impl Model {
                 n_eff = 1;
             }
             let total = n_eff * hc_dim;
+            // SAFETY: `res` (inout, total = n_eff*hc_dim), `attn` (n_eff*hidden) and `inj`
+            // (n_eff*hc) are sized as allocated above; the kernel guards i < total and its
+            // block_out[r*hidden + d] / inject[r*hc + s] reads stay within those lengths.
             unsafe {
                 kernels::q4_hc_combine::launch_unchecked(
                     &self.gpu.client,
@@ -785,6 +791,9 @@ impl Model {
             prof.tick(&self.gpu, PROF_MIXER);
             let ffn = self.ffn(l, &mixed, n_eff, trace.as_deref_mut(), prof)?;
             record(&mut trace, &self.gpu, format!("ffn_out-{l}"), &ffn);
+            // SAFETY: `res` (total = n_eff*hc_dim), `ffn` (n_eff*hidden) and `inj` (n_eff*hc)
+            // match the kernel's guarded i < total accesses (block_out[r*hidden + d],
+            // inject[r*hc + s]); grid(total) covers all elements.
             unsafe {
                 kernels::q4_hc_combine::launch_unchecked(
                     &self.gpu.client,
@@ -814,6 +823,9 @@ impl Model {
         }
         let rounded = gpu.alloc(total);
         match activation {
+            // SAFETY: `x` has at least total = m*k elements (callers pass exact-size buffers;
+            // `linear_independent` asserts the same for the dot) and `rounded` is alloc(total);
+            // the kernel guards i < n = total; grid(total) covers all elements.
             ActivationDot::Bf16 => unsafe {
                 kernels::q4_bf16_round::launch_unchecked(
                     &gpu.client,
@@ -826,6 +838,9 @@ impl Model {
             },
             ActivationDot::Q8K => {
                 assert!(total % 256 == 0);
+                // SAFETY: the assert above fixes total % 256 == 0; `x` and `rounded` both hold total
+                // elements and the kernel guards block < blocks = total/256, each cube touching only
+                // its own 256-element block; cubes(total/256) with 256 threads covers all blocks.
                 unsafe {
                     kernels::q4_q8k_round::launch_unchecked(
                         &gpu.client,
@@ -839,6 +854,9 @@ impl Model {
             }
             ActivationDot::Q8_0 => {
                 assert!(total % 32 == 0);
+                // SAFETY: the assert above fixes total % 32 == 0; `x` and `rounded` both hold total
+                // elements and the kernel guards block < blocks = total/32, each cube touching only
+                // its own 32-element block; cubes(total/32) with 32 threads covers all blocks.
                 unsafe {
                     kernels::q4_q80_round::launch_unchecked(
                         &gpu.client,
@@ -866,6 +884,9 @@ impl Model {
         let cfg = &self.cfg;
         let gpu = &self.gpu;
         let xn = gpu.alloc(cfg.hc_dim());
+        // SAFETY: `res` and `xn` hold hc_dim = hc*hidden elements and `out_hc_norm` holds
+        // hc_dim weights; the kernel guards idx < total = hc (one cube per group, row 0)
+        // and reads x[base + i] / w[group*hidden + i] with base + i < hc_dim; cubes(hc).
         unsafe {
             kernels::q4_grouped_norm::launch_unchecked(
                 &gpu.client,
@@ -882,6 +903,9 @@ impl Model {
         }
         let down = self.linear(gpu, &self.out_hc_down, &xn, 1);
         let lo = gpu.alloc(cfg.hc_low_rank);
+        // SAFETY: `down` is the m = 1 linear output (out_hc_down.n = hc_low_rank,
+        // shape-checked at load) and `lo` is alloc(hc_low_rank); the kernel guards
+        // i < n = hc_low_rank and grid(n) covers all elements.
         unsafe {
             kernels::q4_silu::launch_unchecked(
                 &gpu.client,
@@ -895,6 +919,9 @@ impl Model {
         }
         let gate = self.linear(gpu, &self.out_hc_up, &lo, 1);
         let mixed = gpu.alloc(cfg.hidden);
+        // SAFETY: `xn` holds hc_dim elements, `gate` is the m = 1 linear output with
+        // out_hc_up.n = hc*hidden (shape-checked at load) and `mixed` is alloc(hidden);
+        // the kernel guards i < total = hidden (r = 0) and reads xn/gate[base + s*hidden] < hc_dim.
         unsafe {
             kernels::q4_hc_gate_mix::launch_unchecked(
                 &gpu.client,
@@ -1011,6 +1038,9 @@ impl Model {
         let layer = &self.layers[l];
         let hc = if attn { &layer.hc_attn } else { &layer.hc_ffn };
         let xn = gpu.alloc(n * cfg.hc_dim());
+        // SAFETY: `res`/`xn` hold n*hc_dim elements and `hc.norm` holds hc_dim weights;
+        // the kernel guards idx < total = n*hc and reads x[(row*hc + group)*hidden + i] < n*hc_dim
+        // and w[group*hidden + i] < hc_dim; cubes(n*hc) covers all (row, group) pairs.
         unsafe {
             kernels::q4_grouped_norm::launch_unchecked(
                 &gpu.client,
@@ -1030,6 +1060,10 @@ impl Model {
         let lo = gpu.alloc(n * cfg.hc_low_rank);
         let inj = gpu.alloc(n * cfg.hc);
         let down_total = n * (cfg.hc_low_rank + cfg.hc);
+        // SAFETY: `down` is the linear output with n*(hc_low_rank + hc) elements
+        // (down_inject.n, shape-checked at load), `lo` is alloc(n*hc_low_rank) and `inj` is
+        // alloc(n*hc); the kernel guards i < down_total and writes lo[r*lr + c] /
+        // inject[r*hc + c - lr] in bounds.
         unsafe {
             kernels::q4_hc_down_split::launch_unchecked(
                 &gpu.client,
@@ -1048,6 +1082,9 @@ impl Model {
         record(&mut trace, gpu, format!("hc_gate-{l}{occ}"), &gate);
         let mixed = gpu.alloc(n * cfg.hidden);
         let total = n * cfg.hidden;
+        // SAFETY: `xn` and `gate` hold n*hc_dim elements (hc.up.n = hc*hidden, shape-checked
+        // at load) and `mixed` is alloc(n*hidden); the kernel guards i < total = n*hidden
+        // with r < n and reads xn/gate[base + s*hidden] < n*hc_dim; grid(total) covers all.
         unsafe {
             kernels::q4_hc_gate_mix::launch_unchecked(
                 &gpu.client,
@@ -1077,6 +1114,10 @@ impl Model {
             (&key, &ple.norm_key, &key_n),
             (x, &ple.norm_query, &query_n),
         ] {
+            // SAFETY: `key` (n*hc_dim elements, ple.key.n = hc*hidden, shape-checked at load),
+            // `norm_key` (hc_dim) and `key_n` (alloc(n*hc_dim)) match the kernel's guarded
+            // idx < total = n*hc accesses: x[(row*hc + group)*hidden + i] < n*hc_dim,
+            // w[group*hidden + i] < hc_dim.
             unsafe {
                 kernels::q4_grouped_norm::launch_unchecked(
                     &gpu.client,
@@ -1093,6 +1134,10 @@ impl Model {
             }
         }
         let gated = gpu.alloc(n * cfg.hc_dim());
+        // SAFETY: `key_n`/`query_n` hold n*hc_dim, `value` holds n*hidden (ple.value.n =
+        // hidden, shape-checked at load) and `gated` is alloc(n*hc_dim); the kernel guards
+        // idx < total = n*hc and reads key_n/query_n[base + i] < n*hc_dim and
+        // value[r*hidden + i] < n*hidden.
         unsafe {
             kernels::q4_ple_gate::launch_unchecked(
                 &gpu.client,
@@ -1108,6 +1153,9 @@ impl Model {
             );
         }
         let normalized = gpu.alloc(n * cfg.hc_dim());
+        // SAFETY: `gated`/`normalized` hold n*hc_dim elements and `norm_conv` holds hc_dim
+        // weights; the kernel guards idx < total = n*hc and reads
+        // x[(row*hc + group)*hidden + i] < n*hc_dim and w[group*hidden + i] < hc_dim.
         unsafe {
             kernels::q4_grouped_norm::launch_unchecked(
                 &gpu.client,
@@ -1125,6 +1173,10 @@ impl Model {
         let out = gpu.alloc(n * cfg.hc_dim());
         gpu.copy_f32(&out, x, 0, n * cfg.hc_dim());
         let state = st.layers[l].ple_state.as_ref().expect("PLE state");
+        // SAFETY: `out`/`gated`/`normalized` hold n*hc_dim, `ple.conv` holds kern*hc_dim and
+        // `state` holds hist_rows*hc_dim with hist_rows = (kern - 1)*ple_ngram; the kernel
+        // guards ch < c = hc_dim and every index (ti*c + ch, idx*c + ch, ch*kn + kw) stays
+        // within those lengths; grid(hc_dim) covers all channels.
         unsafe {
             kernels::q4_ple_conv::launch_unchecked(
                 &gpu.client,
@@ -1164,6 +1216,10 @@ impl Model {
         let z = gpu.alloc(n * vd);
         let layer_state = &mut st.layers[l];
         let conv_state = layer_state.conv_state.as_ref().expect("GDN conv state");
+        // SAFETY: `qkvz` holds n*qkvz_width (qkvz.n, shape-checked at load), `conv` is
+        // alloc(n*qkv_width), `z` is alloc(n*vd), `conv_state` holds (kern - 1)*conv_dim and
+        // `attn.conv` holds kern*conv_dim (conv_dim >= qkv_width from the config); the kernel
+        // guards ch < qkvz_width and all ti/lag indexes stay within those lengths.
         unsafe {
             kernels::q4_gdn_conv_split::launch_unchecked(
                 &gpu.client,
@@ -1184,6 +1240,10 @@ impl Model {
         }
         let out = gpu.alloc(n * vd);
         let ssm_state = layer_state.ssm_state.as_ref().expect("GDN state");
+        // SAFETY: one cube per value head (grid x = nv) with dk = ssm_state threads (<= 256
+        // and plane-aligned, checked at load); `conv` (n*(2*kd + vd)), `ba` (n*2*nv),
+        // `z`/`out` (n*vd), `ssm_a`/`dt_bias` (nv), `norm` (dk) and `state` (nv*dk*dk) bound
+        // every kernel index; comptime dk is the per-head width, runtime kd = nk*dk.
         unsafe {
             kernels::q4_gdn_recurrent::launch_unchecked(
                 &gpu.client,
@@ -1225,6 +1285,10 @@ impl Model {
         let q = gpu.alloc(n * nh * hd);
         let gate = gpu.alloc(n * nh * hd);
         let k = gpu.alloc(n * kv_dim);
+        // SAFETY: grid is (nh + nkv, n) cubes of hd = 256 threads (head_dim_k == 256 checked
+        // at load); `qg` (n*nh*2*hd), `kp` (n*kv_dim), `q_norm`/`k_norm` (hd), `q`/`gate`
+        // (n*nh*hd) and `k` (n*kv_dim) bound every access for head < nh + nkv, t < n;
+        // rope_dim <= hd is checked at load.
         unsafe {
             kernels::q4_full_norm::launch_unchecked(
                 &gpu.client,
@@ -1257,6 +1321,9 @@ impl Model {
         let layer_state = &mut st.layers[l];
         let k_cache = layer_state.k_cache.as_ref().expect("K cache");
         let v_cache = layer_state.v_cache.as_ref().expect("V cache");
+        // SAFETY: `k`/`vp` hold n*kv_dim and the caches hold max_ctx*kv_dim; the kernel
+        // guards i < t*width and pos = pos0 + ti < max_ctx (the caller also ensures
+        // pos0 + n <= max_ctx); grid(n*kv_dim) covers all elements.
         unsafe {
             kernels::q4_store_kv::launch_unchecked(
                 &gpu.client,
@@ -1276,6 +1343,10 @@ impl Model {
         let scores = gpu.alloc(n * nh * nkeys);
         let maxima = gpu.alloc(n * nh);
         let out = gpu.alloc(n * nh * hd);
+        // SAFETY: `q`/`gate`/`out` hold n*nh*hd, the caches hold max_ctx*kv_dim, `mask` holds
+        // n*max_ctx, `scores` holds n*nh*nkeys (nkeys = pos0 + n) and `maxima` holds n*nh;
+        // both kernels guard their logical count (n*nh) and the key loop p < nkeys <= max_ctx
+        // bounds every cache/mask/scores access; hd = 256 matches the comptime parameter.
         unsafe {
             kernels::q4_attention_scores::launch_unchecked(
                 &gpu.client,
@@ -1339,6 +1410,10 @@ impl Model {
         let n_pool = n_kv.div_ceil(ratio);
         let mask = gpu.alloc(n * self.max_ctx);
         let idx_keys = st.layers[l].idx_keys.as_ref().expect("indexer key cache");
+        // SAFETY: `ik` holds n*dim (idx_k.n = indexer_head_dim, shape-checked at load) and
+        // `idx_keys` holds max_ctx*dim; the kernel guards i < t*width, and
+        // dst[(pos0 + ti)*dim + d] stays below max_ctx*dim because the caller ensures
+        // pos0 + n <= max_ctx (this kernel has no max_ctx guard of its own).
         unsafe {
             kernels::q4_store_rows::launch_unchecked(
                 &gpu.client,
@@ -1352,6 +1427,10 @@ impl Model {
             );
         }
         let pooled = gpu.alloc(n_pool * dim);
+        // SAFETY: `idx_keys` holds max_ctx*dim, `idx_k_norm` holds dim and `pooled` is
+        // alloc(n_pool*dim); the kernel guards p < n_pool (from n_kv = pos0 + n <= max_ctx)
+        // and reads idx_keys[c*dim + d] with c < n_kv; cubes(n_pool) uses dim threads
+        // (indexer_head_dim <= 256 and plane-aligned, checked at load).
         unsafe {
             kernels::q4_qsa_pool::launch_unchecked(
                 &gpu.client,
@@ -1369,6 +1448,9 @@ impl Model {
             );
         }
         let q = gpu.alloc(n * n_idx * dim);
+        // SAFETY: `iq` holds n*n_idx*dim (idx_q.n, shape-checked at load), `idx_q_norm` holds
+        // dim and `q` is alloc(n*n_idx*dim); the kernel guards h < total = n*n_idx and
+        // base = h*dim bounds every read/write; cubes(n*n_idx) uses dim threads.
         unsafe {
             kernels::q4_qsa_query::launch_unchecked(
                 &gpu.client,
@@ -1387,6 +1469,9 @@ impl Model {
             );
         }
         let scores = gpu.alloc(n * n_pool);
+        // SAFETY: `q` holds n*n_idx*dim, `pooled` holds n_pool*dim and `scores` is
+        // alloc(n*n_pool); the kernel guards idx < total = n*n_pool and its dot loops stay
+        // within dim and p < nv <= n_pool; cubes(n*n_pool) uses dim threads.
         unsafe {
             kernels::q4_qsa_scores::launch_unchecked(
                 &gpu.client,
@@ -1405,6 +1490,10 @@ impl Model {
             );
         }
         let top_pool = (cfg.indexer_top_k / ratio).min(n_pool);
+        // SAFETY: `scores` holds n*n_pool and `mask` is alloc(n*max_ctx); the kernel guards
+        // ti < total = n and thread 0 writes mask[ti*max_ctx + p] only for
+        // p <= pos0 + ti < max_ctx (caller ensure) and touches scores[ti*n_pool + p] with
+        // p < n_pool; cubes(n) covers all tokens.
         unsafe {
             kernels::q4_qsa_sel::launch_unchecked(
                 &gpu.client,
@@ -1521,6 +1610,9 @@ impl Model {
         let hidden = cfg.hidden;
         let logits = if ffn.router.fmt == fmt::F32 {
             let out = gpu.alloc(n * ne);
+            // SAFETY: `router.w0` holds ne*hidden u32 words (F32 weights, shape-checked at load),
+            // `x` holds n*hidden and `out` is alloc(n*ne); the kernel guards i < total = n*ne and
+            // reads w[expert*hidden + k] / x[token*hidden + k] with expert < ne, token < n, k < hidden.
             unsafe {
                 kernels::q4_router_f32::launch_unchecked(
                     &gpu.client,
@@ -1606,6 +1698,9 @@ impl Model {
             1,
         );
         let out = gpu.alloc(n * hidden);
+        // SAFETY: `y` holds n*topk*hidden, `wts` holds n*topk and `out` is alloc(n*hidden);
+        // the kernel guards i < t*hidden = n*hidden and reads y[(r*topk + k)*hidden + c] /
+        // wts[r*topk + k] with r < n, k < topk; grid(n*hidden) covers all elements.
         unsafe {
             kernels::q4_combine_topk::launch_unchecked(
                 &gpu.client,
@@ -1627,6 +1722,10 @@ impl Model {
         let sh_act = gpu.swiglu(&sh_g, &sh_u, n * shared_inter);
         let sh_d = self.linear(gpu, &ffn.shared_down, &sh_act, n);
         let sh_scale = gpu.alloc(n);
+        // SAFETY: `shared_gate_inp` holds hidden, `x`/`sh_d` hold n*hidden and `sh_scale` is
+        // alloc(n); q4_sigmoid_vec guards r < rows = n with dot indexes j < hidden, and
+        // q4_scale_rows guards i < rows*cols = n*hidden with scale[i/cols] < n; the grids
+        // cubes(n) / grid(n*hidden) cover all work.
         unsafe {
             kernels::q4_sigmoid_vec::launch_unchecked(
                 &gpu.client,
@@ -1684,6 +1783,8 @@ fn activation_selftest(gpu: &Gpu) -> Result<()> {
     }
     let input = gpu.upload_f32(&values);
     let q8k = gpu.alloc(values.len());
+    // SAFETY: `input` and `q8k` both hold 512 f32; blocks = 2 with cubes(2) x 256 threads
+    // and the kernel guards block < 2, each cube touching only its own 256-element block.
     unsafe {
         kernels::q4_q8k_round::launch_unchecked(
             &gpu.client,
@@ -1710,6 +1811,9 @@ fn activation_selftest(gpu: &Gpu) -> Result<()> {
     }
 
     let q80 = gpu.alloc(values.len());
+    // SAFETY: `input` and `q80` both hold 512 f32; blocks = 16 with cubes(16) x 32
+    // threads and the kernel guards block < 16, each cube touching its own 32-element
+    // block.
     unsafe {
         kernels::q4_q80_round::launch_unchecked(
             &gpu.client,
@@ -1748,6 +1852,9 @@ fn launch_boundary_selftest(gpu: &Gpu) -> Result<()> {
     input_values[total..].fill(1.0);
     let input = gpu.upload_f32(&input_values);
     let output = gpu.upload_f32(&vec![SENTINEL; total + 32]);
+    // SAFETY: `input`/`output` hold BLOCKS*32 + 32 elements; the kernel guards
+    // block < BLOCKS = 65_537, so the 32 trailing sentinel elements are never touched
+    // (this launch is the negative control); cubes(BLOCKS) folds within the grid limits.
     unsafe {
         kernels::q4_q80_round::launch_unchecked(
             &gpu.client,
@@ -1775,6 +1882,9 @@ fn launch_boundary_selftest(gpu: &Gpu) -> Result<()> {
     let q = gpu.zeros(dim);
     let pooled = gpu.zeros(n_pool * dim);
     let scores = gpu.upload_f32(&vec![SENTINEL; BLOCKS + 32]);
+    // SAFETY: `q` holds 32, `pooled` holds BLOCKS*32 and `scores` holds BLOCKS + 32; the
+    // kernel guards idx < total = BLOCKS and with pos0 = 0, ratio = 4 no q/pooled reads
+    // occur (nv = 0), so only scores[idx] < BLOCKS is written and the sentinels survive.
     unsafe {
         kernels::q4_qsa_scores::launch_unchecked(
             &gpu.client,
@@ -1828,6 +1938,9 @@ fn f16_selftest(gpu: &Gpu) -> Result<()> {
     let input = gpu.upload_f32(&values);
     let keys = gpu.zeros(values.len());
     let values_out = gpu.zeros(values.len());
+    // SAFETY: `input` (used as both k and v) and `keys`/`values_out` all hold 14 f32;
+    // with t = 1, width = 14, pos0 = 0, max_ctx = 1 the kernel guards i < t*width = 14
+    // and pos < max_ctx, so every access is in bounds; grid(14) covers all elements.
     unsafe {
         kernels::q4_store_kv::launch_unchecked(
             &gpu.client,
