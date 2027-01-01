@@ -13,6 +13,7 @@ default = ["cuda", "wgpu"]
 cubecl = ["dep:burn-cubecl", "dep:burn-backend", "dep:burn-std"]
 cpu = ["cubecl", "burn-cubecl/cpu"]
 cuda = ["cubecl", "burn-cubecl/cuda"]
+hip = ["cubecl", "burn-cubecl/hip"]
 wgpu = ["cubecl", "burn-cubecl/wgpu", "burn-cubecl/vulkan"]
 
 [dependencies]
