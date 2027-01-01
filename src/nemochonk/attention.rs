@@ -112,14 +112,35 @@ impl AttnProj {
                     });
                 }
                 PackedMode::Exact => {
-                    crate::core::stage("attn.matvec", || {
-                        crate::core::for_each_row_mut(out, |r, o| {
-                            *o = gdp::with_scratch(p.cols(), |scratch| {
-                                p.dequant_row(r, scratch);
-                                dot(scratch, x)
+                    if exact_decode_rows4() && p.cols() % 256 == 0 {
+                        crate::core::stage("attn.matvec", || {
+                            crate::core::for_each_chunk_mut(out, 4, |g, chunk| {
+                                let r0 = g * 4;
+                                #[cfg(target_arch = "aarch64")]
+                                {
+                                    if let Ok(arr) = <&mut [f32; 4]>::try_from(&mut *chunk) {
+                                        gdp::rows4_exact_dot_x(p, r0, x, arr);
+                                        return;
+                                    }
+                                }
+                                for (i, o) in chunk.iter_mut().enumerate() {
+                                    *o = gdp::with_scratch(p.cols(), |scratch| {
+                                        p.dequant_row(r0 + i, scratch);
+                                        dot(scratch, x)
+                                    });
+                                }
                             });
                         });
-                    });
+                    } else {
+                        crate::core::stage("attn.matvec", || {
+                            crate::core::for_each_row_mut(out, |r, o| {
+                                *o = gdp::with_scratch(p.cols(), |scratch| {
+                                    p.dequant_row(r, scratch);
+                                    dot(scratch, x)
+                                });
+                            });
+                        });
+                    }
                 }
             },
         }
@@ -587,6 +608,26 @@ fn exact_rows4() -> bool {
     }
 }
 
+/// The row-lane vector exact dot for the packed-exact attention decode
+/// projections is the default; NEMO_ATTN_DECODE_ROWS4=0/off keeps the scalar
+/// per-row arm.
+fn exact_decode_rows4() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("NEMO_ATTN_DECODE_ROWS4").as_deref(),
+                Ok("0") | Ok("off")
+            )
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     for (&x, &y) in a.iter().zip(b) {
@@ -660,6 +701,74 @@ mod tests {
                 let want = dot(&scratch, xs_arr[t]);
                 assert_eq!(out[r][t].to_bits(), want.to_bits(), "row={r} t={t}");
             }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn exact_decode_rows4_dot_bit_identical_to_scalar() {
+        // 300 columns exercises the sub-256 tail chunk; 8 rows is two groups.
+        let (rows, cols) = (8usize, 300usize);
+        let w = sample(rows * cols, 11);
+        let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p = PackedW::new(
+            crate::quant::GgmlType::F32,
+            bytes,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        check_exact_decode_rows4(&p, cols);
+
+        // Q5_K exercises the quantized dequant chunk path (512 = 2 blocks).
+        let (rows, cols) = (8usize, 512usize);
+        let mut s = 0x9E37_79B9u64;
+        let mut byte = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        };
+        let mut data = vec![0u8; rows * 2 * 176];
+        for r in 0..rows {
+            for c in 0..2 {
+                let b = r * 2 * 176 + c * 176;
+                let (d, dmin) = if c == 0 {
+                    (1.5f32, 0.25f32)
+                } else {
+                    (-0.75, 0.5)
+                };
+                data[b..b + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                data[b + 2..b + 4].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+                for i in 4..176 {
+                    data[b + i] = byte();
+                }
+            }
+        }
+        let p = PackedW::new(
+            crate::quant::GgmlType::Q5K,
+            data,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        check_exact_decode_rows4(&p, cols);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn check_exact_decode_rows4(p: &PackedW, cols: usize) {
+        let x = sample(cols, 31);
+        let rows = p.rows();
+        let mut out = vec![0.0f32; rows];
+        for g in 0..rows / 4 {
+            let arr: &mut [f32; 4] = (&mut out[g * 4..g * 4 + 4]).try_into().unwrap();
+            gdp::rows4_exact_dot_x(p, g * 4, &x, arr);
+        }
+        let mut scratch = vec![0.0f32; cols];
+        for r in 0..rows {
+            p.dequant_row(r, &mut scratch);
+            let want = dot(&scratch, &x);
+            assert_eq!(out[r].to_bits(), want.to_bits(), "row={r}");
         }
     }
 

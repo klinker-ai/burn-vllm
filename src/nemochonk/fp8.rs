@@ -74,8 +74,10 @@ fn check_scales(qscale: &[f32]) -> Result<()> {
 
 /// Whole-slice UE8M0 test, same predicate as [`is_ue8m0_scale`]. `false`
 /// sends the caller down the scalar loop that reports the first bad scale.
-/// The scan runs on every matvec call, so it is SIMD over the raw bits with a
-/// scalar tail; the predicate only inspects sign, exponent and mantissa.
+/// The scan runs on the direct pub entry points (indexer, MTP, tests); the
+/// `Fp8Proj` hot path skips it (see [`check_shapes`]), so it stays SIMD over
+/// the raw bits with a scalar tail. The predicate only inspects sign,
+/// exponent and mantissa.
 fn scales_all_ue8m0(qscale: &[f32]) -> bool {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64.
@@ -164,6 +166,16 @@ fn scalar_tail_ue8m0(qscale: &[f32]) -> bool {
 }
 
 fn check_matrix(w_bf16: &[u16], qscale: &[f32], rows: usize, cols: usize) -> Result<()> {
+    check_shapes(w_bf16, qscale, rows, cols)?;
+    check_scales(qscale)
+}
+
+/// Shape check without the scale scan, for the `Fp8Proj` hot path. Its scales
+/// are unit by construction at load and no production path mutates them, so
+/// re-scanning every block scale on every call bought nothing: it ran
+/// single-threaded on the calling thread with the pool parked and cost ~8% of
+/// decode wall. The pub entry points keep the full [`check_matrix`] contract.
+fn check_shapes(w_bf16: &[u16], qscale: &[f32], rows: usize, cols: usize) -> Result<()> {
     ensure!(
         cols.is_multiple_of(BLOCK),
         "nemochonk fp8: cols {cols} is not a multiple of {BLOCK}"
@@ -179,7 +191,7 @@ fn check_matrix(w_bf16: &[u16], qscale: &[f32], rows: usize, cols: usize) -> Res
         qscale.len(),
         cols / BLOCK
     );
-    check_scales(qscale)
+    Ok(())
 }
 
 /// One weight row against `x` in the §7.2 order: per 32-value block, ascending
@@ -283,7 +295,36 @@ pub fn block_matvec(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<()> {
-    check_matrix(w_bf16, qscale, rows, cols)?;
+    block_matvec_impl(w_bf16, qscale, rows, cols, x, out, true)
+}
+
+/// [`block_matvec`] without the per-call scale scan, for the `Fp8Proj` hot
+/// path (see [`check_shapes`]).
+pub(crate) fn block_matvec_proj(
+    w_bf16: &[u16],
+    qscale: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<()> {
+    block_matvec_impl(w_bf16, qscale, rows, cols, x, out, false)
+}
+
+fn block_matvec_impl(
+    w_bf16: &[u16],
+    qscale: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+    validate_scales: bool,
+) -> Result<()> {
+    if validate_scales {
+        check_matrix(w_bf16, qscale, rows, cols)?;
+    } else {
+        check_shapes(w_bf16, qscale, rows, cols)?;
+    }
     ensure!(
         x.len() == cols,
         "nemochonk fp8: input has {} values, expected {cols}",
@@ -347,7 +388,34 @@ pub fn block_matmul_tokens<const T: usize>(
     cols: usize,
     xs: &[&[f32]; T],
 ) -> Result<[Vec<f32>; T]> {
-    check_matrix(w_bf16, qscale, rows, cols)?;
+    block_matmul_tokens_impl(w_bf16, qscale, rows, cols, xs, true)
+}
+
+/// [`block_matmul_tokens`] without the per-call scale scan, for the `Fp8Proj`
+/// hot path (see [`check_shapes`]).
+pub(crate) fn block_matmul_tokens_proj<const T: usize>(
+    w_bf16: &[u16],
+    qscale: &[f32],
+    rows: usize,
+    cols: usize,
+    xs: &[&[f32]; T],
+) -> Result<[Vec<f32>; T]> {
+    block_matmul_tokens_impl(w_bf16, qscale, rows, cols, xs, false)
+}
+
+fn block_matmul_tokens_impl<const T: usize>(
+    w_bf16: &[u16],
+    qscale: &[f32],
+    rows: usize,
+    cols: usize,
+    xs: &[&[f32]; T],
+    validate_scales: bool,
+) -> Result<[Vec<f32>; T]> {
+    if validate_scales {
+        check_matrix(w_bf16, qscale, rows, cols)?;
+    } else {
+        check_shapes(w_bf16, qscale, rows, cols)?;
+    }
     for x in xs {
         ensure!(
             x.len() == cols,

@@ -95,7 +95,7 @@ impl Fp8Proj {
     /// `out[r] = qscale[r,b] * sum_j bf16(w[r,j]) * x[j]`, or the packed dot.
     pub fn matvec(&self, rows: usize, cols: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
         match self {
-            Fp8Proj::F32 { w, qs } => fp8::block_matvec(w, qs, rows, cols, x, out),
+            Fp8Proj::F32 { w, qs } => fp8::block_matvec_proj(w, qs, rows, cols, x, out),
             Fp8Proj::Exact(w) => exact_matvec(w, rows, cols, x, out),
             Fp8Proj::Packed(p) => {
                 if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) {
@@ -128,7 +128,7 @@ impl Fp8Proj {
         xs: &[&[f32]; T],
     ) -> Result<[Vec<f32>; T]> {
         match self {
-            Fp8Proj::F32 { w, qs } => fp8::block_matmul_tokens(w, qs, rows, cols, xs),
+            Fp8Proj::F32 { w, qs } => fp8::block_matmul_tokens_proj(w, qs, rows, cols, xs),
             Fp8Proj::Packed(p) => {
                 if let Some(ys) = gdp::packed_tokens(p, xs) {
                     return Ok(ys);

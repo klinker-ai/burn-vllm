@@ -1488,10 +1488,15 @@ mod tests {
         let mut bad = random_moe(&cfg, 1);
         bad.experts.pop();
         assert!(forward(&cfg, &bad, &x).is_err());
-        // A shared-expert scale that is not a power of two.
+        // A shared-expert scale that is not a power of two. forward() trusts
+        // its constructed weights like every other tensor, so the scale
+        // contract is asserted at the pub block_matvec entry point that owns
+        // it, on the mutated projection's own slices.
         let mut bad = random_moe(&cfg, 1);
         bad.shared_w1.as_f32_mut().1[0] = 3.0;
-        assert!(forward(&cfg, &bad, &x).is_err());
+        let (w, qs) = bad.shared_w1.as_f32();
+        let mut out = vec![0.0f32; cfg.expert_hidden];
+        assert!(fp8::block_matvec(w, qs, cfg.expert_hidden, cfg.dim, &x, &mut out).is_err());
         // No shared expert configured.
         let mut cfg0 = tiny_cfg();
         cfg0.n_shared_experts = 0;
