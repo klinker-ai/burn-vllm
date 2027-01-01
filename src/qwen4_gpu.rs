@@ -2180,6 +2180,7 @@ fn qsa_selftest(gpu: &Gpu) -> Result<()> {
 
 fn compare_trace(label: &str, got: &GpuTrace, want: &[(String, Vec<f32>)]) -> Result<()> {
     let mut expert_mismatches = 0usize;
+    let mut expert_slots = 0usize;
     for (name, got) in got {
         let want = want
             .iter()
@@ -2200,6 +2201,7 @@ fn compare_trace(label: &str, got: &GpuTrace, want: &[(String, Vec<f32>)]) -> Re
         }
         let mean_abs = sum_abs / got.len().max(1) as f64;
         if name.starts_with("ffn_moe_topk-") {
+            expert_slots += got.len();
             expert_mismatches += got
                 .iter()
                 .zip(want)
@@ -2213,14 +2215,43 @@ fn compare_trace(label: &str, got: &GpuTrace, want: &[(String, Vec<f32>)]) -> Re
         }
     }
     if expert_mismatches > 0 {
+        let rate = expert_mismatches as f64 / expert_slots.max(1) as f64;
         eprintln!(
-            "qwen4gpu trace {label}: WARNING: {expert_mismatches} expert ID mismatches; trace coverage is partial and this selftest is not per-op equivalence"
+            "qwen4gpu trace {label}: WARNING: {expert_mismatches}/{expert_slots} expert ID slots mismatch ({rate:.1}%); trace coverage is partial and single-prompt mismatches are not gated — the qwen4-cpu-ref band gates the rate over many tokens"
         );
     }
     Ok(())
 }
 
 const REFERENCE_REL_L2_LIMIT: f64 = 0.20;
+
+/// Exactness class `qwen4-cpu-ref` (lossy): the GPU forward against the native
+/// CPU reference is gated by a quality band over [`BAND_TOKENS`] greedily
+/// generated, teacher-forced tokens, not by per-op equivalence. PROVISIONAL
+/// thresholds: the band prints its measured statistics — calibrate these
+/// against them and the reviewer discussion before landing.
+const BAND_TOKENS: usize = 32;
+const EXPERT_MISMATCH_RATE_LIMIT: f64 = 0.40;
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+/// Relative L2 distance between two logit vectors, the band's quality metric.
+fn relative_l2(got: &[f32], want: &[f32]) -> f64 {
+    let mut diff_l2 = 0.0f64;
+    let mut want_l2 = 0.0f64;
+    for (&g, &w) in got.iter().zip(want) {
+        let diff = (g - w) as f64;
+        diff_l2 += diff * diff;
+        want_l2 += (w as f64) * (w as f64);
+    }
+    (diff_l2 / want_l2.max(1.0e-30)).sqrt()
+}
 
 fn compare_exact(label: &str, got: &[f32], want: &[f32]) -> Result<()> {
     ensure!(got.len() == want.len(), "{label}: length mismatch");
@@ -2242,23 +2273,12 @@ fn compare_logits(label: &str, got: &[f32], want: &[f32]) -> Result<()> {
     );
     let mut max_abs = 0.0f32;
     let mut max_rel = 0.0f32;
-    let mut diff_l2 = 0.0f64;
-    let mut want_l2 = 0.0f64;
     for (&g, &w) in got.iter().zip(want) {
         let diff = (g - w).abs();
         max_abs = max_abs.max(diff);
         max_rel = max_rel.max(diff / w.abs().max(1.0e-5));
-        diff_l2 += (diff as f64) * (diff as f64);
-        want_l2 += (w as f64) * (w as f64);
     }
-    let rel_l2 = (diff_l2 / want_l2.max(1.0e-30)).sqrt();
-    let argmax = |v: &[f32]| {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    };
+    let rel_l2 = relative_l2(got, want);
     let got_top = argmax(got);
     let want_top = argmax(want);
     eprintln!(
@@ -2268,6 +2288,101 @@ fn compare_logits(label: &str, got: &[f32], want: &[f32]) -> Result<()> {
     ensure!(
         rel_l2 <= REFERENCE_REL_L2_LIMIT,
         "{label}: relative L2 {rel_l2} exceeds {REFERENCE_REL_L2_LIMIT}"
+    );
+    Ok(())
+}
+
+/// CPU reference data for the `qwen4-cpu-ref` quality band: a continuation
+/// generated greedily by the native CPU reference, with the reference logits
+/// and router expert IDs recorded at each generated position.
+struct BandRef {
+    tokens: Vec<u32>,
+    prompt_len: usize,
+    logits: Vec<Vec<f32>>,
+    topk: Vec<Vec<(String, Vec<f32>)>>,
+}
+
+fn reference_band_cpu(cpu: &crate::qwen4::Model, prompt: &[u32]) -> Result<BandRef> {
+    let mut st = crate::qwen4::State::new(cpu.config());
+    let mut tokens = prompt.to_vec();
+    let mut logits = cpu.forward(&mut st, prompt)?;
+    let mut band_logits = Vec::new();
+    let mut band_topk = Vec::new();
+    for _ in 0..BAND_TOKENS {
+        let next = argmax(&logits) as u32;
+        tokens.push(next);
+        let mut trace = crate::qwen4::Trace::default();
+        logits = cpu.forward_traced(&mut st, &[next], &mut trace)?;
+        band_logits.push(logits.clone());
+        band_topk.push(
+            trace
+                .entries()
+                .iter()
+                .filter(|(name, _)| name.starts_with("ffn_moe_topk-"))
+                .map(|(name, values)| (name.clone(), values.clone()))
+                .collect(),
+        );
+    }
+    Ok(BandRef {
+        tokens,
+        prompt_len: prompt.len(),
+        logits: band_logits,
+        topk: band_topk,
+    })
+}
+
+/// Teacher-force the GPU model over the band sequence and gate the
+/// `qwen4-cpu-ref` class: the mean per-token relative L2 and the expert-ID
+/// mismatch rate against the CPU reference must stay within their (provisional)
+/// limits.
+fn reference_band_gpu(model: &Model, band: &BandRef) -> Result<()> {
+    let mut st = model.new_state();
+    model.forward(&mut st, &band.tokens[..band.prompt_len])?;
+    let mut sum_rel_l2 = 0.0f64;
+    let mut max_rel_l2 = 0.0f64;
+    let mut greedy_agree = 0usize;
+    let mut mismatches = 0usize;
+    let mut slots = 0usize;
+    for (i, &token) in band.tokens[band.prompt_len..].iter().enumerate() {
+        let mut trace = GpuTrace::new();
+        let logits = model.forward_inner(&mut st, &[token], Some(&mut trace))?;
+        let want = &band.logits[i];
+        let rel = relative_l2(&logits, want);
+        sum_rel_l2 += rel;
+        max_rel_l2 = max_rel_l2.max(rel);
+        if argmax(&logits) == argmax(want) {
+            greedy_agree += 1;
+        }
+        for (name, got_ids) in trace.iter() {
+            if !name.starts_with("ffn_moe_topk-") {
+                continue;
+            }
+            let want_ids = band.topk[i]
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, values)| values)
+                .ok_or_else(|| anyhow::anyhow!("band: missing CPU trace {name}"))?;
+            ensure!(
+                got_ids.len() == want_ids.len(),
+                "band {name}: length mismatch"
+            );
+            slots += got_ids.len();
+            mismatches += got_ids.iter().zip(want_ids).filter(|(g, w)| g != w).count();
+        }
+    }
+    let n = band.logits.len();
+    let mean_rel_l2 = sum_rel_l2 / n as f64;
+    let rate = mismatches as f64 / slots.max(1) as f64;
+    eprintln!(
+        "qwen4gpu selftest band: {n} tokens, mean rel_l2={mean_rel_l2:.6e} max rel_l2={max_rel_l2:.6e} greedy agree={greedy_agree}/{n} expert mismatch={mismatches}/{slots} ({rate:.1}%)"
+    );
+    ensure!(
+        mean_rel_l2 <= REFERENCE_REL_L2_LIMIT,
+        "band: mean relative L2 {mean_rel_l2} exceeds {REFERENCE_REL_L2_LIMIT}"
+    );
+    ensure!(
+        rate <= EXPERT_MISMATCH_RATE_LIMIT,
+        "band: expert ID mismatch rate {rate} exceeds {EXPERT_MISMATCH_RATE_LIMIT}"
     );
     Ok(())
 }
@@ -2430,12 +2545,16 @@ pub fn selftest(gpu: Gpu, gguf: Gguf, opts: &LoadOptions) -> Result<()> {
         tokens.len() + 1 <= opts.max_ctx,
         "selftest context is too small"
     );
+    ensure!(
+        tokens.len() + BAND_TOKENS <= opts.max_ctx,
+        "selftest context is too small for the qwen4-cpu-ref band ({BAND_TOKENS} tokens)"
+    );
     activation_selftest(&gpu)?;
     grouped_norm_selftest(&gpu)?;
     launch_boundary_selftest(&gpu)?;
     qsa_selftest(&gpu)?;
     f16_selftest(&gpu)?;
-    let (want_prefill, want_decode, want_prefill_trace, want_decode_trace) = {
+    let (want_prefill, want_decode, want_prefill_trace, want_decode_trace, band) = {
         let model = crate::qwen4::Model::new(&gguf)?;
         let mut state = crate::qwen4::State::new(model.config());
         let mut prefill_trace = crate::qwen4::Trace::default();
@@ -2448,11 +2567,13 @@ pub fn selftest(gpu: Gpu, gguf: Gguf, opts: &LoadOptions) -> Result<()> {
         }
         compare_exact("cpu_chunked_prefill", &chunked, &prefill)?;
         let decode = model.forward_traced(&mut state, &[decode], &mut decode_trace)?;
+        let band = reference_band_cpu(&model, &tokens)?;
         (
             prefill,
             decode,
             prefill_trace.entries().to_vec(),
             decode_trace.entries().to_vec(),
+            band,
         )
     };
 
@@ -2499,6 +2620,8 @@ pub fn selftest(gpu: Gpu, gguf: Gguf, opts: &LoadOptions) -> Result<()> {
         Ok(_) => anyhow::bail!("context limit: forward past max_ctx was accepted"),
     }
     eprintln!("qwen4gpu selftest context_limit: PASS");
+    reference_band_gpu(&model, &band)?;
+    eprintln!("qwen4gpu selftest band: PASS");
     eprintln!("qwen4gpu selftest: PASS");
     Ok(())
 }
