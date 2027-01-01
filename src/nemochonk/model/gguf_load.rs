@@ -402,7 +402,11 @@ fn load_dense_ffn(s: &mut TensorSession<'_>, p: &str, cfg: &NemoConfig) -> Resul
 }
 
 /// One FP8-block-scaled projection: packed blocks when the scope asks for
-/// them, BF16 bits plus unit scales otherwise (a GGUF carries no FP8 scales).
+/// them, Q6_K rows kept packed for the fused full-precision kernel (the
+/// default), BF16 bits plus unit scales for native-BF16 sources or the
+/// legacy opt-out, and exact f32 rows for any other source type (a GGUF
+/// carries no FP8 scales; rounding a higher-precision source to BF16 would
+/// lose weight precision).
 fn fp8_proj(s: &mut TensorSession<'_>, name: &str, rows: usize, cols: usize) -> Result<Fp8Proj> {
     match gdp::packed_mode().filter(|m| *m == PackedMode::Q8 && gdp::packed_scope().ffn) {
         Some(mode) => {
@@ -413,8 +417,25 @@ fn fp8_proj(s: &mut TensorSession<'_>, name: &str, rows: usize, cols: usize) -> 
             )))
         }
         None => {
-            let (w, qs) = bf16_block(s, name, rows, cols)?;
-            Ok(Fp8Proj::f32(w, qs))
+            // Peek the dtype before consuming the tensor.
+            let ty = s.gguf().tensor(name).map(|info| info.ty).ok();
+            if ty == Some(crate::quant::GgmlType::Q6K) && cols % 256 == 0 && !fp8::fp8_legacy_bf16()
+            {
+                let info = s.gguf().tensor(name)?;
+                ensure!(
+                    info.numel() == (rows * cols) as u64,
+                    "nemochonk: {name} has {} values, expected {rows}x{cols}",
+                    info.numel()
+                );
+                let data = s.gguf().read_tensor_all(info)?.into_owned();
+                s.take(name)?; // mark consumed; the kernel reads the blocks
+                return Ok(Fp8Proj::Q6K { data, rows, cols });
+            }
+            if ty == Some(crate::quant::GgmlType::Bf16) || fp8::fp8_legacy_bf16() {
+                let (w, qs) = bf16_block(s, name, rows, cols)?;
+                return Ok(Fp8Proj::f32(w, qs));
+            }
+            Ok(Fp8Proj::exact(f32_tensor(s, name, rows * cols)?))
         }
     }
 }
@@ -464,19 +485,9 @@ fn bf16_block(
     );
     let values = f32_tensor(s, name, rows * cols)?;
     Ok((
-        values.iter().map(|&v| to_bf16(v)).collect(),
+        values.iter().map(|&v| fp8::to_bf16(v)).collect(),
         vec![1.0; rows * (cols / fp8::BLOCK)],
     ))
-}
-
-/// Round-to-nearest-even f32 to BF16 bits (NaN stays NaN).
-fn to_bf16(v: f32) -> u16 {
-    if v.is_nan() {
-        return 0x7FC0;
-    }
-    let bits = v.to_bits();
-    let lsb = (bits >> 16) & 1;
-    ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
 }
 
 /// Inverse of the converter's `_reorder_updates`: GGUF rows are
@@ -861,8 +872,8 @@ mod tests {
         let src = vec![0.0, 1.0, 2.0, 3.0];
         assert_eq!(head_major(src, 1, 2, 2, 1), vec![0.0, 2.0, 1.0, 3.0]);
 
-        assert_eq!(to_bf16(1.0), 0x3F80);
-        assert_eq!(to_bf16(f32::NAN), 0x7FC0);
-        assert_eq!(to_bf16(-2.5), ((-2.5f32).to_bits() >> 16) as u16);
+        assert_eq!(fp8::to_bf16(1.0), 0x3F80);
+        assert_eq!(fp8::to_bf16(f32::NAN), 0x7FC0);
+        assert_eq!(fp8::to_bf16(-2.5), ((-2.5f32).to_bits() >> 16) as u16);
     }
 }

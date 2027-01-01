@@ -434,6 +434,390 @@ fn block_dot_t16_neon(w_row: &[u16], qs_row: &[f32], xt: &[f32], out: &mut [f32]
     }
 }
 
+/// [`block_dot_t16_neon`] on full f32 weights: the same per-block, per-`j`
+/// accumulation order with separate mul/add, loading the weights directly
+/// instead of widening BF16 bits.
+#[cfg(target_arch = "aarch64")]
+fn block_dot_t16_f32_neon(w_row: &[f32], qs_row: &[f32], xt: &[f32], out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(out.len(), 16);
+    debug_assert_eq!(xt.len(), w_row.len() * 16);
+    // SAFETY: NEON is baseline on aarch64; every load/store is four in-bounds
+    // lanes of `xt` (w_row.len() * 16 long) or of `out` (16 long).
+    unsafe {
+        let mut y = [
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+            vdupq_n_f32(0.0),
+        ];
+        for (b, &scale) in qs_row.iter().enumerate() {
+            let mut p = [
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            ];
+            for j in b * BLOCK..(b + 1) * BLOCK {
+                let w = vdupq_n_f32(w_row[j]);
+                let x = xt[j * 16..].as_ptr();
+                for (g, pg) in p.iter_mut().enumerate() {
+                    *pg = vaddq_f32(*pg, vmulq_f32(w, vld1q_f32(x.add(4 * g))));
+                }
+            }
+            let s = vdupq_n_f32(scale);
+            for (g, yg) in y.iter_mut().enumerate() {
+                *yg = vaddq_f32(*yg, vmulq_f32(p[g], s));
+            }
+        }
+        let p = out.as_mut_ptr();
+        for (g, yg) in y.into_iter().enumerate() {
+            vst1q_f32(p.add(4 * g), yg);
+        }
+    }
+}
+
+/// Round-to-nearest-even f32 to BF16 bits (NaN maps to the canonical 0x7FC0):
+/// the load-time rounding of the legacy BF16-expanded FP8 weights
+/// (`NEMO_FP8_LEGACY_BF16=1`) and of native-BF16 loader paths.
+pub(crate) fn to_bf16(v: f32) -> u16 {
+    if v.is_nan() {
+        return 0x7FC0;
+    }
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+}
+
+/// Whether dense projections fall back to the legacy load-time BF16 expansion
+/// (`NEMO_FP8_LEGACY_BF16=1`). The default keeps the packed Q6_K rows and dots
+/// them through the fused kernel at full f32 dequant precision (bit-identical
+/// weight values to the reference dequant); the legacy path rounds every
+/// weight to BF16 first.
+pub fn fp8_legacy_bf16() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        matches!(
+            std::env::var("NEMO_FP8_LEGACY_BF16").as_deref(),
+            Ok("1") | Ok("true") | Ok("on")
+        )
+    })
+}
+
+/// Front-end of the Q6_K group decode: the 16 quantized values as f32
+/// vectors and the group scale `t = d * sc`. Shared by the BF16-rounded
+/// ([`q6k_group_bf16`]) and unrounded ([`q6k_group_f32`]) decode variants.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn q6k_group_raw(
+    row: *const u8,
+    c: usize,
+    g: usize,
+    d: f32,
+) -> ([std::arch::aarch64::float32x4_t; 4], f32) {
+    use std::arch::aarch64::*;
+    let blk = row.add(c * 210);
+    let half = g / 8;
+    let gg = g % 8;
+    let l = (gg % 2) * 16;
+    let k = gg / 2;
+    // SAFETY: group geometry keeps every load inside the row's 210-byte block.
+    let ql = vld1q_u8(blk.add(64 * half + l + if k % 2 == 1 { 32 } else { 0 }));
+    let qh = vld1q_u8(blk.add(128 + 32 * half + l));
+    let nib = if k < 2 {
+        vandq_u8(ql, vdupq_n_u8(0xF))
+    } else {
+        vshrq_n_u8::<4>(ql)
+    };
+    let hi = vandq_u8(vshlq_u8(qh, vdupq_n_s8(-((2 * k) as i8))), vdupq_n_u8(3));
+    let q = vorrq_u8(nib, vshlq_n_u8(hi, 4));
+    let qi = vsubq_s8(vreinterpretq_s8_u8(q), vdupq_n_s8(32));
+    let lo16 = vmovl_s8(vget_low_s8(qi));
+    let hi16 = vmovl_s8(vget_high_s8(qi));
+    let qf = [
+        vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))),
+        vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))),
+        vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))),
+        vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))),
+    ];
+    // SAFETY: the scale byte is inside the block; i8 -> f32 is exact.
+    let sc = unsafe { *blk.add(192 + g) } as i8 as f32;
+    (qf, d * sc)
+}
+
+/// Sixteen elements of one Q6_K row (group `g` of 256-block `c`) dequantized
+/// to full f32 precision: the same `round(round(d * sc) * q)` chain as the
+/// scalar Q6_K decoder (two separate multiplies, no FMA), so every value is
+/// bit-identical to the reference dequant. Non-finite super-scales propagate
+/// naturally, as in the reference.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn q6k_group_f32(
+    row: *const u8,
+    c: usize,
+    g: usize,
+    d: f32,
+) -> [std::arch::aarch64::float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    let (qf, t) = q6k_group_raw(row, c, g, d);
+    let mut w = [vdupq_n_f32(0.0); 4];
+    for i in 0..4 {
+        w[i] = vmulq_n_f32(qf[i], t);
+    }
+    w
+}
+
+/// 4x4 f32 transpose: input vectors are four rows of four consecutive
+/// columns, results hold one column across the four rows.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose4x4_f32(
+    a: std::arch::aarch64::float32x4_t,
+    b: std::arch::aarch64::float32x4_t,
+    c: std::arch::aarch64::float32x4_t,
+    d: std::arch::aarch64::float32x4_t,
+) -> [std::arch::aarch64::float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    let t0 = vtrn1q_f32(a, b);
+    let t1 = vtrn2q_f32(a, b);
+    let t2 = vtrn1q_f32(c, d);
+    let t3 = vtrn2q_f32(c, d);
+    [
+        vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)),
+        vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)),
+        vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)),
+        vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)),
+    ]
+}
+
+/// Four Q6_K rows against one activation over the transposed row-lane dot:
+/// per row, per 32-input block, the partial sums `w * x` in ascending `j`
+/// with separate mul/add roundings on the full f32 dequantized weights (the
+/// same accumulation order as [`block_dot4`], without its BF16 weight round),
+/// then `y += partial` (unit block scales, `p * 1.0` is `p` exactly). The
+/// per-column products come from a register 4x4 transpose, so the four rows
+/// share one row-lane accumulator vector (lane r is row r's chain). Rows past
+/// `nrows` decode as zero vectors; their lanes are discarded by the caller.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fused_dot4_q6k(
+    rows: &[*const u8; 4],
+    nrows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32; 4],
+) {
+    use std::arch::aarch64::*;
+    let mut y = vdupq_n_f32(0.0);
+    let xp = x.as_ptr();
+    for c in 0..cols / 256 {
+        let mut d = [0.0f32; 4];
+        for r in 0..nrows {
+            // SAFETY: the f16 super scale sits at bytes 208..210 of the block.
+            let b = unsafe { rows[r].add(c * 210) };
+            d[r] =
+                half::f16::from_le_bytes([unsafe { *b.add(208) }, unsafe { *b.add(209) }]).to_f32();
+        }
+        for fb in 0..8 {
+            let mut p = vdupq_n_f32(0.0);
+            for gg in 0..2 {
+                let g = fb * 2 + gg;
+                let mut w = [[vdupq_n_f32(0.0); 4]; 4];
+                for r in 0..nrows {
+                    // SAFETY: row pointers are valid for their row bytes.
+                    w[r] = unsafe { q6k_group_f32(rows[r], c, g, d[r]) };
+                }
+                for i in 0..4 {
+                    // SAFETY: `x` has `cols` values; the index stays in range.
+                    let xv = unsafe { vld1q_f32(xp.add(c * 256 + fb * 32 + gg * 16 + i * 4)) };
+                    let t = transpose4x4_f32(w[0][i], w[1][i], w[2][i], w[3][i]);
+                    p = vaddq_f32(p, vmulq_laneq_f32::<0>(t[0], xv));
+                    p = vaddq_f32(p, vmulq_laneq_f32::<1>(t[1], xv));
+                    p = vaddq_f32(p, vmulq_laneq_f32::<2>(t[2], xv));
+                    p = vaddq_f32(p, vmulq_laneq_f32::<3>(t[3], xv));
+                }
+            }
+            y = vaddq_f32(y, p);
+        }
+    }
+    // SAFETY: `out` holds four f32 slots.
+    unsafe { vst1q_f32(out.as_mut_ptr(), y) };
+}
+
+/// Decode one Q6_K row to full f32 dequant precision (bit-identical values to
+/// the reference dequant), for the scratch-fed token path and tests.
+fn q6k_row_to_f32(row: &[u8], cols: usize, out: &mut [f32]) {
+    debug_assert_eq!(row.len(), cols / 256 * 210);
+    debug_assert_eq!(out.len(), cols);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is baseline on aarch64; group geometry keeps loads in
+        // the row's blocks and stores in `out`.
+        unsafe {
+            for c in 0..cols / 256 {
+                let b = row.as_ptr().add(c * 210);
+                let d = half::f16::from_le_bytes([*b.add(208), *b.add(209)]).to_f32();
+                for g in 0..16 {
+                    let w = q6k_group_f32(row.as_ptr(), c, g, d);
+                    for (i, wv) in w.iter().enumerate() {
+                        vst1q_f32(out.as_mut_ptr().add(c * 256 + g * 16 + i * 4), *wv);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        lm_loader::ggml::dequant(crate::quant::GgmlType::Q6K, row, out).expect("Q6_K row dequant");
+    }
+}
+
+/// Fused Q6_K block matvec at full f32 dequant precision: streams the packed
+/// Q6_K rows (210 bytes per 256 columns) and dots them in the [`block_dot`]
+/// accumulation order on the unrounded dequantized values (unit block
+/// scales), instead of the legacy load-time BF16 expansion.
+pub fn fused_block_matvec_q6k(data: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    let row_bytes = cols / 256 * 210;
+    debug_assert_eq!(data.len(), rows * row_bytes);
+    debug_assert_eq!(x.len(), cols);
+    debug_assert_eq!(out.len(), rows);
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::core::stage("fp8.matvec", || {
+            crate::core::for_each_chunk_mut(out, 4, |g, o| {
+                let base = g * 4;
+                let n = o.len().min(4);
+                let mut rp = [std::ptr::null(); 4];
+                for (r, p) in rp.iter_mut().enumerate().take(n) {
+                    *p = data.as_ptr().wrapping_add((base + r) * row_bytes);
+                }
+                let mut o4 = [0.0f32; 4];
+                // SAFETY: NEON is baseline on aarch64; `rp[..n]` point at
+                // in-bounds rows and `x`/`o4` match `cols`.
+                unsafe {
+                    fused_dot4_q6k(&rp, n, cols, x, &mut o4);
+                }
+                o.copy_from_slice(&o4[..o.len()]);
+            });
+        });
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        fused_block_matvec_q6k_scalar(data, rows, cols, x, out);
+    }
+}
+
+/// Scalar reference and non-aarch64 fallback of [`fused_block_matvec_q6k`]:
+/// the plain `dequant -> block_dot order on f32 values` chain per row.
+fn fused_block_matvec_q6k_scalar(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    let row_bytes = cols / 256 * 210;
+    let mut f = vec![0.0f32; cols];
+    for r in 0..rows {
+        lm_loader::ggml::dequant(
+            crate::quant::GgmlType::Q6K,
+            &data[r * row_bytes..(r + 1) * row_bytes],
+            &mut f,
+        )
+        .expect("Q6_K row dequant");
+        out[r] = block_dot_f32(&f, x);
+    }
+}
+
+/// [`block_dot`] on full f32 weights with unit block scales: per 32-input
+/// block the partial sums in ascending `j` with separate mul/add roundings,
+/// then `y += partial`.
+fn block_dot_f32(w_row: &[f32], x: &[f32]) -> f32 {
+    debug_assert_eq!(w_row.len(), x.len());
+    debug_assert_eq!(w_row.len() % BLOCK, 0);
+    let mut y = 0.0f32;
+    for base in (0..w_row.len()).step_by(BLOCK) {
+        let mut partial = 0.0f32;
+        for j in base..base + BLOCK {
+            partial += w_row[j] * x[j];
+        }
+        y += partial;
+    }
+    y
+}
+
+/// Token-batched fused Q6_K matvec at full f32 dequant precision: decodes
+/// each row to an f32 thread-local scratch (bit-identical values to the
+/// reference dequant) and runs the token dot in the [`block_matmul_tokens`]
+/// accumulation order on the unrounded values, so DRAM traffic is the packed
+/// Q6_K bytes (the scratch stays in cache).
+pub fn fused_block_matmul_tokens_q6k<const T: usize>(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    xs: &[&[f32]; T],
+) -> Result<[Vec<f32>; T]> {
+    for x in xs {
+        ensure!(
+            x.len() == cols,
+            "nemochonk fp8: input has {} values, expected {cols}",
+            x.len()
+        );
+    }
+    let nb = cols / BLOCK;
+    let row_bytes = cols / 256 * 210;
+    debug_assert_eq!(data.len(), rows * row_bytes);
+    let xt: Vec<f32> = (0..cols)
+        .flat_map(|j| (0..T).map(move |t| xs[t][j]))
+        .collect();
+    let qs = vec![1.0f32; nb];
+    let mut out = vec![[0.0f32; T]; rows];
+    crate::core::stage("fp8.matvec.tok", || {
+        crate::core::for_each_row_mut(&mut out, |r, o| {
+            with_f32_scratch(cols, |wbuf| {
+                q6k_row_to_f32(&data[r * row_bytes..(r + 1) * row_bytes], cols, wbuf);
+                #[cfg(target_arch = "aarch64")]
+                if T == 16 {
+                    block_dot_t16_f32_neon(wbuf, &qs, &xt, &mut o[..]);
+                    return;
+                }
+                let mut y = [0.0f32; T];
+                for (b, &scale) in qs.iter().enumerate() {
+                    let mut p = [0.0f32; T];
+                    for j in b * BLOCK..(b + 1) * BLOCK {
+                        let wj = wbuf[j];
+                        for (t, x) in xs.iter().enumerate() {
+                            p[t] += wj * x[j];
+                        }
+                    }
+                    for (t, a) in y.iter_mut().enumerate() {
+                        *a += p[t] * scale;
+                    }
+                }
+                *o = y;
+            });
+        });
+    });
+    Ok(std::array::from_fn(|t| out.iter().map(|a| a[t]).collect()))
+}
+
+thread_local! {
+    static F32_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_f32_scratch<R>(len: usize, f: impl FnOnce(&mut [f32]) -> R) -> R {
+    F32_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0.0);
+        }
+        f(&mut buf[..len])
+    })
+}
+
 /// One FP8 block-scaled projection: BF16 weights `[rows, cols]` and a UE8M0
 /// scale per 32-input block `[rows, cols/32]`.
 #[derive(Debug, Clone)]
@@ -492,13 +876,6 @@ impl LinearOp for Fp8Block {
 mod tests {
     use super::*;
     use crate::nemochonk::selftest::{Dump, Tolerance, compare};
-
-    /// Round to nearest even, for building BF16 fixtures from f32 values.
-    fn to_bf16(v: f32) -> u16 {
-        let bits = v.to_bits();
-        let lsb = (bits >> 16) & 1;
-        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
-    }
 
     struct Lcg(u64);
 
@@ -807,5 +1184,166 @@ mod tests {
         let mut out = [0.0f32];
         block_matvec(&w, &qs, 1, BLOCK, &x, &mut out).unwrap();
         assert!(out[0].is_nan());
+    }
+
+    /// Synthetic Q6_K rows (`rows` x `cols`, `cols` a multiple of 256):
+    /// random quants, high bits and scale bytes, with each 256-block's f16
+    /// super-scale taken from `d_bits` (raw f16 bits, cycling).
+    fn q6k_fixture(lcg: &mut Lcg, rows: usize, cols: usize, d_bits: &[u16]) -> Vec<u8> {
+        let blocks = rows * (cols / 256);
+        let mut data = vec![0u8; blocks * 210];
+        for (i, b) in data.chunks_exact_mut(210).enumerate() {
+            for x in &mut b[..208] {
+                *x = lcg.next_u32() as u8;
+            }
+            b[208..210].copy_from_slice(&d_bits[i % d_bits.len()].to_le_bytes());
+        }
+        data
+    }
+
+    fn assert_bits_eq(want: &[f32], got: &[f32], what: &str) {
+        for (i, (a, b)) in want.iter().zip(got).enumerate() {
+            if a.is_nan() || b.is_nan() {
+                assert!(
+                    a.is_nan() && b.is_nan(),
+                    "{what} element {i}: {a:?} vs {b:?}"
+                );
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "{what} element {i}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn fused_q6k_matvec_matches_f32_reference() {
+        let mut lcg = Lcg::new(0x5EED);
+        // Finite super-scales (including signed zero, the f16 extremes and a
+        // subnormal) plus the raw f16 NaN and infinity encodings.
+        let d_bits: Vec<u16> = [
+            0.0137f32, -0.0031, 0.0, -0.0, 1.0, 65504.0, 6.1e-5, 5.96e-8, 123.25,
+        ]
+        .iter()
+        .map(|&v| half::f16::from_f32(v).to_bits())
+        .chain([0x7E00u16, 0x7C00, 0xFC00])
+        .collect();
+        let (rows, cols) = (7, 512);
+        let data = q6k_fixture(&mut lcg, rows, cols, &d_bits);
+        let x: Vec<f32> = (0..cols).map(|_| lcg.f32()).collect();
+
+        // Reference: the reference dequant per row, then the block_dot
+        // accumulation order on the unrounded f32 values.
+        let row_bytes = cols / 256 * 210;
+        let mut want = vec![0.0f32; rows];
+        let mut f = vec![0.0f32; cols];
+        for r in 0..rows {
+            lm_loader::ggml::dequant(
+                crate::quant::GgmlType::Q6K,
+                &data[r * row_bytes..(r + 1) * row_bytes],
+                &mut f,
+            )
+            .unwrap();
+            want[r] = block_dot_f32(&f, &x);
+        }
+        let mut got = vec![0.0f32; rows];
+        fused_block_matvec_q6k(&data, rows, cols, &x, &mut got);
+        assert_bits_eq(&want, &got, "fused matvec");
+
+        // A full two-chunk row count exercises the kernel without tails.
+        let (rows8, cols8) = (8, 512);
+        let data8 = q6k_fixture(&mut lcg, rows8, cols8, &d_bits);
+        let x8: Vec<f32> = (0..cols8).map(|_| lcg.f32()).collect();
+        let mut want8 = vec![0.0f32; rows8];
+        let mut f8 = vec![0.0f32; cols8];
+        for r in 0..rows8 {
+            lm_loader::ggml::dequant(
+                crate::quant::GgmlType::Q6K,
+                &data8[r * (cols8 / 256 * 210)..(r + 1) * (cols8 / 256 * 210)],
+                &mut f8,
+            )
+            .unwrap();
+            want8[r] = block_dot_f32(&f8, &x8);
+        }
+        let mut got8 = vec![0.0f32; rows8];
+        fused_block_matvec_q6k(&data8, rows8, cols8, &x8, &mut got8);
+        assert_bits_eq(&want8, &got8, "fused matvec rows8");
+
+        // The row decode feeding the token path must match the reference
+        // dequant element-wise, bit for bit.
+        let mut got_row = vec![0.0f32; cols];
+        let mut ref_row = vec![0.0f32; cols];
+        for r in 0..rows {
+            let row = &data[r * row_bytes..(r + 1) * row_bytes];
+            q6k_row_to_f32(row, cols, &mut got_row);
+            lm_loader::ggml::dequant(crate::quant::GgmlType::Q6K, row, &mut ref_row).unwrap();
+            assert_bits_eq(&ref_row, &got_row, "row decode");
+        }
+    }
+
+    #[test]
+    fn fused_q6k_tokens_match_f32_reference() {
+        let mut lcg = Lcg::new(0xC0FFEE);
+        let d_bits: Vec<u16> = [0.0137f32, -2.5, 0.0, 1.0]
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .chain([0x7E00u16, 0x7C00])
+            .collect();
+        let (rows, cols) = (5, 256);
+        let data = q6k_fixture(&mut lcg, rows, cols, &d_bits);
+        let xs: Vec<Vec<f32>> = (0..16)
+            .map(|_| (0..cols).map(|_| lcg.f32()).collect())
+            .collect();
+        let refs: Vec<&[f32]> = xs.iter().map(|v| v.as_slice()).collect();
+
+        // Reference: reference-dequantized f32 rows through the
+        // block_matmul_tokens accumulation order (per 32-block, per j,
+        // separate mul/add into per-token partials, then y += partial*scale),
+        // returned per token like the kernel's output.
+        let row_bytes = cols / 256 * 210;
+        let nb = cols / BLOCK;
+        let mut w = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            lm_loader::ggml::dequant(
+                crate::quant::GgmlType::Q6K,
+                &data[r * row_bytes..(r + 1) * row_bytes],
+                &mut w[r * cols..(r + 1) * cols],
+            )
+            .unwrap();
+        }
+        let reference = |xs: &[&[f32]]| -> Vec<Vec<f32>> {
+            (0..xs.len())
+                .map(|t| {
+                    (0..rows)
+                        .map(|r| {
+                            let mut y = 0.0f32;
+                            for b in 0..nb {
+                                let mut p = 0.0f32;
+                                for j in b * BLOCK..(b + 1) * BLOCK {
+                                    p += w[r * cols + j] * xs[t][j];
+                                }
+                                y += p;
+                            }
+                            y
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        let want16 = reference(&refs[..16]);
+        let got16 =
+            fused_block_matmul_tokens_q6k::<16>(&data, rows, cols, refs[..16].try_into().unwrap())
+                .unwrap();
+        for t in 0..16 {
+            assert_bits_eq(&want16[t], &got16[t], "tokens T=16");
+        }
+
+        // The scalar token fallback (T != 16) against the same reference.
+        let want4 = reference(&refs[..4]);
+        let got4 =
+            fused_block_matmul_tokens_q6k::<4>(&data, rows, cols, refs[..4].try_into().unwrap())
+                .unwrap();
+        for t in 0..4 {
+            assert_bits_eq(&want4[t], &got4[t], "tokens T=4");
+        }
     }
 }
