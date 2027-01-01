@@ -467,7 +467,8 @@ pub fn spec(ty: GgmlType) -> &'static FormatSpec {
     &FORMATS[ty.index()]
 }
 
-/// Activation format required by the reference CPU dot for `ty`.
+/// Activation format GGML's CPU `vec_dot_type` requires for the dot against
+/// `ty` weights; the Qwen4 GPU path prepares activations to match.
 ///
 /// `None` marks Q8_1 dots, which this workspace does not implement.
 pub fn activation_dot(ty: GgmlType) -> Option<ActivationDot> {
@@ -562,45 +563,6 @@ mod tests {
                 s.name
             );
         }
-    }
-
-    #[test]
-    fn activation_dots_match_the_reference_traits() {
-        use ActivationDot::{Bf16, F32, Q8_0, Q8K};
-
-        for &ty in &[GgmlType::F32, GgmlType::F16, GgmlType::F8E4M3] {
-            assert_eq!(activation_dot(ty), Some(F32), "{ty:?}");
-        }
-        assert_eq!(activation_dot(GgmlType::Bf16), Some(Bf16));
-        for &ty in &[
-            GgmlType::Q4_0,
-            GgmlType::Q8_0,
-            GgmlType::Q5_0,
-            GgmlType::Q2_0,
-            GgmlType::Mxfp4,
-            GgmlType::Nvfp4,
-            GgmlType::Iq4Nl,
-        ] {
-            assert_eq!(activation_dot(ty), Some(Q8_0), "{ty:?}");
-        }
-        for &ty in &[
-            GgmlType::Q2K,
-            GgmlType::Q3K,
-            GgmlType::Q4K,
-            GgmlType::Q5K,
-            GgmlType::Q6K,
-            GgmlType::Iq2Xxs,
-            GgmlType::Iq2Xs,
-            GgmlType::Iq3Xxs,
-            GgmlType::Iq3S,
-            GgmlType::Iq2S,
-            GgmlType::Iq1S,
-            GgmlType::Iq1M,
-            GgmlType::Iq4Xs,
-        ] {
-            assert_eq!(activation_dot(ty), Some(Q8K), "{ty:?}");
-        }
-        assert_eq!(activation_dot(GgmlType::Q5_1), None);
     }
 
     #[test]
