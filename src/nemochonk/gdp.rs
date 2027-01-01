@@ -1964,6 +1964,87 @@ pub(crate) fn rows4_exact_dot_tokens_xt<const T: usize>(
     }
 }
 
+/// Four rows of a packed-exact projection against one activation: the decode
+/// (T=1) form of [`rows4_exact_dot_tokens_xt`]. Per 256-column chunk the four
+/// rows are dequantized with `lm_loader::dequant` and scattered to
+/// column-major `dst[j*4+r]`, then one row-lane accumulator vector walks the
+/// columns ascending with separate multiply and add — bit-identical to the
+/// scalar per-row `dot` chain in attention.rs, four rows at a time.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn rows4_exact_dot_x(p: &PackedW, r0: usize, x: &[f32], out: &mut [f32; 4]) {
+    use std::arch::aarch64::*;
+    const CHUNK: usize = 256;
+    debug_assert!(r0 + 4 <= p.rows);
+    debug_assert_eq!(x.len(), p.cols);
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    // SAFETY: NEON is baseline on aarch64; every load reads in-bounds lanes
+    // (`x` is `cols` long, `dst` holds `4 * CHUNK` values) and the store
+    // writes four in-bounds lanes of `out`.
+    unsafe {
+        // The accumulator is declared inside the closure and returned by
+        // value: captured by reference it would live on the stack and cost a
+        // load+store roundtrip per column (the T>1 form amortizes that over
+        // the token lanes; T=1 cannot).
+        let acc = with_scratch(8 * CHUNK, |scratch| {
+            let (dst, tmps) = scratch.split_at_mut(4 * CHUNK);
+            let (t0, rest) = tmps.split_at_mut(CHUNK);
+            let (t1, rest) = rest.split_at_mut(CHUNK);
+            let (t2, t3) = rest.split_at_mut(CHUNK);
+            let mut acc = vdupq_n_f32(0.0);
+            let xp = x.as_ptr();
+            for c in 0..cols.div_ceil(CHUNK) {
+                let j0 = c * CHUNK;
+                let n = (cols - j0).min(CHUNK);
+                let cb = p.ty.row_bytes(n).expect("chunk aligns to the format block");
+                let j0b = p.ty.row_bytes(j0).expect("chunk start aligns");
+                for (r, t) in [&mut t0[..n], &mut t1[..n], &mut t2[..n], &mut t3[..n]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let base = (r0 + r) * row_bytes + j0b;
+                    lm_loader::ggml::dequant(p.ty, &p.data[base..base + cb], t)
+                        .expect("chunk dequantizes");
+                }
+                // Transpose the four row buffers to column-major dst four
+                // columns at a time; the scalar tail covers n % 4.
+                let mut j = 0;
+                while j + 4 <= n {
+                    // SAFETY: j + 4 <= n <= CHUNK, so each load reads four
+                    // in-bounds lanes of its row buffer and each store four
+                    // in-bounds lanes of dst.
+                    let w = transpose4x4(
+                        vld1q_f32(t0.as_ptr().add(j)),
+                        vld1q_f32(t1.as_ptr().add(j)),
+                        vld1q_f32(t2.as_ptr().add(j)),
+                        vld1q_f32(t3.as_ptr().add(j)),
+                    );
+                    for (l, wl) in w.iter().enumerate() {
+                        vst1q_f32(dst.as_mut_ptr().add((j + l) * 4), *wl);
+                    }
+                    j += 4;
+                }
+                while j < n {
+                    dst[j * 4] = t0[j];
+                    dst[j * 4 + 1] = t1[j];
+                    dst[j * 4 + 2] = t2[j];
+                    dst[j * 4 + 3] = t3[j];
+                    j += 1;
+                }
+                let dp = dst.as_ptr();
+                for j in 0..n {
+                    // SAFETY: j < n <= CHUNK, so j*4+4 <= 4*CHUNK = dst len;
+                    // j0 + j < cols = x len.
+                    let wv = vld1q_f32(dp.add(j * 4));
+                    acc = vaddq_f32(acc, vmulq_f32(wv, vdupq_n_f32(*xp.add(j0 + j))));
+                }
+            }
+            acc
+        });
+        vst1q_f32(out.as_mut_ptr(), acc);
+    }
+}
+
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut s = 0.0f32;
