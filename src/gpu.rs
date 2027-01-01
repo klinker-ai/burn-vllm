@@ -81,6 +81,25 @@ pub(crate) fn fold(n: u32) -> (u32, u32) {
     }
 }
 
+/// Output rows each `qmatmul` cube pass computes for kernel format `f` at row
+/// width `n`: past 512 rows the x loads shared across a pass amortize over
+/// several rows, by format group.
+fn rows_per_plane(f: u32, n: usize) -> usize {
+    use crate::quant::fmt;
+    if n < 512 {
+        1
+    } else if matches!(
+        f,
+        fmt::Q8_0 | fmt::MXFP4 | fmt::Q4_0 | fmt::IQ4_NL | fmt::Q5K | fmt::Q4K
+    ) {
+        4
+    } else if matches!(f, fmt::Q6K | fmt::Q3K | fmt::IQ3S | fmt::IQ2S | fmt::IQ3XXS) {
+        2
+    } else {
+        1
+    }
+}
+
 fn grid_1d(n: usize) -> CubeCount {
     let (x, y) = fold((n as u32).div_ceil(WG));
     CubeCount::Static(x, y, 1)
@@ -270,15 +289,7 @@ impl Gpu {
             1
         };
         let (threads, rows) = self.rows_cube();
-        let rpp = if matches!(w.fmt, 1 | 2 | 11 | 12) && w.n >= 512 {
-            4usize
-        } else if matches!(w.fmt, 3 | 6) && w.n >= 512 {
-            4usize
-        } else if matches!(w.fmt, 4 | 7 | 8 | 9 | 10) && w.n >= 512 {
-            2usize
-        } else {
-            1usize
-        };
+        let rpp = rows_per_plane(w.fmt, w.n);
         let (gx, gy) = fold((w.n as u32).div_ceil(rows * rpp as u32));
         let gz = (m as u32).div_ceil(maxm as u32);
         unsafe {
@@ -308,15 +319,7 @@ impl Gpu {
         assert!(m > 0 && w.n > 0 && w.k > 0 && x.len >= m * w.k);
         let out = self.alloc(m * w.n);
         let (threads, rows) = self.rows_cube();
-        let rpp = if matches!(w.fmt, 1 | 2 | 11 | 12) && w.n >= 512 {
-            4usize
-        } else if matches!(w.fmt, 3 | 6) && w.n >= 512 {
-            4usize
-        } else if matches!(w.fmt, 4 | 7 | 8 | 9 | 10) && w.n >= 512 {
-            2usize
-        } else {
-            1usize
-        };
+        let rpp = rows_per_plane(w.fmt, w.n);
         let (gx, gy) = fold((w.n as u32).div_ceil(rows * rpp as u32));
         // SAFETY: the assert above guarantees m, w.n, w.k > 0 and x.len >= m*w.k;
         // `out` is alloc(m*w.n), grid z = m gives each token its own slice and the
