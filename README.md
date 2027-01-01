@@ -10,8 +10,9 @@ JIT-compiled at runtime (NVRTC on CUDA, WGSL/SPIR-V on wgpu), so the build is a 
 - Model: `qwen35moe` GGUF (Qwen3.5-35B-A3B): 30 Gated-DeltaNet layers + 10 gated
   full-attention layers, 256-expert top-8 MoE with a gated shared expert.
 - Model: `qwen4exp` GGUF on Burn/CubeCL, with token-independent projections, streamed or
-  fully resident routed experts, PLE/GDN/QSA support and per-sequence GPU state. Its empirical
-  CPU comparison envelope and chunk-parity checks are recorded in `docs/kernel-specs.md`.
+  fully resident routed experts, PLE/GDN/QSA support and per-sequence GPU state. Its exactness
+  classes, empirical CPU comparison envelope and chunk-parity checks are recorded in
+  `docs/kernel-specs.md`.
 - Weight formats read directly from the GGUF: F32, Q8_0, MXFP4, Q5_K, Q6_K.
 - Single sequence, chunked prefill, paged KV cache (16-token blocks, FP16-packed K/V)
   with RadixAttention prefix reuse. Continuous batching is designed in
@@ -49,7 +50,9 @@ Options: `--model PATH`, `--temp/--top-k/--top-p/--seed` (`--temp 0` = greedy), 
 `--kv-quant auto|f16|q8` (`q8` cuts KV VRAM ~49%), `--kv-offload-mb N` (host-RAM Radix KV offload),
 `--mtp K`, `--no-think`, `--raw`. Multi-shard GGUFs (`*-00001-of-0000N.gguf`) merge automatically.
 For `qwen4exp`, `--expert-slots` accepts `0`/omitted for streaming or the full expert count for
-residency; partial expert caches are rejected.
+residency; partial expert caches are rejected. `--backend cpu` runs the native CPU reference
+path instead of the GPU forward (the rollback switch for the GPU exactness class); the GPU
+serve path serializes requests behind a model mutex (known limitation).
 
 
 ### Mistral Multimodal Embed (Clipstral)

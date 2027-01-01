@@ -711,7 +711,7 @@ bit identity is not part of the contract.
 
 ### 13.4 Qwen4 MoE and numerical controls
 
-Before a Qwen4 projection, activations are prepared for the source weight's GGML CPU
+Before a Qwen4 GPU projection, activations are prepared for the source weight's GGML CPU
 `vec_dot_type`, recorded centrally by `lm_loader::activation_dot`. F32, F16 and F8_E4M3
 use raw f32; BF16 uses round-to-nearest-even. Q4_0, Q8_0, Q5_0, Q2_0, MXFP4, NVFP4 and
 IQ4_NL use independent 32-element Q8_0 blocks with `d = amax/127`, an f16-rounded stored
@@ -762,9 +762,34 @@ bit-exact. Final-logit comparisons against the optimized CPU reference are:
 | RTX 3060, CUDA | 0.103899 / 1.05590 | 0.127375 / 1.38300 | 396 / 96 |
 | Radeon AI PRO R9700, wgpu | 0.110120 / 1.10951 | 0.140573 / 1.46290 | 533 / 111 |
 
-Both backends produce the reference greedy IDs `6` and `363`. Trace comparison covers
-only operations explicitly recorded by the GPU; it reports numerical differences and
-expert-ID mismatches but does not gate them. A selftest `PASS` therefore means the exact
-activation/boundary/chunk checks, matching final greedy IDs, and aggregate relative L2 at
-most `0.20`. It is not per-op equivalence, cross-backend bit identity, or a universal
-tolerance for other checkpoints and devices.
+Both backends produce the reference greedy IDs `6` and `363`.
+
+The Qwen4 GPU path ships two named exactness classes, gated the way vllm.cpp gates its
+arms: bit-exact arms by comparison, lossy arms by statistical evidence over many tokens.
+
+- `qwen4-bit-exact`: one-shot versus chunked prefill, independent sequences, and the
+  activation / f16 / launch-boundary / grouped-norm / QSA kernel checks. Gated by bit
+  comparison (`compare_exact`), never by tolerances.
+- `qwen4-cpu-ref` (lossy): the GPU forward against the native CPU reference
+  (`src/qwen4.rs`). Gated by a quality band (`reference_band_cpu` / `reference_band_gpu`
+  in `src/qwen4_gpu.rs`) over 32 teacher-forced tokens of a continuation the CPU
+  reference generates greedily: mean per-token relative L2 at most `0.20` and expert-ID
+  mismatch rate at most `0.40`. Both limits are PROVISIONAL — the band prints its
+  measured statistics and they must be calibrated against them before landing. The
+  single-prompt greedy-ID and relative-L2 checks remain as a smoke test; `compare_trace`
+  reports per-op differences and the expert mismatch rate without gating them, since one
+  prompt is not statistical evidence. Rollback switch: `--backend cpu` runs the native
+  CPU reference path in the same binary.
+
+The documented mismatch counts above show the router frequently selects different
+experts than the CPU reference, which is why this class is lossy and band-gated rather
+than tolerance-gated. A selftest `PASS` means the bit-exact class holds, the smoke
+checks hold, and the band is inside its limits. It is not per-op equivalence,
+cross-backend bit identity, or a universal tolerance for other checkpoints and devices.
+
+Known limitations: the qwen4exp serve path wraps the GPU model in a `Mutex` behind
+`serve_cpu`, serializing all requests. The native CPU reference keeps its own activation
+quantization (`quantize_act` in `src/qwen4.rs`), which for Q4_0, Q5_0, Q2_0, MXFP4,
+NVFP4 and F8_E4M3 weights differs from the GPU path's `lm_loader::activation_dot`
+mapping until that CPU-side change lands as its own PR; band numbers on such
+checkpoints conflate the two differences.
