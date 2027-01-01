@@ -190,6 +190,8 @@ struct Cli {
     #[arg(long)]
     model: Option<PathBuf>,
     /// Runtime: cuda, wgpu or cpu (default: cuda if built, else wgpu, else cpu).
+    /// qwen4exp has no CubeCL cpu runtime: `cpu` there selects the native CPU
+    /// reference path, which is also the default on builds without cuda/wgpu.
     #[arg(long)]
     backend: Option<String>,
     /// User message; repeat to test RadixAttention prefix reuse.
@@ -370,10 +372,29 @@ impl Cli {
     }
 }
 
+/// qwen4exp has two implementations: the native CPU reference (`src/qwen4.rs`)
+/// and the CubeCL GPU forward (`src/qwen4_gpu.rs`). Builds without CubeCL always
+/// take the CPU path; on CubeCL builds `--backend cpu` selects it (the CubeCL CPU
+/// runtime is not a qwen4exp backend), and builds without cuda/wgpu default to it
+/// since no GPU backend exists to run the forward.
+fn qwen4_native_cpu(args: &Cli, arch: &str) -> bool {
+    if arch != "qwen4exp" {
+        return false;
+    }
+    if !cfg!(feature = "cubecl") {
+        return true;
+    }
+    match args.backend.as_deref() {
+        Some("cpu") => true,
+        Some(_) => false,
+        None => !cfg!(any(feature = "cuda", feature = "wgpu")),
+    }
+}
+
 /// Native CPU architectures return from `main` before the CubeCL dispatch, so a run mode
 /// only the GPU block honours would be silently ignored there. `--selftest`/`--bench` run
 /// the kernel harness and have no CPU meaning; `bienenelfe1` has no serve path.
-fn check_run_mode(arch: &str, mode: &RunMode) -> Result<()> {
+fn check_run_mode(arch: &str, mode: &RunMode, qwen4_native: bool) -> Result<()> {
     let cpu_path = matches!(
         arch,
         "olala"
@@ -383,9 +404,7 @@ fn check_run_mode(arch: &str, mode: &RunMode) -> Result<()> {
             | "kolibri1"
             | "qwen35"
             | "nemochonk"
-    );
-    #[cfg(not(feature = "cubecl"))]
-    let cpu_path = cpu_path || arch == "qwen4exp";
+    ) || (arch == "qwen4exp" && qwen4_native);
     let flag = match mode {
         RunMode::Selftest => "--selftest",
         RunMode::Bench => "--bench",
@@ -645,7 +664,7 @@ fn main() -> Result<()> {
             threads::CpuBudget::resolve(args.cpu_threads, None, None, None)
         };
         budget.init();
-        check_run_mode("nemochonk", &args.run_mode())?;
+        check_run_mode("nemochonk", &args.run_mode(), false)?;
         return nemochonk::run(&args);
     }
     let disk_io = args.parse_disk_io()?;
@@ -662,7 +681,9 @@ fn main() -> Result<()> {
         Ok(g) => {
             let arch = g.architecture().unwrap_or("");
             let supports_streaming = (matches!(arch, "qwen35moe")
-                || (cfg!(feature = "cubecl") && matches!(arch, "qwen4exp")))
+                || (cfg!(feature = "cubecl")
+                    && matches!(arch, "qwen4exp")
+                    && !qwen4_native_cpu(&args, arch)))
                 && !matches!(mode, RunMode::Selftest | RunMode::Bench);
             let want_streaming = supports_streaming
                 && tier::resolve_disk_streaming(
@@ -698,7 +719,8 @@ fn main() -> Result<()> {
         resolved
     };
     cpu_budget.init();
-    check_run_mode(&gguf.architecture()?, &args.run_mode())?;
+    let arch = gguf.architecture()?;
+    check_run_mode(arch, &args.run_mode(), qwen4_native_cpu(&args, arch))?;
     if nemochonk::is_gguf_checkpoint(&gguf)? {
         return nemochonk::run_gguf(&args, gguf);
     }
@@ -775,7 +797,10 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let gguf = if cfg!(feature = "cubecl") && gguf.architecture()? == "qwen4exp" {
+    let gguf = if cfg!(feature = "cubecl")
+        && gguf.architecture()? == "qwen4exp"
+        && !qwen4_native_cpu(&args, "qwen4exp")
+    {
         gguf
     } else {
         lm_loader::Gguf::open(&model_path)
@@ -944,8 +969,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(not(feature = "cubecl"))]
-    if gguf.architecture()? == "qwen4exp" {
+    if qwen4_native_cpu(&args, gguf.architecture()?) {
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
         let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
             .iter()
@@ -1513,13 +1537,47 @@ mod tests {
             "qwen35",
             "nemochonk",
         ] {
-            assert!(check_run_mode(arch, &RunMode::Selftest).is_err(), "{arch}");
-            assert!(check_run_mode(arch, &RunMode::Bench).is_err(), "{arch}");
-            assert!(check_run_mode(arch, &RunMode::Generate).is_ok(), "{arch}");
+            assert!(
+                check_run_mode(arch, &RunMode::Selftest, false).is_err(),
+                "{arch}"
+            );
+            assert!(
+                check_run_mode(arch, &RunMode::Bench, false).is_err(),
+                "{arch}"
+            );
+            assert!(
+                check_run_mode(arch, &RunMode::Generate, false).is_ok(),
+                "{arch}"
+            );
         }
-        assert!(check_run_mode("bienenelfe1", &RunMode::Serve(addr)).is_err());
-        assert!(check_run_mode("olala", &RunMode::Serve(addr)).is_ok());
-        assert!(check_run_mode("qwen35moe", &RunMode::Selftest).is_ok());
+        assert!(check_run_mode("bienenelfe1", &RunMode::Serve(addr), false).is_err());
+        assert!(check_run_mode("olala", &RunMode::Serve(addr), false).is_ok());
+        assert!(check_run_mode("qwen35moe", &RunMode::Selftest, false).is_ok());
+        // qwen4exp rejects the kernel-harness modes only on the native CPU path;
+        // the GPU path runs its own selftest.
+        assert!(check_run_mode("qwen4exp", &RunMode::Selftest, true).is_err());
+        assert!(check_run_mode("qwen4exp", &RunMode::Bench, true).is_err());
+        assert!(check_run_mode("qwen4exp", &RunMode::Generate, true).is_ok());
+        assert!(check_run_mode("qwen4exp", &RunMode::Selftest, false).is_ok());
+    }
+
+    #[test]
+    fn qwen4_cpu_path_selection() {
+        let mut c = cli(false, false, None);
+        assert!(!qwen4_native_cpu(&c, "qwen35moe"));
+        if cfg!(feature = "cubecl") {
+            c.backend = Some("cpu".into());
+            assert!(qwen4_native_cpu(&c, "qwen4exp"));
+            c.backend = Some("cuda".into());
+            assert!(!qwen4_native_cpu(&c, "qwen4exp"));
+            c.backend = None;
+            assert_eq!(
+                qwen4_native_cpu(&c, "qwen4exp"),
+                !cfg!(any(feature = "cuda", feature = "wgpu"))
+            );
+        } else {
+            assert!(qwen4_native_cpu(&c, "qwen4exp"));
+        }
     }
 
     #[test]
