@@ -400,15 +400,22 @@ fn device(backend: Option<&str>) -> Result<cubecl::Device> {
     Ok(match backend {
         #[cfg(feature = "cuda")]
         Some("cuda") | None => cubecl::Device::Cuda(Default::default()),
+        #[cfg(feature = "hip")]
+        Some("hip") | Some("rocm") => cubecl::Device::Hip(Default::default()),
         #[cfg(feature = "wgpu")]
         Some("wgpu") => cubecl::Device::Wgpu(Default::default()),
         #[cfg(feature = "cpu")]
         Some("cpu") => cubecl::Device::Cpu(Default::default()),
-        #[cfg(all(feature = "wgpu", not(feature = "cuda")))]
+        #[cfg(all(feature = "wgpu", not(any(feature = "cuda", feature = "hip"))))]
         None => cubecl::Device::Wgpu(Default::default()),
-        #[cfg(all(feature = "cpu", not(any(feature = "cuda", feature = "wgpu"))))]
+        #[cfg(all(feature = "hip", not(any(feature = "cuda", feature = "wgpu"))))]
+        None => cubecl::Device::Hip(Default::default()),
+        #[cfg(all(
+            feature = "cpu",
+            not(any(feature = "cuda", feature = "wgpu", feature = "hip"))
+        ))]
         None => cubecl::Device::Cpu(Default::default()),
-        #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "cpu")))]
+        #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "cpu", feature = "hip")))]
         None => bail!("no GPU backend enabled in this build"),
         Some(b) => bail!("backend {b} not available in this build"),
     })
@@ -1119,7 +1126,7 @@ fn main() -> Result<()> {
             RunMode::Generate => "this model",
         };
         bail!(
-            "{what}: this build has no CubeCL backend (rebuild with --features cpu, cuda or wgpu)"
+            "{what}: this build has no CubeCL backend (rebuild with --features cpu, cuda, hip or wgpu)"
         );
     }
 
