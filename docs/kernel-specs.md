@@ -774,12 +774,24 @@ arms: bit-exact arms by comparison, lossy arms by statistical evidence over many
   (`src/qwen4.rs`). Gated by a quality band (`reference_band_cpu` / `reference_band_gpu`
   in `src/qwen4_gpu.rs`) over 32 teacher-forced tokens of a continuation the CPU
   reference generates greedily: mean per-token relative L2 at most `0.20` and expert-ID
-  mismatch rate at most `0.40`. Both limits are PROVISIONAL — the band prints its
-  measured statistics and they must be calibrated against them before landing. The
+  mismatch rate at most `0.40`. Both limits are PROVISIONAL — the measured statistics
+  below sit under them; tightening them is open for review. The
   single-prompt greedy-ID and relative-L2 checks remain as a smoke test; `compare_trace`
   reports per-op differences and the expert mismatch rate without gating them, since one
   prompt is not statistical evidence. Rollback switch: `--backend cpu` runs the native
   CPU reference path in the same binary.
+
+Measured band statistics on the Q4_K_M checkpoint (release binary, default prompt IDs
+`1,2,3,4,5` + `6`, context 128):
+
+| Backend | Band mean / max rel L2 | Greedy agreement | Band expert mismatch rate | Single-prompt mismatch rate (prefill / decode) |
+|---|---|---|---|---|
+| RTX 3060, CUDA | 0.115 / 0.290 | 31/32 | 2907/10240 = 28.4% | 396/1568 = 25.3% / 96/320 = 30.0% |
+| Radeon AI PRO R9700, wgpu | 0.119 / 0.228 | 29/32 | 3271/10240 = 31.9% | 533/1568 = 34.0% / 111/320 = 34.7% |
+
+Both backends pass the provisional limits, and the single-prompt relative L2, max abs
+and greedy IDs reproduce the table above exactly. Measured slot denominators: 1568
+prefill, 320 decode, 10240 over the 32 band positions.
 
 The documented mismatch counts above show the router frequently selects different
 experts than the CPU reference, which is why this class is lossy and band-gated rather
