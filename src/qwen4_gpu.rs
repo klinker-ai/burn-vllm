@@ -2215,9 +2215,9 @@ fn compare_trace(label: &str, got: &GpuTrace, want: &[(String, Vec<f32>)]) -> Re
         }
     }
     if expert_mismatches > 0 {
-        let rate = expert_mismatches as f64 / expert_slots.max(1) as f64;
+        let rate_pct = 100.0 * expert_mismatches as f64 / expert_slots.max(1) as f64;
         eprintln!(
-            "qwen4gpu trace {label}: WARNING: {expert_mismatches}/{expert_slots} expert ID slots mismatch ({rate:.1}%); trace coverage is partial and single-prompt mismatches are not gated — the qwen4-cpu-ref band gates the rate over many tokens"
+            "qwen4gpu trace {label}: WARNING: {expert_mismatches}/{expert_slots} expert ID slots mismatch ({rate_pct:.1}%); trace coverage is partial and single-prompt mismatches are not gated — the qwen4-cpu-ref band gates the rate over many tokens"
         );
     }
     Ok(())
@@ -2374,7 +2374,8 @@ fn reference_band_gpu(model: &Model, band: &BandRef) -> Result<()> {
     let mean_rel_l2 = sum_rel_l2 / n as f64;
     let rate = mismatches as f64 / slots.max(1) as f64;
     eprintln!(
-        "qwen4gpu selftest band: {n} tokens, mean rel_l2={mean_rel_l2:.6e} max rel_l2={max_rel_l2:.6e} greedy agree={greedy_agree}/{n} expert mismatch={mismatches}/{slots} ({rate:.1}%)"
+        "qwen4gpu selftest band: {n} tokens, mean rel_l2={mean_rel_l2:.6e} max rel_l2={max_rel_l2:.6e} greedy agree={greedy_agree}/{n} expert mismatch={mismatches}/{slots} ({:.1}%)",
+        rate * 100.0
     );
     ensure!(
         mean_rel_l2 <= REFERENCE_REL_L2_LIMIT,
