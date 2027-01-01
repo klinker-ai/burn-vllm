@@ -35,6 +35,8 @@ mod quant;
 mod qwen35;
 mod qwen4;
 #[cfg(feature = "cubecl")]
+mod qwen4_gpu;
+#[cfg(feature = "cubecl")]
 mod radix;
 mod sampler;
 #[cfg(feature = "cubecl")]
@@ -45,6 +47,8 @@ mod tier;
 mod tokenizer;
 mod vec;
 
+#[cfg(feature = "cubecl")]
+use anyhow::ensure;
 use anyhow::{Result, bail};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::OnceLock;
@@ -186,6 +190,8 @@ struct Cli {
     #[arg(long)]
     model: Option<PathBuf>,
     /// Runtime: cuda, wgpu or cpu (default: cuda if built, else wgpu, else cpu).
+    /// qwen4exp has no CubeCL cpu runtime: `cpu` there selects the native CPU
+    /// reference path, which is also the default on builds without cuda/wgpu.
     #[arg(long)]
     backend: Option<String>,
     /// User message; repeat to test RadixAttention prefix reuse.
@@ -366,21 +372,39 @@ impl Cli {
     }
 }
 
+/// qwen4exp has two implementations: the native CPU reference (`src/qwen4.rs`)
+/// and the CubeCL GPU forward (`src/qwen4_gpu.rs`). Builds without CubeCL always
+/// take the CPU path; on CubeCL builds `--backend cpu` selects it (the CubeCL CPU
+/// runtime is not a qwen4exp backend), and builds without cuda/wgpu default to it
+/// since no GPU backend exists to run the forward.
+fn qwen4_native_cpu(args: &Cli, arch: &str) -> bool {
+    if arch != "qwen4exp" {
+        return false;
+    }
+    if !cfg!(feature = "cubecl") {
+        return true;
+    }
+    match args.backend.as_deref() {
+        Some("cpu") => true,
+        Some(_) => false,
+        None => !cfg!(any(feature = "cuda", feature = "wgpu")),
+    }
+}
+
 /// Native CPU architectures return from `main` before the CubeCL dispatch, so a run mode
 /// only the GPU block honours would be silently ignored there. `--selftest`/`--bench` run
 /// the kernel harness and have no CPU meaning; `bienenelfe1` has no serve path.
-fn check_run_mode(arch: &str, mode: &RunMode) -> Result<()> {
+fn check_run_mode(arch: &str, mode: &RunMode, qwen4_native: bool) -> Result<()> {
     let cpu_path = matches!(
         arch,
         "olala"
             | "hy_v4_flash"
             | "inkling2_loop"
-            | "qwen4exp"
             | "bienenelfe1"
             | "kolibri1"
             | "qwen35"
             | "nemochonk"
-    );
+    ) || (arch == "qwen4exp" && qwen4_native);
     let flag = match mode {
         RunMode::Selftest => "--selftest",
         RunMode::Bench => "--bench",
@@ -640,7 +664,7 @@ fn main() -> Result<()> {
             threads::CpuBudget::resolve(args.cpu_threads, None, None, None)
         };
         budget.init();
-        check_run_mode("nemochonk", &args.run_mode())?;
+        check_run_mode("nemochonk", &args.run_mode(), false)?;
         return nemochonk::run(&args);
     }
     let disk_io = args.parse_disk_io()?;
@@ -656,8 +680,11 @@ fn main() -> Result<()> {
     let gguf = match lm_loader::Gguf::open_streaming(&model_path) {
         Ok(g) => {
             let arch = g.architecture().unwrap_or("");
-            let supports_streaming =
-                matches!(arch, "qwen35moe") && !matches!(mode, RunMode::Selftest | RunMode::Bench);
+            let supports_streaming = (matches!(arch, "qwen35moe")
+                || (cfg!(feature = "cubecl")
+                    && matches!(arch, "qwen4exp")
+                    && !qwen4_native_cpu(&args, arch)))
+                && !matches!(mode, RunMode::Selftest | RunMode::Bench);
             let want_streaming = supports_streaming
                 && tier::resolve_disk_streaming(
                     disk_io,
@@ -692,7 +719,8 @@ fn main() -> Result<()> {
         resolved
     };
     cpu_budget.init();
-    check_run_mode(&gguf.architecture()?, &args.run_mode())?;
+    let arch = gguf.architecture()?;
+    check_run_mode(arch, &args.run_mode(), qwen4_native_cpu(&args, arch))?;
     if nemochonk::is_gguf_checkpoint(&gguf)? {
         return nemochonk::run_gguf(&args, gguf);
     }
@@ -769,8 +797,15 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let gguf = lm_loader::Gguf::open(&model_path)
-        .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?;
+    let gguf = if cfg!(feature = "cubecl")
+        && gguf.architecture()? == "qwen4exp"
+        && !qwen4_native_cpu(&args, "qwen4exp")
+    {
+        gguf
+    } else {
+        lm_loader::Gguf::open(&model_path)
+            .or_else(|_| lm_loader::Gguf::open_allow_split(&model_path))?
+    };
     // Hy4-flash CPU forward (P2): greedy decode with explicit prompt IDs.
     if gguf.architecture()? == "hy_v4_flash" {
         let cfg = hy4::Config::from_gguf(&gguf)?;
@@ -934,8 +969,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if gguf.architecture()? == "qwen4exp" {
+    if qwen4_native_cpu(&args, gguf.architecture()?) {
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+            .iter()
+            .filter_map(|s| tok.token_id(s))
+            .chain([tok.eos])
+            .collect();
         let text = if args.raw {
             args.prompts[0].clone()
         } else {
@@ -950,6 +990,8 @@ fn main() -> Result<()> {
         };
         let model = qwen4::Model::new(&gguf)?;
         if let Some(addr) = args.serve {
+            let mut opts = cpu_options(&args, addr, "burn-vllm-qwen4exp");
+            opts.base.stop = stop.clone();
             return server::serve_cpu(
                 CpuAdapter {
                     model,
@@ -958,7 +1000,7 @@ fn main() -> Result<()> {
                     decode: |m, st, token| m.forward(st, &[token]),
                 },
                 tok,
-                cpu_options(&args, addr, "burn-vllm-qwen4exp"),
+                opts,
             );
         }
         let mut st = qwen4::State::new(model.config());
@@ -974,10 +1016,16 @@ fn main() -> Result<()> {
         let mut generated = 0usize;
         for _ in 0..args.n {
             let next = sampler.sample(&logits);
+            if stop.contains(&next) {
+                eprintln!("qwen4exp: stop token {next} after {generated} tokens");
+                break;
+            }
             print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
             std::io::stdout().flush().ok();
             generated += 1;
-            logits = model.forward(&mut st, &[next])?;
+            if generated < args.n {
+                logits = model.forward(&mut st, &[next])?;
+            }
         }
         println!();
         let secs = started.elapsed().as_secs_f64();
@@ -1127,10 +1175,26 @@ fn main() -> Result<()> {
     {
         let gpu = gpu::Gpu::new(device(args.backend.as_deref())?);
         eprintln!("device: {} (plane {})", gpu.client.name(), gpu.plane);
+        if gguf.architecture()? == "qwen4exp" {
+            ensure!(args.mtp == 0, "--mtp is not supported for qwen4exp yet");
+        }
         if mode == RunMode::Selftest {
+            if gguf.architecture()? == "qwen4exp" {
+                let opts = model::LoadOptions {
+                    expert_slots: args.expert_slots,
+                    vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+                    max_ctx: args.ctx,
+                    ..Default::default()
+                };
+                return qwen4_gpu::selftest(gpu, gguf, &opts);
+            }
             return selftest::run(&gpu, &gguf);
         }
         if mode == RunMode::Bench {
+            ensure!(
+                gguf.architecture()? != "qwen4exp",
+                "--bench is not supported for qwen4exp yet"
+            );
             return selftest::bench(&gpu, &gguf);
         }
         if gguf.architecture()? == "mistral_contrastive" {
@@ -1147,7 +1211,128 @@ fn main() -> Result<()> {
             };
             return embed::run(gpu, gguf, &opts);
         }
-        let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
+        let tok = if gguf.architecture()? == "qwen4exp" {
+            match args.tokenizer.as_deref() {
+                Some(path) => tokenizer::Tokenizer::from_hf_json(path)?,
+                None => tokenizer::Tokenizer::from_gguf(&gguf)?,
+            }
+        } else {
+            tokenizer::Tokenizer::from_gguf(&gguf)?
+        };
+        if gguf.architecture()? == "qwen4exp" {
+            let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+                .iter()
+                .filter_map(|s| tok.token_id(s))
+                .chain([tok.eos])
+                .collect();
+            let opts = model::LoadOptions {
+                expert_slots: args.expert_slots,
+                vram_budget: args.vram_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
+                max_ctx: args.ctx,
+                ..Default::default()
+            };
+            let model = qwen4_gpu::Model::load(gpu, gguf, &opts)?;
+            let text = if args.raw {
+                args.prompts[0].clone()
+            } else {
+                generate::chat_prompt([("user", args.prompts[0].as_str())], !args.no_think)
+            };
+            let prompt = match std::env::var("QWEN4_PROMPT_IDS") {
+                Ok(v) => v
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u32>().ok())
+                    .collect(),
+                Err(_) => tok.encode(&text)?,
+            };
+            ensure!(!prompt.is_empty(), "qwen4exp prompt is empty");
+            if let RunMode::Serve(addr) = mode {
+                let mut opts = cpu_options(&args, addr, "burn-vllm-qwen4exp");
+                opts.ctx = model.max_ctx();
+                opts.base.stop = stop;
+                return server::serve_cpu(
+                    CpuAdapter {
+                        model: std::sync::Mutex::new(model),
+                        new_state: |m: &std::sync::Mutex<qwen4_gpu::Model>| {
+                            // The guard only lends &Model (every forward takes &self), so a
+                            // poisoned lock does not imply a corrupted model; panicking here
+                            // would fail every later request, not just the one that panicked.
+                            m.lock().unwrap_or_else(|e| e.into_inner()).new_state()
+                        },
+                        prefill: |m, st, chunk| {
+                            m.lock()
+                                .map_err(|_| anyhow::anyhow!("qwen4exp model lock poisoned"))?
+                                .forward(st, chunk)
+                        },
+                        decode: |m, st, token| {
+                            m.lock()
+                                .map_err(|_| anyhow::anyhow!("qwen4exp model lock poisoned"))?
+                                .forward(st, &[token])
+                        },
+                    },
+                    tok,
+                    opts,
+                );
+            }
+            let mut st = model.new_state();
+            let prefill_started = Instant::now();
+            let mut sampler = sampler::Sampler::new(args.sampling());
+            let greedy = sampler.mode() == sampler::SamplingMode::Greedy
+                && std::env::var_os("QWEN4_NO_GPU_ARGMAX").is_none();
+            let mut generated = 0usize;
+            let prefill_secs;
+            let decode_started;
+            if greedy {
+                // GPU-side argmax: only the 4-byte token ID is read back per forward,
+                // not the full-vocabulary logits.
+                let mut next = 0u32;
+                for chunk in prompt.chunks(args.chunk.max(1)) {
+                    next = model.forward_greedy(&mut st, chunk)?;
+                }
+                prefill_secs = prefill_started.elapsed().as_secs_f64();
+                decode_started = Instant::now();
+                for _ in 0..args.n {
+                    if stop.contains(&next) {
+                        eprintln!("qwen4exp: stop token {next} after {generated} tokens");
+                        break;
+                    }
+                    print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+                    std::io::stdout().flush().ok();
+                    generated += 1;
+                    if generated < args.n {
+                        next = model.forward_greedy(&mut st, &[next])?;
+                    }
+                }
+            } else {
+                let mut logits = Vec::new();
+                for chunk in prompt.chunks(args.chunk.max(1)) {
+                    logits = model.forward(&mut st, chunk)?;
+                }
+                prefill_secs = prefill_started.elapsed().as_secs_f64();
+                decode_started = Instant::now();
+                for _ in 0..args.n {
+                    let next = sampler.sample(&logits);
+                    if stop.contains(&next) {
+                        eprintln!("qwen4exp: stop token {next} after {generated} tokens");
+                        break;
+                    }
+                    print!("{}", String::from_utf8_lossy(&tok.token_bytes(next)));
+                    std::io::stdout().flush().ok();
+                    generated += 1;
+                    if generated < args.n {
+                        logits = model.forward(&mut st, &[next])?;
+                    }
+                }
+            }
+            println!();
+            let decode_secs = decode_started.elapsed().as_secs_f64();
+            eprintln!(
+                "qwen4exp prefill: {} tok in {prefill_secs:.2}s ({:.2} tok/s) | decode: {generated} tok in {decode_secs:.2}s ({:.2} tok/s)",
+                prompt.len(),
+                prompt.len() as f64 / prefill_secs.max(1e-6),
+                generated as f64 / decode_secs.max(1e-6)
+            );
+            return Ok(());
+        }
         let kv_quant = args.parse_kv_quant()?;
         // The loader reserves MTP capacity from the requested value; only the loaded model can
         // tell us whether the head exists, so decoding uses the clamped `spec_k` below.
@@ -1347,19 +1532,52 @@ mod tests {
             "olala",
             "hy_v4_flash",
             "inkling2_loop",
-            "qwen4exp",
             "bienenelfe1",
             "kolibri1",
             "qwen35",
             "nemochonk",
         ] {
-            assert!(check_run_mode(arch, &RunMode::Selftest).is_err(), "{arch}");
-            assert!(check_run_mode(arch, &RunMode::Bench).is_err(), "{arch}");
-            assert!(check_run_mode(arch, &RunMode::Generate).is_ok(), "{arch}");
+            assert!(
+                check_run_mode(arch, &RunMode::Selftest, false).is_err(),
+                "{arch}"
+            );
+            assert!(
+                check_run_mode(arch, &RunMode::Bench, false).is_err(),
+                "{arch}"
+            );
+            assert!(
+                check_run_mode(arch, &RunMode::Generate, false).is_ok(),
+                "{arch}"
+            );
         }
-        assert!(check_run_mode("bienenelfe1", &RunMode::Serve(addr)).is_err());
-        assert!(check_run_mode("olala", &RunMode::Serve(addr)).is_ok());
-        assert!(check_run_mode("qwen35moe", &RunMode::Selftest).is_ok());
+        assert!(check_run_mode("bienenelfe1", &RunMode::Serve(addr), false).is_err());
+        assert!(check_run_mode("olala", &RunMode::Serve(addr), false).is_ok());
+        assert!(check_run_mode("qwen35moe", &RunMode::Selftest, false).is_ok());
+        // qwen4exp rejects the kernel-harness modes only on the native CPU path;
+        // the GPU path runs its own selftest.
+        assert!(check_run_mode("qwen4exp", &RunMode::Selftest, true).is_err());
+        assert!(check_run_mode("qwen4exp", &RunMode::Bench, true).is_err());
+        assert!(check_run_mode("qwen4exp", &RunMode::Generate, true).is_ok());
+        assert!(check_run_mode("qwen4exp", &RunMode::Selftest, false).is_ok());
+    }
+
+    #[test]
+    fn qwen4_cpu_path_selection() {
+        let mut c = cli(false, false, None);
+        assert!(!qwen4_native_cpu(&c, "qwen35moe"));
+        if cfg!(feature = "cubecl") {
+            c.backend = Some("cpu".into());
+            assert!(qwen4_native_cpu(&c, "qwen4exp"));
+            c.backend = Some("cuda".into());
+            assert!(!qwen4_native_cpu(&c, "qwen4exp"));
+            c.backend = None;
+            assert_eq!(
+                qwen4_native_cpu(&c, "qwen4exp"),
+                !cfg!(any(feature = "cuda", feature = "wgpu"))
+            );
+        } else {
+            assert!(qwen4_native_cpu(&c, "qwen4exp"));
+        }
     }
 
     #[test]

@@ -865,6 +865,16 @@ impl<'a> Model<'a> {
         };
         let t = src.tensor("per_layer_token_embd.weight")?;
         let raw = src.bytes(t);
+        let scale = if src.tensors.contains_key("per_layer_token_embd.scale") {
+            let info = src.tensor("per_layer_token_embd.scale")?;
+            ensure!(
+                info.ty == GgmlType::F32 && info.numel() == 1,
+                "PLE scale must be one F32 value"
+            );
+            src.read_f32("per_layer_token_embd.scale")?[0]
+        } else {
+            1.0
+        };
         let hd = cfg.ple_head_dim;
         let width = hd * cfg.ple_heads;
         ensure!(t.dims[0] as usize == hd, "PLE table head width mismatch");
@@ -876,6 +886,9 @@ impl<'a> Model<'a> {
                 ensure!(row < t.dims[1] as usize, "PLE row {row} out of range");
                 let dst = &mut out[ti * width + h * hd..ti * width + (h + 1) * hd];
                 dequant_row(t.ty, &raw[row * rb..(row + 1) * rb], dst);
+                for value in dst.iter_mut() {
+                    *value *= scale;
+                }
             }
         }
         Ok(out)
@@ -1587,6 +1600,7 @@ impl<'a> Model<'a> {
         // Router over the whole prompt block in one matvec batch; the per-token
         // softmax / top-k below is unchanged.
         let router = self.mat(&format!("{b}ffn_gate_inp.weight"), x)?;
+        trace_push(trace, format!("ffn_router-{li}"), &router);
         let mut order = vec![0usize; n * n_used];
         let mut weights = vec![0.0f32; n * n_used];
         for t in 0..n {

@@ -36,6 +36,15 @@ pub enum GpuPath {
     DequantF32,
 }
 
+/// Activation format selected by GGML's CPU `vec_dot_type` traits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActivationDot {
+    F32,
+    Bf16,
+    Q8_0,
+    Q8K,
+}
+
 /// A per-format codebook.
 ///
 /// The IQ grids are `u32` tables except IQ2_S, whose 64-bit entries the GPU
@@ -456,6 +465,38 @@ pub static FORMATS: &[FormatSpec] = &[
 /// Metadata for `ty`.
 pub fn spec(ty: GgmlType) -> &'static FormatSpec {
     &FORMATS[ty.index()]
+}
+
+/// Activation format GGML's CPU `vec_dot_type` requires for the dot against
+/// `ty` weights; the Qwen4 GPU path prepares activations to match.
+///
+/// `None` marks Q8_1 dots, which this workspace does not implement.
+pub fn activation_dot(ty: GgmlType) -> Option<ActivationDot> {
+    match ty {
+        GgmlType::F32 | GgmlType::F16 | GgmlType::F8E4M3 => Some(ActivationDot::F32),
+        GgmlType::Bf16 => Some(ActivationDot::Bf16),
+        GgmlType::Q4_0
+        | GgmlType::Q8_0
+        | GgmlType::Q5_0
+        | GgmlType::Q2_0
+        | GgmlType::Mxfp4
+        | GgmlType::Nvfp4
+        | GgmlType::Iq4Nl => Some(ActivationDot::Q8_0),
+        GgmlType::Q3K
+        | GgmlType::Q4K
+        | GgmlType::Q5K
+        | GgmlType::Q6K
+        | GgmlType::Q2K
+        | GgmlType::Iq3S
+        | GgmlType::Iq3Xxs
+        | GgmlType::Iq2S
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq1S
+        | GgmlType::Iq1M
+        | GgmlType::Iq4Xs => Some(ActivationDot::Q8K),
+        GgmlType::Q5_1 => None,
+    }
 }
 
 /// The format with GGUF type id `id`, if any.

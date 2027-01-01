@@ -625,3 +625,183 @@ implement; every other site derives from the row or fails visibly.
 Everything else - GGUF ids, validation, host dequant dispatch, codebook
 ownership, the startup `quant:` report - is derived. A format that compiles but
 runs a fallback is visible, not silent.
+
+## 13. Qwen4 (`qwen4exp`) model kernels
+
+The Qwen4 kernels in `src/kernels.rs` implement the text forward path represented by
+`src/qwen4.rs` and llama.cpp's `qwen4exp` graph. Device buffers are row-major and all
+activations and recurrent state are `f32`. Quantized projections use the generic matmul
+and grouped-MoE contracts in sections 1 and 5.
+
+### 13.1 Hyper-connections and PLE
+
+- `q4_hc_init` broadcasts each token embedding into `hc` identical residual
+  streams: `res[r, s, d] = emb[r, d]` for every stream `s`, over
+  `total = rows*hc*hidden` elements guarded by `i < total`.
+- `q4_grouped_norm` independently normalizes each `[row, group]` slice of width `D`.
+  For group `g`, the weight slice is `w[g*D..(g+1)*D]`, not the corresponding slice of
+  the input row. One cube performs a lane-strided `f32` sum of squares followed by
+  `cube_sum`; the output is `x * rsqrt(sum/D + eps) * w`.
+- `q4_hc_down_split` computes `v = scale*x`, then `lo = silu(v)` for the low-rank columns
+  and `inject = v` for the remaining columns. `q4_silu` is the standalone elementwise
+  form, `out[i] = silu(scale * x[i])` for `i < n`, used at the output head's low-rank
+  projection where the fused split does not apply. `q4_hc_gate_mix` sums
+  `xn[r,s,d] * sigmoid(gate[r,s,d])` over streams in ascending `s` order and multiplies
+  by `scale`. `q4_hc_combine` adds
+  `block_out[r,d] * (2*sigmoid(inject[r,s]))` to each residual stream.
+- `q4_ple_gate` reduces `dot(key_n, query_n)` over one hidden-width stream, divides by
+  `sqrt(D)`, and applies `sigmoid(sign(dot)*sqrt(max(abs(dot), 1e-6)))` to the value
+  stream. `q4_ple_conv` evaluates the dilated causal convolution sequentially in token
+  order for each channel, adds both the gated value and `silu(conv)` to the residual,
+  then shifts the channel's history by one row. Convolution weights use
+  `w[channel*kernel + tap]`. When `per_layer_token_embd.scale` is present, it must
+  contain one F32 value and multiplies every gathered PLE row in both CPU and GPU paths.
+
+### 13.2 Qwen4 gated delta net
+
+- `q4_gdn_conv_split` applies the causal depthwise convolution to the Q/K/V prefix and
+  copies the unmodified Z tail. History is oldest-first and weights use
+  `w[channel*kernel + lag]`.
+- `q4_gdn_recurrent` uses one cube per value head and one thread per state row. For value
+  head `h`, key head `kh = h % NK`. Q and K are normalized over `DK` with
+  `rsqrt(mean(x^2) + eps/DK) / sqrt(DK)`. For each token, in order:
+  1. Multiply every state element by `exp(ssm_a[h] * softplus(alpha[h] + dt_bias[h]))`.
+  2. For row `j`, compute `delta[j] = (v[j] - sum_i S[j,i]*k[i]) * sigmoid(beta[h])`,
+     with the sum in ascending `i` order.
+  3. Update `S[j,i] += k[i]*delta[j]`, then compute
+     `o[j] = sum_i S[j,i]*q[i] / sqrt(DK)` in ascending `i` order.
+  4. RMS-normalize `o` over the head and write
+     `o[j] * rsqrt(mean(o^2)+eps) * norm_w[j] * sigmoid(z[j])`.
+
+The state layout is `[NV, DK, DK]`, row-major; it is not the column-major recurrence used
+by the generic Qwen3.5 GDN kernel. Norm and dot reductions use device `f32` tree/lane
+reductions, while the CPU reference uses scalar loops and `f64` for some norm sums, so
+bit identity is not part of the contract.
+
+### 13.3 Full attention and QSA
+
+- `q4_full_norm` independently RMS-normalizes Q and K with their respective weights,
+  stores both normalized RoPE partners before rotation, and applies text IMRoPE. Text
+  uses the same position on every M-RoPE axis, so section selection does not change the
+  angle: `angle = position * theta^(-2*j/rope_dim)`, with NeoX partners
+  `(j, j+rope_dim/2)`. The output gate is the unnormalized second half of Q.
+- `q4_store_kv` rounds stored K and V through `f16` and back to `f32`. Cache layout is
+  `[max_ctx, NKV*HD]`. The current attention kernel requires `HD = 256`. Loading rejects
+  odd RoPE dimensions and dimensions exceeding the full-attention or QSA indexer head;
+  dimension zero disables rotation.
+- QSA stores raw, pre-norm/pre-RoPE indexer keys per layer with `q4_store_rows`, which
+  copies `t` rows of `width` f32 into the cache at row offset `pos0` without
+  normalization or the f16 rounding `q4_store_kv` applies. It guards only
+  `i < t*width`: the caller must ensure `pos0 + t` fits the cache's `max_ctx` rows,
+  which `src/qwen4_gpu.rs` enforces with its context-length `ensure!` before every
+  forward. `q4_qsa_pool` averages each
+  complete `ratio`-token block, RMS-normalizes it, and applies RoPE at the block's first
+  position. Incomplete blocks remain zero. `q4_qsa_query` normalizes and rotates each
+  indexer query head at its token position.
+- `q4_qsa_scores` computes `sum_h max(0, dot(q[h], pooled[p])) / sqrt(idx_dim)` only for
+  complete blocks visible to the token. `q4_qsa_sel` selects descending scores with lower
+  block indices winning ties, keeps `top_k/ratio` blocks, and always keeps the incomplete
+  causal tail. Its mask layout is `[token, max_ctx]`, with `0` for kept positions and
+  `-1e30` for dropped positions.
+- `q4_attention_scores` evaluates kept QK dots in ascending key order and stores their
+  maximum. `q4_attention_value` then makes two ascending passes: a compensated sum of
+  `exp(score-max)` followed by value accumulation using the reciprocal denominator.
+  Future and dropped keys contribute to neither pass. The final output is multiplied
+  elementwise by `sigmoid(gate)`. Dense layers use an explicit all-zero (all-keep) mask.
+
+### 13.4 Qwen4 MoE and numerical controls
+
+Before a Qwen4 GPU projection, activations are prepared for the source weight's GGML CPU
+`vec_dot_type`, recorded centrally by `lm_loader::activation_dot`. F32, F16 and F8_E4M3
+use raw f32; BF16 uses round-to-nearest-even. Q4_0, Q8_0, Q5_0, Q2_0, MXFP4, NVFP4 and
+IQ4_NL use independent 32-element Q8_0 blocks with `d = amax/127`, an f16-rounded stored
+scale, codes from the unrounded inverse scale, and explicit sign-preserving ties-away
+rounding. Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and the registered IQ K-quant formats use
+independent 256-element Q8_K blocks: the signed value with largest magnitude selects
+`iscale = -127/max`, `scale = 1/iscale`, and codes use fused round-to-nearest-even before
+clamping to 127; the dot receives `scale*code`. Q5_1/Q8_1 dots are rejected. The Qwen4
+weight wrapper retains this activation type even when the weight itself is host-
+dequantized to F32. Grouped expert gate/up and down projections apply the same preparation
+to their respective inputs.
+
+The F32 router disables implicit FMA contraction and uses sequential Neumaier
+accumulation; each explicitly rounded product and its explicit FMA-derived error are
+accumulated separately. Every dense projection row uses the single-token `qmatmul`
+template (`maxm = 1`), with tokens assigned to independent grid-Z slices. This avoids
+cross-row template changes and Burn GEMM so one-shot and chunked prefill have the same
+reduction order; grouped experts likewise use one pair per descriptor tile.
+
+Folded launches use a balanced two-dimensional decomposition. Every Qwen4 kernel whose
+cube index comes from that decomposition also checks its logical cube count before any
+buffer access, so padding cubes cannot read or write past the allocation.
+
+`q4_sigmoid_vec` computes the shared-expert gate as `sigmoid(dot(w, x[row]))`, reusing
+one hidden-width `w` for every row. `q4_combine_topk` accumulates routed experts in
+ascending top-k slot order. The shared output is scaled by its gate with `q4_scale_rows`
+(`out[r, c] *= scale[r]` over a `[rows, cols]` matrix, guarded by `i < rows*cols`) and
+added afterward.
+Expert IDs may be compacted on the host for streamed weights, but pair order and router
+weights must remain unchanged; per-block scale packing must satisfy
+`fmt::scale_block_align` for every expert.
+
+Current negative controls cover exact Q8_0 ties and signed zero, f16 edges, direct
+projection/subsystem chunk parity from zero and from nonzero (warmed) state, dense and
+QSA attention chunk parity, distinct per-group norm weights, incomplete QSA pooled
+blocks and score ties, independent sequences, context-limit accept/reject, 65,537-cube
+sentinel tails, and host-side repeated-expert compaction (the `compact_expert_ids` unit
+test).
+
+On the supplied Q4_K_M checkpoint with tokens `1,2,3,4,5` followed by `6`, context 128,
+both CUDA on an RTX 3060 and wgpu/SPIR-V on a Radeon AI PRO R9700 pass activation, f16,
+launch-boundary, direct chunk, and full one-shot-versus-sequential chunk checks. Direct
+chunk comparisons have maximum absolute difference zero and full GPU chunk parity is
+bit-exact. Final-logit comparisons against the optimized CPU reference are:
+
+| Backend | Prefill relative L2 / max abs | Decode relative L2 / max abs | Expert ID mismatches (prefill / decode) |
+|---|---|---|---|
+| RTX 3060, CUDA | 0.103899 / 1.05590 | 0.127375 / 1.38300 | 396 / 96 |
+| Radeon AI PRO R9700, wgpu | 0.110120 / 1.10951 | 0.140573 / 1.46290 | 533 / 111 |
+
+Both backends produce the reference greedy IDs `6` and `363`.
+
+The Qwen4 GPU path ships two named exactness classes, gated the way vllm.cpp gates its
+arms: bit-exact arms by comparison, lossy arms by statistical evidence over many tokens.
+
+- `qwen4-bit-exact`: one-shot versus chunked prefill, independent sequences, and the
+  activation / f16 / launch-boundary / grouped-norm / QSA kernel checks. Gated by bit
+  comparison (`compare_exact`), never by tolerances.
+- `qwen4-cpu-ref` (lossy): the GPU forward against the native CPU reference
+  (`src/qwen4.rs`). Gated by a quality band (`reference_band_cpu` / `reference_band_gpu`
+  in `src/qwen4_gpu.rs`) over 32 teacher-forced tokens of a continuation the CPU
+  reference generates greedily: mean per-token relative L2 at most `0.20` and expert-ID
+  mismatch rate at most `0.40`. Both limits are PROVISIONAL — the measured statistics
+  below sit under them; tightening them is open for review. The
+  single-prompt greedy-ID and relative-L2 checks remain as a smoke test; `compare_trace`
+  reports per-op differences and the expert mismatch rate without gating them, since one
+  prompt is not statistical evidence. Rollback switch: `--backend cpu` runs the native
+  CPU reference path in the same binary.
+
+Measured band statistics on the Q4_K_M checkpoint (release binary, default prompt IDs
+`1,2,3,4,5` + `6`, context 128):
+
+| Backend | Band mean / max rel L2 | Greedy agreement | Band expert mismatch rate | Single-prompt mismatch rate (prefill / decode) |
+|---|---|---|---|---|
+| RTX 3060, CUDA | 0.115 / 0.290 | 31/32 | 2907/10240 = 28.4% | 396/1568 = 25.3% / 96/320 = 30.0% |
+| Radeon AI PRO R9700, wgpu | 0.119 / 0.228 | 29/32 | 3271/10240 = 31.9% | 533/1568 = 34.0% / 111/320 = 34.7% |
+
+Both backends pass the provisional limits, and the single-prompt relative L2, max abs
+and greedy IDs reproduce the table above exactly. Measured slot denominators: 1568
+prefill, 320 decode, 10240 over the 32 band positions.
+
+The documented mismatch counts above show the router frequently selects different
+experts than the CPU reference, which is why this class is lossy and band-gated rather
+than tolerance-gated. A selftest `PASS` means the bit-exact class holds, the smoke
+checks hold, and the band is inside its limits. It is not per-op equivalence,
+cross-backend bit identity, or a universal tolerance for other checkpoints and devices.
+
+Known limitations: the qwen4exp serve path wraps the GPU model in a `Mutex` behind
+`serve_cpu`, serializing all requests. The native CPU reference keeps its own activation
+quantization (`quantize_act` in `src/qwen4.rs`), which for Q4_0, Q5_0, Q2_0, MXFP4,
+NVFP4 and F8_E4M3 weights differs from the GPU path's `lm_loader::activation_dot`
+mapping until that CPU-side change lands as its own PR; band numbers on such
+checkpoints conflate the two differences.
