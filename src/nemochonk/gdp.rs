@@ -1692,6 +1692,7 @@ unsafe fn fused_dot_q5k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4
                 d1[r] = d[r] * sc as f32;
                 m1[r] = dmin[r] * m as f32;
             }
+            let sh = vdupq_n_s8(-(s as i8));
             for h in 0..2usize {
                 let mut vs = [[vdupq_n_f32(0.0); 4]; 4];
                 for r in 0..nrows {
@@ -1704,10 +1705,7 @@ unsafe fn fused_dot_q5k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4
                         vshrq_n_u8::<4>(qlv)
                     };
                     let lo = vandq_u8(nib, vdupq_n_u8(0xF));
-                    let hi = vshlq_n_u8(
-                        vandq_u8(vshlq_u8(qhi, vdupq_n_s8(-(s as i8))), vdupq_n_u8(1)),
-                        4,
-                    );
+                    let hi = vshlq_n_u8(vandq_u8(vshlq_u8(qhi, sh), vdupq_n_u8(1)), 4);
                     let q = vorrq_u8(lo, hi);
                     let lo16 = vmovl_u8(vget_low_u8(q));
                     let hi16 = vmovl_u8(vget_high_u8(q));
@@ -1770,6 +1768,7 @@ unsafe fn fused_dot_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4
         }
         for half in 0..2usize {
             for (grp, &(ql_off, hi_nib, qh_off, sh)) in Q6K_GROUPS.iter().enumerate() {
+                let shv = vdupq_n_s8(-sh);
                 let mut vs = [[vdupq_n_f32(0.0); 4]; 4];
                 for r in 0..nrows {
                     let m = d[r] * (p.data[sc[r] + 8 * half + grp] as i8) as f32;
@@ -1780,7 +1779,7 @@ unsafe fn fused_dot_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4
                         vandq_u8(qlv, vdupq_n_u8(0xF))
                     };
                     let qhv = vld1q_u8(p.data[qh[r] + 32 * half + qh_off..].as_ptr());
-                    let hi2 = vandq_u8(vshlq_u8(qhv, vdupq_n_s8(-sh)), vdupq_n_u8(3));
+                    let hi2 = vandq_u8(vshlq_u8(qhv, shv), vdupq_n_u8(3));
                     let q6 = vorrq_u8(nib, vshlq_n_u8::<4>(hi2));
                     let q = vreinterpretq_s8_u8(vsubq_u8(q6, vdupq_n_u8(32)));
                     let lo16 = vmovl_s8(vget_low_s8(q));
