@@ -1605,12 +1605,38 @@ fn fused_dot_qk(p: &PackedW, g: usize, x: &[f32]) -> Option<[f32; 4]> {
     // inside its row's block bytes or `x`.
     unsafe {
         match p.ty {
-            crate::quant::GgmlType::Q5K => fused_dot_q5k_neon(p, g, x, &mut out),
-            crate::quant::GgmlType::Q6K => fused_dot_q6k_neon(p, g, x, &mut out),
+            crate::quant::GgmlType::Q5K => {
+                if gdp_collane() {
+                    fused_dot_q5k_collane(p, g, x, &mut out)
+                } else {
+                    fused_dot_q5k_neon(p, g, x, &mut out)
+                }
+            }
+            crate::quant::GgmlType::Q6K => {
+                if gdp_collane() {
+                    fused_dot_q6k_collane(p, g, x, &mut out)
+                } else {
+                    fused_dot_q6k_neon(p, g, x, &mut out)
+                }
+            }
             _ => return None,
         }
     }
     Some(out)
+}
+
+/// Column-lane accumulation for the fused projection dot
+/// (`NEMO_GDP_COLLANE=1`, default off): each row accumulates into one vector
+/// whose lane l covers columns j % 4 == l, so the 4x4 transpose disappears
+/// and the four rows form four independent FMA chains. The per-element
+/// operands are unchanged (separate weight multiply/subtract, then FMA with
+/// the activation); only the reduction order differs - lanes are
+/// horizontal-added at the end instead of one ascending serial chain - so
+/// results differ from the default kernel at rounding level, like the
+/// output-head kernel.
+fn gdp_collane() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NEMO_GDP_COLLANE").as_deref() == Ok("1"))
 }
 
 /// 4x4 column transpose: rows `a..d` each hold 4 consecutive columns; the
@@ -1800,6 +1826,156 @@ unsafe fn fused_dot_q6k_neon(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4
         }
     }
     vst1q_f32(out.as_mut_ptr(), acc);
+}
+
+/// Column-lane form of [`fused_dot_q5k_neon`] (see [`gdp_collane`]): same
+/// per-row dequant (`v = d1 * q - m1`, separate multiply and subtract) and
+/// the same FMA-with-activation operands, but each row accumulates into one
+/// vector whose lane l covers columns j % 4 == l - no 4x4 transpose, four
+/// independent row chains, activation vectors loaded once per column group
+/// and shared across rows. Reduction order differs from the default kernel
+/// (lanes horizontal-added at the end), so results differ at rounding level.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fused_dot_q5k_collane(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4]) {
+    use std::arch::aarch64::*;
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    let nrows = (p.rows - g * 4).min(4);
+    let mut acc = [vdupq_n_f32(0.0); 4];
+    for c in 0..cols / 256 {
+        let blk = c * 176;
+        let mut d = [0.0f32; 4];
+        let mut dmin = [0.0f32; 4];
+        let mut scales = [0usize; 4];
+        let mut qh = [0usize; 4];
+        let mut qs = [0usize; 4];
+        for r in 0..nrows {
+            let b = (g * 4 + r) * row_bytes + blk;
+            d[r] = half::f16::from_le_bytes([p.data[b], p.data[b + 1]]).to_f32();
+            dmin[r] = half::f16::from_le_bytes([p.data[b + 2], p.data[b + 3]]).to_f32();
+            scales[r] = b + 4;
+            qh[r] = b + 16;
+            qs[r] = b + 48;
+        }
+        for s in 0..8usize {
+            let mut d1 = [0.0f32; 4];
+            let mut m1 = [0.0f32; 4];
+            for r in 0..nrows {
+                let (sc, m) = lm_loader::ggml::scale_min_k4(s, &p.data[scales[r]..scales[r] + 12]);
+                d1[r] = d[r] * sc as f32;
+                m1[r] = dmin[r] * m as f32;
+            }
+            let sh = vdupq_n_s8(-(s as i8));
+            for h in 0..2usize {
+                let col = c * 256 + s * 32 + h * 16;
+                // SAFETY: col + 16 <= cols; x has cols values.
+                let xv0 = vld1q_f32(x.as_ptr().add(col));
+                let xv1 = vld1q_f32(x.as_ptr().add(col + 4));
+                let xv2 = vld1q_f32(x.as_ptr().add(col + 8));
+                let xv3 = vld1q_f32(x.as_ptr().add(col + 12));
+                for r in 0..nrows {
+                    let ql = qs[r] + 32 * (s / 2) + 16 * h;
+                    let qlv = vld1q_u8(p.data[ql..].as_ptr());
+                    let qhi = vld1q_u8(p.data[qh[r] + 16 * h..].as_ptr());
+                    let nib = if s & 1 == 0 {
+                        qlv
+                    } else {
+                        vshrq_n_u8::<4>(qlv)
+                    };
+                    let lo = vandq_u8(nib, vdupq_n_u8(0xF));
+                    let hi = vshlq_n_u8(vandq_u8(vshlq_u8(qhi, sh), vdupq_n_u8(1)), 4);
+                    let q = vorrq_u8(lo, hi);
+                    let lo16 = vmovl_u8(vget_low_u8(q));
+                    let hi16 = vmovl_u8(vget_high_u8(q));
+                    let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16)));
+                    let f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16)));
+                    let f2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16)));
+                    let f3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16)));
+                    let d1v = vdupq_n_f32(d1[r]);
+                    let m1v = vdupq_n_f32(m1[r]);
+                    acc[r] = vfmaq_f32(acc[r], vsubq_f32(vmulq_f32(d1v, f0), m1v), xv0);
+                    acc[r] = vfmaq_f32(acc[r], vsubq_f32(vmulq_f32(d1v, f1), m1v), xv1);
+                    acc[r] = vfmaq_f32(acc[r], vsubq_f32(vmulq_f32(d1v, f2), m1v), xv2);
+                    acc[r] = vfmaq_f32(acc[r], vsubq_f32(vmulq_f32(d1v, f3), m1v), xv3);
+                }
+            }
+        }
+    }
+    for r in 0..nrows {
+        out[r] = vaddvq_f32(acc[r]);
+    }
+    for r in nrows..4 {
+        out[r] = 0.0;
+    }
+}
+
+/// Column-lane form of [`fused_dot_q6k_neon`] (see [`gdp_collane`]): same
+/// per-row dequant (`v = m * q`, separate multiplies) and FMA operands, lane
+/// l of each row's accumulator covering columns j % 4 == l.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fused_dot_q6k_collane(p: &PackedW, g: usize, x: &[f32], out: &mut [f32; 4]) {
+    use std::arch::aarch64::*;
+    let cols = p.cols;
+    let row_bytes = p.row_bytes();
+    let nrows = (p.rows - g * 4).min(4);
+    let mut acc = [vdupq_n_f32(0.0); 4];
+    for c in 0..cols / 256 {
+        let blk = c * 210;
+        let mut d = [0.0f32; 4];
+        let mut ql = [0usize; 4];
+        let mut qh = [0usize; 4];
+        let mut sc = [0usize; 4];
+        for r in 0..nrows {
+            let b = (g * 4 + r) * row_bytes + blk;
+            ql[r] = b;
+            qh[r] = b + 128;
+            sc[r] = b + 192;
+            d[r] = half::f16::from_le_bytes([p.data[b + 208], p.data[b + 209]]).to_f32();
+        }
+        for half in 0..2usize {
+            for (grp, &(ql_off, hi_nib, qh_off, sh)) in Q6K_GROUPS.iter().enumerate() {
+                let shv = vdupq_n_s8(-sh);
+                let col = c * 256 + half * 128 + grp * 16;
+                // SAFETY: col + 16 <= cols; x has cols values.
+                let xv0 = vld1q_f32(x.as_ptr().add(col));
+                let xv1 = vld1q_f32(x.as_ptr().add(col + 4));
+                let xv2 = vld1q_f32(x.as_ptr().add(col + 8));
+                let xv3 = vld1q_f32(x.as_ptr().add(col + 12));
+                for r in 0..nrows {
+                    let m = d[r] * (p.data[sc[r] + 8 * half + grp] as i8) as f32;
+                    let qlv = vld1q_u8(p.data[ql[r] + 64 * half + ql_off..].as_ptr());
+                    let nib = if hi_nib {
+                        vshrq_n_u8::<4>(qlv)
+                    } else {
+                        vandq_u8(qlv, vdupq_n_u8(0xF))
+                    };
+                    let qhv = vld1q_u8(p.data[qh[r] + 32 * half + qh_off..].as_ptr());
+                    let hi2 = vandq_u8(vshlq_u8(qhv, shv), vdupq_n_u8(3));
+                    let q6 = vorrq_u8(nib, vshlq_n_u8::<4>(hi2));
+                    let q = vreinterpretq_s8_u8(vsubq_u8(q6, vdupq_n_u8(32)));
+                    let lo16 = vmovl_s8(vget_low_s8(q));
+                    let hi16 = vmovl_s8(vget_high_s8(q));
+                    let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+                    let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+                    let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+                    let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+                    let mv = vdupq_n_f32(m);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f0, mv), xv0);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f1, mv), xv1);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f2, mv), xv2);
+                    acc[r] = vfmaq_f32(acc[r], vmulq_f32(f3, mv), xv3);
+                }
+            }
+        }
+    }
+    for r in 0..nrows {
+        out[r] = vaddvq_f32(acc[r]);
+    }
+    for r in nrows..4 {
+        out[r] = 0.0;
+    }
 }
 
 /// Token-major transpose of `xs`: `xt[j * T + t] = xs[t][j]`, dispatched over
@@ -2992,5 +3168,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Column-lane accumulation changes the reduction order, so compare with
+    /// a tolerance instead of bit-exactly (same situation as the output-head
+    /// kernel, which documents ~7e-8 max rel diff).
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn fused_dot_collane_close_to_chunked() {
+        let (rows, cols) = (8usize, 512usize);
+        let mut rng = Lcg::new(31);
+        let x = rng.vec(cols, 1.0);
+        let xs: [&[f32]; 1] = [&x];
+
+        let mut data = vec![0u8; rows * 2 * 176];
+        for r in 0..rows {
+            for c in 0..2 {
+                let b = r * 2 * 176 + c * 176;
+                let (d, dmin) = if c == 0 {
+                    (1.5f32, 0.25f32)
+                } else {
+                    (-0.75, 0.5)
+                };
+                data[b..b + 2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                data[b + 2..b + 4].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+                for i in 4..176 {
+                    data[b + i] = rng.byte();
+                }
+            }
+        }
+        let p = PackedW::new(
+            crate::quant::GgmlType::Q5K,
+            data,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        check_collane_close(&p, &x, &xs, "Q5_K");
+
+        let mut data = vec![0u8; rows * 2 * 210];
+        for r in 0..rows {
+            for c in 0..2 {
+                let b = r * 2 * 210 + c * 210;
+                for i in 0..208 {
+                    data[b + i] = rng.byte();
+                }
+                let d = if c == 0 { 0.75f32 } else { 1.25 };
+                data[b + 208..b + 210].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            }
+        }
+        let p = PackedW::new(
+            crate::quant::GgmlType::Q6K,
+            data,
+            rows,
+            cols,
+            PackedMode::Exact,
+        );
+        check_collane_close(&p, &x, &xs, "Q6_K");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn check_collane_close(p: &PackedW, x: &[f32], xs: &[&[f32]; 1], ty: &str) {
+        let mut worst = 0.0f64;
+        for g in 0..p.rows() / 4 {
+            let reference = group_dot_exact_chunked::<1>(p, g, xs)[0];
+            let mut out = [0.0f32; 4];
+            // SAFETY: test fixture shapes satisfy the kernel's preconditions.
+            unsafe {
+                match p.ty {
+                    crate::quant::GgmlType::Q5K => fused_dot_q5k_collane(p, g, x, &mut out),
+                    crate::quant::GgmlType::Q6K => fused_dot_q6k_collane(p, g, x, &mut out),
+                    _ => unreachable!(),
+                }
+            }
+            for r in 0..4 {
+                let denom = reference[r].abs().max(out[r].abs()).max(1e-6) as f64;
+                let rel = ((out[r] - reference[r]) as f64).abs() / denom;
+                worst = worst.max(rel);
+            }
+        }
+        assert!(worst < 1e-5, "{ty} collane max rel diff {worst:e}");
     }
 }
