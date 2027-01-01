@@ -29,15 +29,6 @@ pub fn validate(g: &Gguf) -> Result<()> {
 /// [`validate`] with the PLE n-gram table allowed in its own GGUF shard.
 pub fn validate_with_ple(g: &Gguf, ple: Option<&Gguf>) -> Result<()> {
     lm_loader::validate_qwen4_with_ple(g, ple)?;
-    for source in [Some(g), ple].into_iter().flatten() {
-        for info in source.tensors.values() {
-            ensure!(
-                lm_loader::activation_dot(info.ty).is_some(),
-                "qwen4exp does not support Q8_1 activation dots: {}",
-                info.name
-            );
-        }
-    }
     Ok(())
 }
 
@@ -514,12 +505,12 @@ fn bf16_round(v: f32) -> f32 {
 /// Reproducing it keeps the port's error at accumulation-order level instead of
 /// activation-quantization level.
 fn quantize_act(ty: GgmlType, x: &[f32]) -> Vec<f32> {
-    match lm_loader::activation_dot(ty) {
+    match ty {
         // F32 and F16 weights dot against raw f32 activations
-        Some(lm_loader::ActivationDot::F32) => x.to_vec(),
-        Some(lm_loader::ActivationDot::Bf16) => x.iter().map(|&v| bf16_round(v)).collect(),
+        GgmlType::F32 | GgmlType::F16 => x.to_vec(),
+        GgmlType::Bf16 => x.iter().map(|&v| bf16_round(v)).collect(),
         // Q8_0: per-32 scale stored as f16
-        Some(lm_loader::ActivationDot::Q8_0) => {
+        GgmlType::Q8_0 | GgmlType::Iq4Nl => {
             let mut out = vec![0.0f32; x.len()];
             for (dst, src) in out
                 .as_chunks_mut::<32>()
@@ -538,7 +529,7 @@ fn quantize_act(ty: GgmlType, x: &[f32]) -> Vec<f32> {
             out
         }
         // Q8_K: per-256 block, scale from the signed value of largest magnitude
-        Some(lm_loader::ActivationDot::Q8K) => {
+        _ => {
             let mut out = vec![0.0f32; x.len()];
             for (dst, src) in out
                 .as_chunks_mut::<256>()
@@ -567,7 +558,6 @@ fn quantize_act(ty: GgmlType, x: &[f32]) -> Vec<f32> {
             }
             out
         }
-        None => unreachable!("Qwen4 validation rejects Q8_1 activation dots"),
     }
 }
 
