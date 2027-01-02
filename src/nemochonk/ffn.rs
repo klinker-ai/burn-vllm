@@ -28,13 +28,23 @@ pub struct FfnW {
 }
 
 /// One FP8-block-scaled projection: BF16 bits plus UE8M0 scales, the
-/// checkpoint's packed GGML blocks (opt-in through `NEMO_PACKED`), or exact
-/// f32 rows from a source with no block scales (an EXL3 overlay).
+/// checkpoint's packed GGML blocks (opt-in through `NEMO_PACKED`), exact
+/// f32 rows from a source with no block scales (an EXL3 overlay), or packed
+/// Q6_K rows streamed through the fused kernel at full f32 dequant precision
+/// (the default; unit block scales implied).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fp8Proj {
-    F32 { w: Vec<u16>, qs: Vec<f32> },
+    F32 {
+        w: Vec<u16>,
+        qs: Vec<f32>,
+    },
     Packed(PackedW),
     Exact(Vec<f32>),
+    Q6K {
+        data: Vec<u8>,
+        rows: usize,
+        cols: usize,
+    },
 }
 
 impl Default for Fp8Proj {
@@ -61,6 +71,7 @@ impl Fp8Proj {
             Fp8Proj::F32 { w, .. } => w.len(),
             Fp8Proj::Packed(p) => p.rows() * p.cols(),
             Fp8Proj::Exact(w) => w.len(),
+            Fp8Proj::Q6K { rows, cols, .. } => rows * cols,
         }
     }
 
@@ -70,6 +81,7 @@ impl Fp8Proj {
             Fp8Proj::F32 { qs, .. } => Some(qs.len()),
             Fp8Proj::Packed(p) => Some(p.rows() * (p.cols() / fp8::BLOCK)),
             Fp8Proj::Exact(_) => None,
+            Fp8Proj::Q6K { rows, cols, .. } => Some(rows * (cols / fp8::BLOCK)),
         }
     }
 
@@ -77,7 +89,7 @@ impl Fp8Proj {
     pub fn as_f32(&self) -> (&[u16], &[f32]) {
         match self {
             Fp8Proj::F32 { w, qs } => (w, qs),
-            Fp8Proj::Packed(_) | Fp8Proj::Exact(_) => {
+            Fp8Proj::Packed(_) | Fp8Proj::Exact(_) | Fp8Proj::Q6K { .. } => {
                 panic!("only BF16-blocked rows are addressable")
             }
         }
@@ -86,7 +98,7 @@ impl Fp8Proj {
     pub fn as_f32_mut(&mut self) -> (&mut [u16], &mut [f32]) {
         match self {
             Fp8Proj::F32 { w, qs } => (w, qs),
-            Fp8Proj::Packed(_) | Fp8Proj::Exact(_) => {
+            Fp8Proj::Packed(_) | Fp8Proj::Exact(_) | Fp8Proj::Q6K { .. } => {
                 panic!("only BF16-blocked rows are addressable")
             }
         }
@@ -97,6 +109,20 @@ impl Fp8Proj {
         match self {
             Fp8Proj::F32 { w, qs } => fp8::block_matvec(w, qs, rows, cols, x, out),
             Fp8Proj::Exact(w) => exact_matvec(w, rows, cols, x, out),
+            Fp8Proj::Q6K {
+                data,
+                rows: qrows,
+                cols: qcols,
+            } => {
+                ensure!(
+                    *qrows == rows && *qcols == cols,
+                    "nemochonk: Q6_K projection shape {}x{} does not match {rows}x{cols}",
+                    qrows,
+                    qcols
+                );
+                fp8::fused_block_matvec_q6k(data, rows, cols, x, out);
+                Ok(())
+            }
             Fp8Proj::Packed(p) => {
                 if gdp::packed_q8k() && gdp::has_q8k_kernel(p.ty()) {
                     let q = crate::q8k::quantize_q8_k_blocks(x).expect("K-quant row width");
@@ -129,6 +155,19 @@ impl Fp8Proj {
     ) -> Result<[Vec<f32>; T]> {
         match self {
             Fp8Proj::F32 { w, qs } => fp8::block_matmul_tokens(w, qs, rows, cols, xs),
+            Fp8Proj::Q6K {
+                data,
+                rows: qrows,
+                cols: qcols,
+            } => {
+                ensure!(
+                    *qrows == rows && *qcols == cols,
+                    "nemochonk: Q6_K projection shape {}x{} does not match {rows}x{cols}",
+                    qrows,
+                    qcols
+                );
+                return fp8::fused_block_matmul_tokens_q6k(data, rows, cols, xs);
+            }
             Fp8Proj::Packed(p) => {
                 if let Some(ys) = gdp::packed_tokens(p, xs) {
                     return Ok(ys);

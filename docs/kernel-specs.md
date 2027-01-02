@@ -304,7 +304,9 @@ entries of `dsa.sharing`, and every `E` maps to a layer that carries `experts.*`
   `K % 32 == 0`.
 - Used by DSA `wq/wk/wv/wo`, indexer `wq_b`, shared experts, dense FFN, `mtp_linear`
   `[metadata]`. The GDP projections and the latent `up/down` projections have no qscale
-  tensor: they are plain BF16.
+  tensor: they are plain BF16. On the GGUF path the shared experts and dense FFN are
+  Q6_K-sourced and stream through the fused full-precision path instead (§7.2.1); the
+  BF16 form here applies to native-BF16 sources and the legacy opt-out.
 
 #### Math & Reduction Order
 - `wq[r,j] = bf16_to_f32(w[r,j]) * qs[r, j>>5]`.
@@ -330,6 +332,49 @@ entries of `dsa.sharing`, and every `E` maps to a layer that carries `experts.*`
 - If the BF16 weights were fake-quantized to E4M3, their low 4 mantissa bits are zero and
   their exponents lie in the E4M3 range; this is checked once the weights are readable
   (not yet).
+
+### 7.2.1 Q6_K-sourced projections, streaming fused path (`fused_block_matvec_q6k`)
+
+The GGUF shared-expert and dense-FFN projections are stored as Q6_K. The default
+loader keeps the packed rows and dots them through the fused kernel instead of
+expanding them at load time.
+
+#### Weight values
+- Each streamed weight value is bit-identical to the reference Q6_K dequant
+  (`lm_loader::ggml::dequant`): the `round(round(d * sc) * q)` chain, two separate
+  multiplies, no FMA, non-finite super-scales propagating naturally. **No BF16 round
+  is applied** — the legacy loader rounded every dequantized weight to BF16 (RNE),
+  which lost weight precision relative to the reference dequant and relative to
+  llama.cpp (which dots the quantized bytes directly).
+
+#### Math & Reduction Order
+- Decode (T=1): per row, per 32-input block ascending, `partial = sum_{j in block}
+  w[r,j] * x[j]` in ascending `j` with separate mul/add roundings on the unrounded
+  f32 values, then `y[r] += partial` (unit block scales). Same order as §7.2's
+  reference without the BF16 weight round. The NEON kernel realizes the per-column
+  products through a register 4x4 transpose over 4 rows; the per-row lane order is
+  identical to the scalar reference.
+- Prefill (T>1): per row, per 32-input block, per `j` ascending, separate mul/add
+  into per-token partials (4 vector accumulators over 16 tokens), then
+  `y[t] += partial[t] * scale` per block — the §7.2 token order on unrounded values.
+  The row is dequantized once per call into a thread-local f32 scratch.
+- Non-aarch64 falls back to the scalar reference chain (reference dequant + the
+  same orders).
+
+#### Numeric Contract
+- Weight values bit-exact vs the reference dequant (tested element-wise, including
+  f16 extreme, subnormal, signed-zero, NaN and infinity super-scales).
+- Dot outputs bit-exact vs the scalar reference implementing the orders above.
+- DRAM traffic per call is the packed Q6_K bytes (210 per 256 columns) instead of
+  the BF16 expansion (512 per 256 columns).
+
+#### Legacy opt-out
+- `NEMO_FP8_LEGACY_BF16=1` restores the load-time BF16 expansion (RNE round per
+  weight) for A/B comparison against pre-fix binaries. Deprecated: it reintroduces
+  the weight-precision loss this section removes.
+- Loader mapping for other source types through the same projections: native BF16
+  keeps the §7.2 BF16 path (an exact round-trip); any other type loads as exact f32
+  rows rather than being rounded to BF16.
 
 ### 7.3 DSA indexer selection (`dsa_select`)
 
